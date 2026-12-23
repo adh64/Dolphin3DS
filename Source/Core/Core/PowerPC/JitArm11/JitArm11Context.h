@@ -39,6 +39,13 @@ struct alignas(32) JitArm11Context
   template <typename T>
   using BigEndian = PowerPC::BigEndian<T>;
 
+  // r2 and r13 point at up to 64 KiB of global variables each, from 32 KiB before them on. While
+  // they point at MEM1, these are the host addresses of every 2 KiB of that. So there's one for
+  // each variable from where all loads and stores but those of halfwords reach it.
+  static constexpr u32 GLOBALS_STEP = 0x800;
+  static constexpr u32 GLOBALS_START = 0x8000;
+  using Globals = std::array<BigEndian<u32>, 2 * GLOBALS_START / GLOBALS_STEP>;
+  std::array<Globals, 2> globals{};
   BigEndian<const void*> dispatch_table{};
   BigEndian<const void*> host_page_table{};
   BigEndian<JitArm11*> jit{};
@@ -48,8 +55,6 @@ struct alignas(32) JitArm11Context
   BigEndian<CoreTiming::CoreTimingManager*> core_timing{};
   BigEndian<GPFifo::GPFifoManager*> gpfifo{};
   BigEndian<Core::System*> system{};
-  // The host addresses of what r1 (unused), r2 and r13 point at, while they point at MEM1.
-  std::array<BigEndian<u32>, 3> steady_hosts{};
   // What the thread is doing, and where the code noticed that a timing slice was over: right
   // after a branch in the block that used it up.
   Common::CTR::CpuProfile::Mark mark{};

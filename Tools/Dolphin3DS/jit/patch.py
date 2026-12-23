@@ -67,6 +67,14 @@ def patch_timers(source):
     source.replace("cpu_ticks(tb_ticks * TIMER_RATIO)", "cpu_ticks(tb_ticks * 12)")
 
 
+def patch_core_timing(source):
+    """How long a time slice can be if there's no event is a variable, so that slices end anywhere."""
+    source.replace(
+        "static constexpr int MAX_SLICE_LENGTH = 50000;",
+        "int g_max_slice_length = 50000;\n#define MAX_SLICE_LENGTH g_max_slice_length",
+    )
+
+
 def patch_fp_utils(source):
     """Multiply-adds can round the product, as the JIT does it by default, and subnormal singles are
     noted, which the JIT takes for 0."""
@@ -148,6 +156,7 @@ def patch_memmap(source):
 PATCHES = {
     "JitArm11.h": patch_jit_header,
     "SystemTimers.h": patch_timers,
+    "CoreTiming.cpp": patch_core_timing,
     "Interpreter_FPUtils.h": patch_fp_utils,
     "Interpreter_FloatingPoint.cpp": patch_floating_point,
     "Memmap.cpp": patch_memmap,

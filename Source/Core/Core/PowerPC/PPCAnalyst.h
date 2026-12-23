@@ -80,6 +80,7 @@ struct CodeOp  // 16B
   bool skipLRStack = false;
   bool skip = false;  // followed BL-s for example
   u8 skipCount = 0;   // for Skip and SkipElse: how many instructions there are before the target
+  bool turnsInterruptsOff = false;  // for an mtmsr that doesn't end the block
   BitSet8 crWillBeRead;
   BitSet8 crWillBeWritten;
   BitSet8 crDiscardable;
@@ -221,6 +222,7 @@ public:
   // Whether LR may have something other than a return address.
   bool IsLost() const { return m_is_lost; }
   void SetLost() { m_is_lost = true; }
+  bool operator==(const ReturnTracker&) const = default;
   // How many of the functions that were called haven't returned yet.
   std::size_t GetDepth() const { return m_count; }
 
@@ -232,6 +234,26 @@ private:
   bool m_is_lost = false;
   // GPRs that have a return address: at first r0, which functions use for theirs.
   u32 m_saved_addresses = 1;
+};
+
+// Games switch interrupts off and back on all the time. For JITs that don't end a block there:
+// finds the mtmsr instructions that only do that. What they write is a copy of the MSR from the
+// same block in which nothing but the EE bit may have changed.
+class InterruptSwitchFinder
+{
+public:
+  bool IsSwitch(UGeckoInstruction inst) const;
+  // Of these: whether it turns interrupts off for sure.
+  bool TurnsOff(UGeckoInstruction inst) const { return ((m_off >> inst.RS) & 1) != 0; }
+  // Any instruction, with the GPRs it writes.
+  void Update(UGeckoInstruction inst, u32 written_gprs);
+  // The program may also have come here another way.
+  void Join(const InterruptSwitchFinder& other);
+
+private:
+  // GPRs with a copy of the MSR, and those of them in which EE is 0.
+  u32 m_copies = 0;
+  u32 m_off = 0;
 };
 
 class PPCAnalyzer
@@ -311,9 +333,14 @@ public:
     // Whether functions that get their return address back from the stack are expected to return to
     // where they were called from.
     bool trusts_returns;
+    // Whether the block goes on after an mtmsr that only switches interrupts on or off.
+    bool passes_interrupt_switches;
   };
   u32 AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buffer,
                        const PathRules& rules) const;
+  // Whether this is the loop of the SDK's functions for a range of memory, and nothing else:
+  //   dcbf 0, rB (or dcbst or dcbi); addi rB, rB, 32; bdnz
+  static bool IsCacheLoop(std::span<const CodeOp> code);
   // For the rest of the block's compilation.
   PowerPC::TryReadInstResult ReadInstruction(u32 address) const { return m_reader.Read(address); }
   // Has to be called before ReadInstruction if the emulated CPU has run since the last analysis.

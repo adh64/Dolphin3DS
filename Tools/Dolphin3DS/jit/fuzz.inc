@@ -66,9 +66,10 @@ struct Gen
   int loop_depth = 0;
   std::vector<std::vector<size_t>> breaks;  // branches to the end of each loop we're in
   bool in_function = false;
-  u32 callees = 3;     // the functions that the code may call: those before this one
-  u32 frame = 0;       // the size of the current function's stack frame
-  u32 odd_offset = 0;  // of r17
+  u32 callees = 3;               // the functions that the code may call: those before this one
+  u32 frame = 0;                 // the size of the current function's stack frame
+  u32 odd_offset = 0;            // of r17
+  std::array<s32, 2> globals{};  // how far r2 and r13 point behind what the program uses there
   bool abi =
       getenv("ABI") &&
       atoi(getenv("ABI")) != 0;  // like compiled code, don't use what functions leave undefined
@@ -114,6 +115,8 @@ struct Gen
     d &= ~(s32)(align - 1);
     if (pointer == 17 && align > 1)
       d -= odd_offset;
+    if (pointer == 2 || pointer == 13)
+      d -= globals[pointer == 13];
     return d;
   }
 
@@ -1664,7 +1667,8 @@ static u32 SingleOf(u64 d)
   return v;
 }
 
-static void RandomState(Rng& r, bool bits, u32 odd_offset, int variant)
+static void RandomState(Rng& r, bool bits, u32 odd_offset, const std::array<s32, 2>& globals,
+                        int variant)
 {
   auto& s = *g_ppc;
   for (int i = 0; i < 32; ++i)
@@ -1686,6 +1690,8 @@ static void RandomState(Rng& r, bool bits, u32 odd_offset, int variant)
     s.gpr[13] = WINDOW2 + INT_MID;
     s.gpr[2] = WINDOW2 + FP_MID;
   }
+  s.gpr[2] += globals[0];
+  s.gpr[13] += globals[1];
   for (u32 p : {14, 16, 19})
     s.gpr[p] = region(INT_MID, 256);
   for (u32 p : {15, 18, 20})
@@ -1850,6 +1856,7 @@ struct Case
   u32 seed;
   bool bits, specials, fp_only, int_only;
   u32 odd_offset;
+  std::array<s32, 2> globals{};
   std::vector<u32> code;
   std::set<size_t> needed;
 };
@@ -1867,12 +1874,20 @@ static Case MakeCase(u32 seed)
   c.odd_offset = r.P(20) ? r.R(1, 3) : 0;
   if (getenv("NOSPECIAL"))
     c.specials = false;
+  // Global variables may be up to 32 KiB away from where r2 and r13 point.
+  Rng q(seed * 15485863 + 1);
+  if (q.P(50))
+  {
+    for (s32& distance : c.globals)
+      distance = ((s32)q.U(0x3C00) - 0x1E00) * 4;
+  }
   Gen g(r);
   g.bits = c.bits;
   g.specials = c.specials;
   g.fp_only = c.fp_only;
   g.int_only = c.int_only;
   g.odd_offset = c.odd_offset;
+  g.globals = c.globals;
   g.Program(r.P(50) ? r.R(1, 8) : r.R(5, 40));
   c.code = std::move(g.code);
   c.needed = std::move(g.needed);
@@ -1954,7 +1969,7 @@ static std::string RunCase(const Case& c, bool verbose)
     for (size_t i = 0; i < c.code.size(); ++i)
       WriteGuest32(CODE + i * 4, c.code[i]);
     FillMemory(r, c.bits);
-    RandomState(r, c.bits, c.odd_offset, variant);
+    RandomState(r, c.bits, c.odd_offset, c.globals, variant);
     if (variant > 0 && r.P(30))
       g_ppc->ps[r.U(32)].SetPS0(FpValue(r, c.bits));
     // Values that fit into singles, but aren't: the first times often, later as told.
@@ -2004,12 +2019,22 @@ static std::string RunCase(const Case& c, bool verbose)
     if (history)
       HarnessAccess::GuessWays(*g_jit, c.seed * 31 + variant, atoi(history), CODE,
                                u32(CODE + c.code.size() * 4), ReadGuest32);
-    // Short time slices for some, so that they end in all kinds of places.
-    g_poll_period = getenv("SLICE")    ? atoi(getenv("SLICE")) :
-                    (variant & 1) != 0 ? 1 + r.U(r.P(50) ? 30 : 400) :
-                                         5000;
+    // Short time slices for some, with or without events, so that they end in all kinds of places.
+    if (getenv("SLICE"))
+    {
+      g_poll_period = atoi(getenv("SLICE"));
+    }
+    else if ((variant & 1) != 0)
+    {
+      const u32 length = 1 + r.U(r.P(50) ? 30 : 400);
+      if (((c.seed ^ (variant >> 1)) & 1) != 0)
+        CoreTiming::g_max_slice_length = length;
+      else
+        g_poll_period = length;
+    }
     RunCore(true);
     g_poll_period = 5000;
+    CoreTiming::g_max_slice_length = MAX_SLICE_LENGTH;
     const bool timeout = g_timeout;
     jit.Take();
     if (getenv("DUMPJIT") && (u32)atoi(getenv("DUMPJIT")) == (u32)variant)

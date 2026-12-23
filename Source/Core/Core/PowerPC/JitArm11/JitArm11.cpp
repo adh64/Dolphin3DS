@@ -84,6 +84,11 @@ u32 CheckBreakpointHelper(PowerPC::PowerPCManager* power_pc, u32 address)
   return power_pc->CheckAndHandleBreakPoints() ? 1 : 0;
 }
 
+u32 StartNextSliceHelper(JitArm11* jit)
+{
+  return jit->StartNextSlice() ? 1 : 0;
+}
+
 void SummaryOverflowHelper(JitArm11* jit)
 {
   jit->OnSummaryOverflow();
@@ -223,7 +228,7 @@ bool JitArm11::Init()
   m_context.core_timing = &m_system.GetCoreTiming();
   m_context.gpfifo = &m_system.GetGPFifo();
   m_context.system = &m_system;
-  m_context.steady_hosts = {};
+  m_context.globals = {};
   m_context.mark = {};
   m_context.slice_end = nullptr;
   m_context.exit = nullptr;
@@ -406,9 +411,29 @@ void JitArm11::GenerateAsmRoutines()
   VPOP(8, 8);
   POP(RESTORED_REGS);
 
+  // The end of a timing slice. Mostly, nothing has to happen before the next one.
   SetJumpTarget(slice_over);
+  constexpr Reg ADDRESS_REG = R6;
+  MOV(ADDRESS_REG, Op(R0));
+  LDR(R0, PPC_REG, CTX_OFF(jit));
   SETEND(false);
+  LDR(R1, PPC_REG, CTX_OFF(return_stack));
   STR(LR, PPC_REG, CTX_OFF(slice_end));
+  STR(ADDRESS_REG, PPC_REG, PPCSTATE_OFF(pc));
+  STR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  SUB(R1, R1, Op(SP));
+  CMP(R1, Operand2::Imm(MAX_STACK_USE));
+  const FixupBranch leave = B(CC_HI);
+  QuickCall(reinterpret_cast<const void*>(&StartNextSliceHelper));
+  LDR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  CMP(R0, Operand2::Imm(0));
+  MOV(R0, Op(ADDRESS_REG));
+  SETEND(true);
+  B(m_dispatch_r0, CC_NE);
+  SETEND(false);
+  SetJumpTarget(leave);
+  LDR(LR, PPC_REG, CTX_OFF(slice_end));
+  MOV(R0, Op(ADDRESS_REG));
   B(store_pc);
 
   GenerateCallDispatcher();
@@ -476,6 +501,28 @@ void JitArm11::PrepareToRun()
     ClearCache();
 }
 
+// At the end of a timing slice, between two blocks: whether the code can go on with the next one
+// right away. Whatever else there is to do can wait until Run() gets to it, which is after the next
+// event.
+bool JitArm11::StartNextSlice()
+{
+  if (m_clear_requested || !m_system.GetCoreTiming().TryStartNextSlice())
+    return false;
+  if (m_system.GetCoreTiming().GetSampleClock().IsTimed())
+    m_timed_since = CpuProfile::GetTicks();
+  ++m_short_breaks;
+  AddStep(Step::Run, std::exchange(m_run_start, m_ppc_state.pc));
+  m_context.slice_end = nullptr;
+  const u32 address = m_ppc_state.pc;
+  const u32 tag = address ^ static_cast<u32>(m_ppc_state.feature_flags);
+  const auto is_hot = [this, tag](const DispatchEntry& entry) {
+    return entry.tag == tag && m_hot_code.Contains(entry.entry);
+  };
+  if (std::ranges::none_of(GetDispatchSet(address).entries, is_hot))
+    CountHotCandidate(address);
+  return true;
+}
+
 void JitArm11::Run()
 {
   auto& core_timing = m_system.GetCoreTiming();
@@ -513,13 +560,14 @@ void JitArm11::Run()
 void JitArm11::RunCode(const u8* entry)
 {
   const CpuProfile::Scope game(CpuProfile::Activity::Game);
-  const u32 address = m_ppc_state.pc;
-  const bool is_timed = m_system.GetCoreTiming().GetSampleClock().IsTimed();
-  const u64 start = is_timed ? CpuProfile::GetTicks() : 0;
+  m_run_start = m_ppc_state.pc;
+  const SampleClock& sample_clock = m_system.GetCoreTiming().GetSampleClock();
+  if (sample_clock.IsTimed())
+    m_timed_since = CpuProfile::GetTicks();
   EnterCode(entry);
-  if (is_timed)
-    m_sample_ticks += static_cast<u32>(CpuProfile::GetTicks() - start);
-  AddStep(Step::Run, address);
+  if (sample_clock.IsTimed())
+    m_sample_ticks += static_cast<u32>(CpuProfile::GetTicks() - m_timed_since);
+  AddStep(Step::Run, m_run_start);
 }
 
 void JitArm11::RunBlock()
@@ -777,7 +825,10 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
   const u32 next_pc =
       m_is_hot && !IsDebuggingEnabled() ?
           analyzer.AnalyzeUsualPath(address, &code_block, &m_code_buffer,
-                                    {m_branch_history, m_hot_blocks, m_follows_convention}) :
+                                    {.history = m_branch_history,
+                                     .other_starts = m_hot_blocks,
+                                     .trusts_returns = m_follows_convention,
+                                     .passes_interrupt_switches = CanPassInterruptSwitches()}) :
           analyzer.Analyze(address, &code_block, &m_code_buffer, m_code_buffer.size());
   if (code_block.m_memory_exception)
   {

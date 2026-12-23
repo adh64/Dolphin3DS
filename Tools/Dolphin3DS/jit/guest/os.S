@@ -285,6 +285,7 @@ SwitchFPUContext:
     lwz 4,CTX_GPR+16(4)
     rfi
 
+    .globl SaveFPUContext
 SaveFPUContext:  // r5
     lhz 3,CTX_STATE(5)
     ori 3,3,1
@@ -300,6 +301,7 @@ SaveFPUContext:  // r5
     .endr
     blr
 
+    .globl LoadFPUContext
 LoadFPUContext:  // r4
     lhz 5,CTX_STATE(4)
     clrlwi. 5,5,31

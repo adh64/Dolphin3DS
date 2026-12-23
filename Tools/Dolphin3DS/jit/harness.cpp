@@ -636,6 +636,12 @@ static u64 g_max_ticks = 0;
 static u64 g_irqs = 0;
 static bool g_timeout;
 static u32 g_poll_period = 5000;
+// Between those events, slices end after this many ticks. On the 3DS, that's a lot later.
+constexpr int MAX_SLICE_LENGTH = 1700;
+namespace CoreTiming
+{
+extern int g_max_slice_length;
+}
 bool g_ref_nonfused = false;   // the interpreter rounds the products of multiply-adds, like the JIT
 bool g_nan_to_zero = false;    // fctiw of a NaN
 bool g_saw_subnormal = false;  // the interpreter had to do with a subnormal single
@@ -1839,6 +1845,7 @@ int main(int argc, char** argv)
     g_irq_period = strtoul(getenv("IRQ"), nullptr, 0);
   if (getenv("MAX"))
     g_max_ticks = strtoull(getenv("MAX"), nullptr, 0);
+  CoreTiming::g_max_slice_length = getenv("MAXSLICE") ? atoi(getenv("MAXSLICE")) : MAX_SLICE_LENGTH;
   if (getenv("FPTOL"))
     g_fp_tolerance = atof(getenv("FPTOL"));
   g_ref_nonfused = !getenv("ACC");

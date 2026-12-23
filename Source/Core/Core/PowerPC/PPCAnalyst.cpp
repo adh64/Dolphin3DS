@@ -1643,6 +1643,55 @@ void ReturnTracker::Update(UGeckoInstruction inst, u32 written_gprs)
     m_saved_addresses |= 1U << inst.RD;
 }
 
+bool InterruptSwitchFinder::IsSwitch(UGeckoInstruction inst) const
+{
+  return inst.OPCD == 31 && inst.SUBOP10 == 146 && ((m_copies >> inst.RS) & 1) != 0;  // mtmsr
+}
+
+void InterruptSwitchFinder::Update(UGeckoInstruction inst, u32 written_gprs)
+{
+  UReg_MSR ee{};
+  ee.EE = 1;
+  bool is_copy = ((m_copies >> inst.RS) & 1) != 0;
+  bool is_off = ((m_off >> inst.RS) & 1) != 0;
+  if (inst.OPCD == 31 && inst.SUBOP10 == 83)  // mfmsr
+  {
+    is_copy = true;
+    is_off = false;
+  }
+  else if (inst.OPCD == 31 && inst.SUBOP10 == 444)  // or: this may be a mr
+  {
+    is_copy = is_copy && inst.RS == inst.RB;
+  }
+  else if (inst.OPCD == 24)  // ori
+  {
+    is_copy = is_copy && (inst.UIMM & ~ee.Hex) == 0;
+    is_off = is_off && inst.UIMM == 0;
+  }
+  else if (inst.OPCD == 21)  // rlwinm
+  {
+    const u32 mask = MakeRotationMask(inst.MB, inst.ME);
+    is_copy = is_copy && inst.SH == 0 && (mask | ee.Hex) == ~0U;
+    is_off = is_off || (mask & ee.Hex) == 0;
+  }
+  else
+  {
+    is_copy = false;
+  }
+  m_copies &= ~written_gprs;
+  m_off &= ~written_gprs;
+  if (is_copy)
+    m_copies |= written_gprs;
+  if (is_copy && is_off)
+    m_off |= written_gprs;
+}
+
+void InterruptSwitchFinder::Join(const InterruptSwitchFinder& other)
+{
+  m_copies &= other.m_copies;
+  m_off &= other.m_off;
+}
+
 namespace
 {
 bool DecrementsCounter(UGeckoInstruction inst)
@@ -1702,6 +1751,7 @@ PPCAnalyzer::UsualPath PPCAnalyzer::FindUsualPath(u32 start, u32 max_instruction
   UsualPath path;
   Common::SmallVector<u32, MAX_USUAL_PATH> addresses;
   ReturnTracker returns;
+  InterruptSwitchFinder switches;
   u32 address = start;
   while (path.instructions < max_instructions)
   {
@@ -1757,13 +1807,15 @@ PPCAnalyzer::UsualPath PPCAnalyzer::FindUsualPath(u32 start, u32 max_instruction
         return path;
       }
     }
-    else if (inst.OPCD == 16 || (InstructionCanEndBlock(inst, opinfo) && !IsTrap(inst)))
+    else if (inst.OPCD == 16 || (InstructionCanEndBlock(inst, opinfo) && !IsTrap(inst) &&
+                                 !(rules.passes_interrupt_switches && switches.IsSwitch(inst))))
     {
       return path;
     }
     else
     {
       UpdateReturns(&returns, rules, inst, opinfo);
+      switches.Update(inst, GetWrittenGPRs(inst, opinfo));
     }
     address = next;
   }
@@ -1799,6 +1851,23 @@ u32 PPCAnalyzer::GetRoundsPerBlock(const UsualPath& path)
   return std::clamp(MAX_INSTRUCTIONS / path.instructions, 1U, MAX_ROUNDS);
 }
 
+bool PPCAnalyzer::IsCacheLoop(std::span<const CodeOp> code)
+{
+  if (code.size() != 3 || code[2].branchTo != code[0].address)
+    return false;
+
+  constexpr u32 LINE_SIZE = 32;
+  constexpr u32 BDNZ_MASK = BO_DONT_CHECK_CONDITION | BO_DONT_DECREMENT_FLAG | BO_BRANCH_IF_CTR_0;
+  const UGeckoInstruction first = code[0].inst;
+  const UGeckoInstruction second = code[1].inst;
+  const UGeckoInstruction last = code[2].inst;
+  const bool is_for_cache =
+      first.OPCD == 31 && (first.SUBOP10 == 86 || first.SUBOP10 == 54 || first.SUBOP10 == 470);
+  return is_for_cache && first.RA == 0 && first.RB != 0 && second.OPCD == 14 &&
+         second.RA == first.RB && second.RD == first.RB && second.SIMM_16 == LINE_SIZE &&
+         last.OPCD == 16 && !last.LK && (last.BO & BDNZ_MASK) == BO_DONT_CHECK_CONDITION;
+}
+
 u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buffer,
                                   const PathRules& rules) const
 {
@@ -1812,6 +1881,8 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
   // The jump to the end of the else part, and the end, of the short skip that was found last.
   u32 skip_else = 0;
   u32 skip_end = 0;
+  InterruptSwitchFinder switches;
+  InterruptSwitchFinder switches_without;  // if that skip's branch goes the other way
   // Which of the calls each instruction belongs to (0: none), and those that haven't returned yet.
   Common::SmallVector<u8, MAX_USUAL_PATH + 2 * MAX_SKIPPED_INSTRUCTIONS + 1> call_of;
   std::array<u8, ReturnTracker::MAX_DEPTH + 1> calls{};
@@ -1892,9 +1963,12 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
     {
       op.branchAction = BranchAction::SkipElse;
       op.skipCount = static_cast<u8>(skip_end - skip_else - 1);
+      std::swap(switches, switches_without);
       address = next;
       continue;
     }
+    if (index != 0 && index == skip_end)
+      switches.Join(switches_without);
 
     if (inst.OPCD == 18 || (inst.OPCD == 16 && IsAlwaysTaken(inst)))
     {
@@ -1939,10 +2013,16 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
         op.skipCount = skip.count;
         skip_else = skip.else_count != 0 ? index + skip.count : 0;
         skip_end = index + 1 + skip.count + skip.else_count;
+        switches_without = switches;
       }
       else if (op.branchTo == block->m_address && IsBusyWaitLoop(block, code, index))
       {
         op.branchAction = BranchAction::IdleLoop;
+      }
+      else if (IsCacheLoop(std::span(code, count)))
+      {
+        // The JIT runs all the rounds at once.
+        found_exit = true;
       }
       else
       {
@@ -1988,7 +2068,13 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
     else
     {
       UpdateReturns(&returns, rules, inst, op.opinfo);
-      found_exit = InstructionCanEndBlock(op) && !IsTrap(inst);
+      if (rules.passes_interrupt_switches && switches.IsSwitch(inst))
+      {
+        op.canEndBlock = false;
+        op.turnsInterruptsOff = switches.TurnsOff(inst);
+      }
+      switches.Update(inst, GetWrittenGPRs(inst, op.opinfo));
+      found_exit = op.canEndBlock && !IsTrap(inst);
     }
     address = next;
   }

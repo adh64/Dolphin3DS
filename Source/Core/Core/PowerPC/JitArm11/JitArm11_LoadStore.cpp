@@ -1211,7 +1211,7 @@ bool JitArm11::CompileDcbf(UGeckoInstruction inst)
   constexpr u32 LINE_SHIFT = 5;
 
   const u32* const lines_with_blocks = m_block_cache.GetBlockBitSet();
-  if (!CanUseFastMemory() || !HasUsualCodeAddresses() || !lines_with_blocks)
+  if (!CanUseFastMemory() || !CanCheckForBlocks())
     return false;
 
   // R0 = where the line is in the bit set, times 32.
@@ -1244,13 +1244,12 @@ void JitArm11::FlushLines(u32 address, u32 count)
   constexpr u32 MEM2_SIZE = JitArm11BlockCache::VALID_BLOCK_MEM2_SIZE;
   constexpr u32 LINES_PER_WORD = 32;
 
-  const u32* const lines_with_blocks =
-      HasUsualCodeAddresses() ? m_block_cache.GetBlockBitSet() : nullptr;
+  const u32* const lines_with_blocks = m_block_cache.GetBlockBitSet();
   while (count > 0)
   {
     const u32 mem1_offset = address - MEM1_ADDRESS;
     const u32 mem2_offset = address - MEM2_ADDRESS;
-    if (lines_with_blocks && (mem1_offset < MEM1_SIZE || mem2_offset < MEM2_SIZE))
+    if (mem1_offset < MEM1_SIZE || mem2_offset < MEM2_SIZE)
     {
       const u32 line =
           (mem1_offset < MEM1_SIZE ? mem1_offset : MEM1_SIZE + mem2_offset) / GUEST_LINE_SIZE;
@@ -1272,8 +1271,11 @@ void JitArm11::FlushLines(u32 address, u32 count)
 
 // Whether the instruction BATs map the RAM's cached addresses as they do in every game. The JIT
 // starts over when they change.
-bool JitArm11::HasUsualCodeAddresses() const
+bool JitArm11::CanCheckForBlocks() const
 {
+  if (!m_ppc_state.msr.IR || !m_block_cache.GetBlockBitSet())
+    return false;
+
   const PowerPC::BatTable& ibat = m_mmu.GetIBATTable();
   const auto is_usual = [&ibat](u32 address, u32 physical, u32 size) {
     for (u32 offset = 0; offset < size; offset += PowerPC::BAT_PAGE_SIZE)
@@ -1287,7 +1289,6 @@ bool JitArm11::HasUsualCodeAddresses() const
     }
     return true;
   };
-  return m_ppc_state.msr.IR &&
-         is_usual(MEM1_ADDRESS, 0x00000000, JitArm11BlockCache::VALID_BLOCK_MEM1_SIZE) &&
+  return is_usual(MEM1_ADDRESS, 0x00000000, JitArm11BlockCache::VALID_BLOCK_MEM1_SIZE) &&
          is_usual(MEM2_ADDRESS, 0x10000000, JitArm11BlockCache::VALID_BLOCK_MEM2_SIZE);
 }

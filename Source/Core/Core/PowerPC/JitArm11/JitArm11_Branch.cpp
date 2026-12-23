@@ -730,6 +730,13 @@ bool JitArm11::IsSupervisorMode() const
   return m_ppc_state.msr.PR == 0;
 }
 
+// Whether blocks may go on after an mtmsr that changes nothing but EE. CompileMtmsr mustn't refuse
+// it then.
+bool JitArm11::CanPassInterruptSwitches() const
+{
+  return !bJITOff && !bJITSystemRegistersOff && IsSupervisorMode();
+}
+
 bool JitArm11::CompileMfmsr(UGeckoInstruction inst)
 {
   if (!IsSupervisorMode())
@@ -742,8 +749,36 @@ bool JitArm11::CompileMfmsr(UGeckoInstruction inst)
 }
 
 // OSDisableInterrupts and OSRestoreInterrupts, called all the time, change nothing but EE.
+void JitArm11::EmitInterruptSwitch(UGeckoInstruction inst)
+{
+  const u32 next_pc = js.op->address + 4;
+  const u32 cycles = js.downcountAmount;
+  const Reg value = ReadGuest(inst.RS, R0);
+  REV(R3, value);
+  STR(R3, PPC_REG, PPCSTATE_OFF(msr));
+  if (js.op->turnsInterruptsOff)
+    return;
+
+  // With interrupts on, pending exceptions are taken here.
+  UReg_MSR ee{};
+  ee.EE = 1;
+  TST(value, Operand2::Imm(ee.Hex));
+  LDR(R2, PPC_REG, PPCSTATE_OFF(Exceptions), CC_NE);
+  CMP(R2, Operand2::Imm(0), CC_NE);
+  const SlowBranch pending = BranchToSlow(CC_NE);
+  AddFarCode(pending.branch, [this, regs = pending.regs, compares = m_compares, next_pc, cycles] {
+    EmitPendingCompares(compares, regs);
+    EmitExceptionExit(regs, next_pc, cycles);
+  });
+}
+
 bool JitArm11::CompileMtmsr(UGeckoInstruction inst)
 {
+  if (!js.op->canEndBlock)
+  {
+    EmitInterruptSwitch(inst);
+    return true;
+  }
   if (!IsSupervisorMode() || js.op->branchAction != PPCAnalyst::BranchAction::Normal)
     return false;
 

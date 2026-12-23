@@ -359,15 +359,16 @@ void JitArm11::LogProfile()
                           CpuProfile::DescribeEvents(CpuProfile::Core::EmulatedCpu)));
   }
 
-  LogReport(
-      fmt::format("since the last report, ran {} time slices, compiled {} blocks, ran {} in "
-                  "the interpreter and looked up {}; compiled {} hot ones, now {} in {} KiB; "
-                  "changed the format of FPRs {} times, and compiled {} blocks again for that",
-                  std::exchange(m_slices, 0), std::exchange(m_compiled_blocks, 0),
-                  std::exchange(m_first_runs, 0), std::exchange(m_slow_dispatches, 0),
-                  std::exchange(m_compiled_hot_blocks, 0), m_hot_blocks.size(),
-                  (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
-                  std::exchange(m_format_repairs, 0), std::exchange(m_format_changes, 0)));
+  LogReport(fmt::format(
+      "since the last report, ran {} time slices with {} short breaks, compiled {} "
+      "blocks, ran {} in the interpreter and looked up {}; compiled {} hot ones, now {} "
+      "in {} KiB; changed the format of FPRs {} times, and compiled {} blocks again for "
+      "that",
+      std::exchange(m_slices, 0), std::exchange(m_short_breaks, 0),
+      std::exchange(m_compiled_blocks, 0), std::exchange(m_first_runs, 0),
+      std::exchange(m_slow_dispatches, 0), std::exchange(m_compiled_hot_blocks, 0),
+      m_hot_blocks.size(), (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
+      std::exchange(m_format_repairs, 0), std::exchange(m_format_changes, 0)));
   LogBusyBlocks();
   LogPaths();
   LogCalls();
@@ -423,7 +424,7 @@ void JitArm11::LogBusyBlocks()
     const JitBlock* const block = m_block_cache.GetBlockFromStartAddress(address, blocks[i].flags);
     if (!block)
       continue;
-    const bool is_hot = block->near_begin >= m_hot_code.begin && block->near_begin < m_hot_code.end;
+    const bool is_hot = m_hot_code.Contains(block->near_begin);
     fmt::format_to(std::back_inserter(text),
                    " {} instructions, {} bytes, {:.2f}% of the cycles{}{}", block->originalSize,
                    block->near_end - block->near_begin, blocks[i].cycles * 100 / samples,

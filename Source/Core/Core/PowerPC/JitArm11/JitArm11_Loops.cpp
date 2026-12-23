@@ -529,9 +529,9 @@ void JitArm11::EmitLoopBackMoves()
       MOVI2R(HOME_REGS[index], ConstantValue(guest) + offset);
       continue;
     }
-    if (IsSteady(guest) && guest != 1 && offset == GetRamArea(Target::MEM1).host_offset)
+    if (const auto place = FindGlobals(guest, offset); place && IsSteady(guest))
     {
-      LDR(HOME_REGS[index], PPC_REG, CTX_OFF(steady_hosts) + SteadyIndex(guest) * 4);
+      LDR(HOME_REGS[index], PPC_REG, *place);
       continue;
     }
     LDR(HOME_REGS[index], PPC_REG, GuestOffset(guest));
@@ -574,15 +574,14 @@ void JitArm11::EmitLoopBack(u32 cycles, const LiveSet& live)
 
 // --- Loops over the lines of the data cache ---
 
-// The SDK's functions for a range of memory consist of such a loop, and games run them over all
-// that they give to the GPU:
-//   dcbf 0, rB (or dcbst or dcbi); addi rB, rB, 32; bdnz
-// Without an emulated data cache, there's so little to do that C++ takes many lines at once.
+// Games run these loops over all that they give to the GPU. Without an emulated data cache, there's
+// so little to do that C++ takes many lines at once.
 bool JitArm11::CompileCacheLoop()
 {
   constexpr u32 LAST = 2;
   if (m_is_compatible || !CanUseFastMemory() || m_round_end != LAST || !m_op_info[LAST].loops ||
-      bJITOff || bJITLoadStoreOff || bJITIntegerOff || bJITBranchOff)
+      bJITOff || bJITLoadStoreOff || bJITIntegerOff || bJITBranchOff ||
+      !PPCAnalyst::PPCAnalyzer::IsCacheLoop(std::span(m_code_buffer).first(LAST + 1)))
   {
     return false;
   }
@@ -594,24 +593,16 @@ bool JitArm11::CompileCacheLoop()
       return false;
   }
 
-  const UGeckoInstruction first = m_code_buffer[0].inst;
-  const UGeckoInstruction second = m_code_buffer[1].inst;
-  const UGeckoInstruction last = m_code_buffer[LAST].inst;
-  constexpr u32 BDNZ_MASK = BO_DONT_CHECK_CONDITION | BO_DONT_DECREMENT_FLAG | BO_BRANCH_IF_CTR_0;
-  const bool is_flush = first.SUBOP10 == 86;
-  const bool is_known =
-      is_flush || first.SUBOP10 == 54 || (first.SUBOP10 == 470 && IsSupervisorMode());
-  if (first.OPCD != 31 || !is_known || first.RA != 0 || first.RB == 0 || second.OPCD != 14 ||
-      second.RA != first.RB || second.RD != first.RB || second.SIMM_16 != GUEST_LINE_SIZE ||
-      last.OPCD != 16 || (last.BO & BDNZ_MASK) != BO_DONT_CHECK_CONDITION)
-  {
+  const UGeckoInstruction inst = m_code_buffer[0].inst;
+  const bool is_dcbf = inst.SUBOP10 == 86;
+  const bool is_dcbi = inst.SUBOP10 == 470;
+  if ((is_dcbf && !CanCheckForBlocks()) || (is_dcbi && !IsSupervisorMode()))
     return false;
-  }
 
   LDR(R0, PPC_REG, CTX_OFF(jit));
-  MOV(R1, Operand2::Imm(first.RB));
+  MOV(R1, Operand2::Imm(inst.RB));
   MOV(R2, Operand2::Imm(cycles));
-  MOV(R3, Operand2::Imm(is_flush ? 1 : 0));
+  MOV(R3, Operand2::Imm(is_dcbf ? 1 : 0));
   SETEND(false);
   STR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
   QuickCall(reinterpret_cast<const void*>(&JitArm11::RunCacheLoop));
@@ -624,7 +615,7 @@ bool JitArm11::CompileCacheLoop()
 }
 
 // Returns CTR: how many rounds are left.
-u32 JitArm11::RunCacheLoop(JitArm11* jit, u32 guest, u32 cycles, bool is_flush)
+u32 JitArm11::RunCacheLoop(JitArm11* jit, u32 guest, u32 cycles, bool is_dcbf)
 {
   PowerPC::PowerPCState& state = jit->m_ppc_state;
   const u32 address = state.gpr[guest];
@@ -632,7 +623,7 @@ u32 JitArm11::RunCacheLoop(JitArm11* jit, u32 guest, u32 cycles, bool is_flush)
   // All rounds that start in this time slice. (If the counter is 0, there are 2^32 of them.)
   const u32 slice = static_cast<u32>(std::max(state.downcount, 1));
   const u32 rounds = std::min(counter - 1, (slice - 1) / cycles) + 1;
-  if (is_flush)
+  if (is_dcbf)
     jit->FlushLines(address, rounds);
   state.gpr[guest] = address + rounds * GUEST_LINE_SIZE;
   CTR(state) = counter - rounds;

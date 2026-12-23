@@ -582,6 +582,29 @@ bool CoreTimingManager::UseSyncOnSkipIdle() const
   return m_config_sync_on_skip_idle;
 }
 
+bool CoreTimingManager::TryStartNextSlice()
+{
+  auto& ppc_state = m_system.GetPPCState();
+  if (!m_ts_queue.Empty() || m_event_queue.empty() || ppc_state.Exceptions != 0)
+    return false;
+  const s64 now =
+      m_globals.global_timer + m_globals.slice_length - DowncountToCycles(ppc_state.downcount);
+  const s64 next_event = m_event_queue.front().time;
+  if (next_event <= now)
+    return false;
+  int length = static_cast<int>(std::min<s64>(next_event - now, MAX_SLICE_LENGTH));
+#ifdef __3DS__
+  // (Something has to look at the time after that.)
+  if (m_sample_clock.IsTimed())
+    return false;
+  length = m_sample_clock.StartSlice(now, length);
+#endif
+  m_globals.global_timer = now;
+  m_globals.slice_length = length;
+  ppc_state.downcount = CyclesToDowncount(length);
+  return true;
+}
+
 void CoreTimingManager::LogPendingEvents() const
 {
   auto clone = m_event_queue;

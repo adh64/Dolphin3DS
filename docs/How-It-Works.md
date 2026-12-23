@@ -189,9 +189,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   `svcControlProcessMemory`).
   * **Registers:** the game registers a block uses most stay in ARM and VFP registers (six to eight
     integer and up to twelve floating-point ones), also across the rounds of a loop. Before compiling
-    a block, the JIT works out which results are read later, and doesn't store the others. When a
-    function calls another one or returns, that goes by the rules that the GameCube's and the Wii's
-    compilers follow: they say which registers a function may leave garbage in.
+    a block, the JIT works out which results are read later, and doesn't store the others. For that,
+    it also looks through the code that comes after the block, at up to 60 instructions, or 200 for
+    busy code. When a function calls another one or returns, that goes by the rules that the
+    GameCube's and the Wii's compilers follow: they say which registers a function may leave garbage
+    in.
   * **Copies and small sums** cost nothing at first. The JIT only notes that a game register is
     another value plus a constant, and adds it once something needs the sum itself. Loads and stores
     take the constant as their own offset. In a loop that goes through arrays, they also move the
@@ -211,6 +213,9 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     memory at the host address, so the 3DS's CPU raises a data abort. Dolphin3DS catches it, and
     compiles the block again for that. Hardware registers and everything else that isn't RAM take
     Dolphin's normal path.
+  * **Global variables:** GameCube and Wii games have two registers that always point to their small
+    global variables. The host addresses of these variables are known as long as both stay the same,
+    so the JIT keeps a table of them.
   * **The test of that:** at each game start, the JIT tries a few data aborts first. If they can't be
     caught, or if the app didn't get to the end of this test the last time (then
     `Config/Dolphin3DS.abort-test` is still there), a block checks each pointer once before it uses
@@ -247,6 +252,9 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     three times: which way each branch goes, and which functions get called from where. The new block
     follows that path for up to 128 instructions, into the functions and back out of them, and leaves
     the rest to short exits.
+  * **Interrupts:** games switch interrupts off and back on thousands of times a second, around
+    whatever an interrupt must not see half done. The block of a busy function goes on after that. It
+    only leaves for an interrupt that has been waiting when they come back on.
   * **Short loops:** a busy loop of up to 16 instructions that usually goes around many times gets up
     to four rounds in one block, one behind the other. That saves most of the jumps, and the JIT can
     reorder the instructions of different rounds (see below).
@@ -319,7 +327,9 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   own shaders and pipelines up to date with each of them, which nothing here needs.
 * **Timed events:** Dolphin's emulated TV output and sound transfer wake up about 36,000 times a
   second, mostly to count. Here they wake up when something happens that the game can see, and
-  catch up on the counting when it looks.
+  catch up on the counting when it looks. Dolphin also stops the game's code after 50,000 cycles at
+  the latest, and the JIT needs a few more stops to find busy code. If no event is due then, the code
+  goes on right away instead of leaving for Dolphin's main loop.
 * **Sound mixing:** a real console's DSP mixes the game's sounds beside its CPU. Here, core 3 does. The
   game gets the DSP's answer about as late as on a real console, or once the mixing is done. It only
   has to wait if that isn't the case until shortly before the next piece of sound. 240 made-up games

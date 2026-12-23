@@ -55,7 +55,8 @@
 //   - A compare is done right at the branch that tests it, which then uses the ARM flags.
 //   - A block that loops to itself keeps its registers from one round to the next.
 //   - r1, r2 and r13 point at the stack and at small data for good, which is checked where they
-//     change instead of where they are used. For r2 and r13, the host addresses are kept ready.
+//     change instead of where they are used. For r2 and r13, the host addresses of all that data
+//     are kept ready.
 
 #pragma once
 
@@ -232,6 +233,7 @@ public:
   void OnSpeculationFailed(const SpeculationExit& exit);
   const u8* RepairFormats(u32 address);
   void OnSummaryOverflow();
+  bool StartNextSlice();
   // Called by the hook in the function that ends a frame (see DrawCode::Skipper).
   void OnFrameEnd();
   bool CheckPointerCall(u32 function, u32 tag);
@@ -311,6 +313,8 @@ private:
   void RunCode(const u8* entry);
   void PrepareToRun();
   void RunBlock();
+  // More entries of calls than this on the stack are left by calls that don't return.
+  static constexpr u32 MAX_STACK_USE = 0x1000;
 
   // --- Memory for blocks ---
 
@@ -338,6 +342,7 @@ private:
     u8* last_block_end = nullptr;
     bool was_full = false;
 
+    bool Contains(const u8* code) const { return code >= begin && code < end; }
     size_t GetSize() const { return static_cast<size_t>(end - begin); }
     size_t GetFreeSpace() const { return static_cast<size_t>(oldest_block - next_block); }
     void Reset()
@@ -554,13 +559,43 @@ private:
 
   // --- What's needed after the block (JitArm11_Returns.cpp) ---
 
-  // Looks at the code there.
-  LiveSet LiveAt(u32 address, PPCAnalyst::ReturnTracker returns, int branches = 1);
-  LiveSet LiveAtExit(const PPCAnalyst::CodeOp& op, PPCAnalyst::ReturnTracker returns);
+  // Where the program may leave the block.
+  struct BlockExit
+  {
+    u32 index;             // of the instruction; after the last one: their number
+    u16 code_ahead;        // what comes next: an index into m_code_ahead
+    LiveSet unused_loads;  // see GetLoads
+  };
+  // A piece of the code after that, up to the next branch.
+  static constexpr u16 NO_CODE = 0xFFFF;
+  struct CodeAhead
+  {
+    u32 address = 0xFFFFFFFF;  // not known
+    PPCAnalyst::ReturnTracker returns{};
+    bool is_waiting = false;
+    bool is_read = false;
+    std::array<u16, 2> next = {NO_CODE, NO_CODE};  // where it leads to: indices of m_code_ahead
+    LiveSet undecided{};  // what the program may get here with, not read or overwritten yet
+    LiveSet decided{};    // what this code reads or overwrites
+    LiveSet live{};       // what's needed at its start
+    LiveSet returned{};   // what it may return to an unknown caller, needed or not
+  };
+  u16 FindCodeAhead(u32 address, const PPCAnalyst::ReturnTracker& returns);
+  u16 FindCodeAtExit(const PPCAnalyst::CodeOp& op, PPCAnalyst::ReturnTracker returns);
+  void VisitCodeAhead(u16 index, const LiveSet& undecided);
+  void ReadCodeAhead(u16 index, int* instructions_left);
+  void LookAhead();
+  LiveSet LiveAt(const BlockExit& exit) const;
   bool CheckCalls();
   bool CheckCall(UGeckoInstruction inst, u32 address);
   void CheckInterpretedCall(u32 address);
-  LiveSet FindReads(u32 address, LiveSet registers, int branches) const;
+  struct ReadsAfterCall
+  {
+    LiveSet known;
+    LiveSet interrupted;  // what the program that was interrupted gets back
+  };
+  ReadsAfterCall FindReads(u32 address, LiveSet registers, int branches,
+                           bool has_jumped = false) const;
   LiveSet LiveAfterReturn(u32 address) const;
   struct SimpleFunction
   {
@@ -747,6 +782,12 @@ private:
     return guest == 13 ? 2 : guest == 1 || guest == 2 ? static_cast<int>(guest) - 1 : -1;
   }
   bool IsSteady(u32 guest) const;
+  // Where the JIT's context has the host address of what's this far from what r2 or r13 points at
+  // (while that's steady), if it does. The offset includes the one of MEM1's host addresses.
+  std::optional<s32> FindGlobals(u32 guest, u32 offset) const;
+  // Which of these host addresses is best for the current instruction and the next ones that go
+  // through the guest register: how far that is from what it points at.
+  s32 ChooseGlobals(u32 guest) const;
   // After instructions that change them. If one doesn't point there anymore, the block is left at
   // resume_pc.
   void EmitSteadyGuestUpdates(u32 resume_pc, u32 cycles);
@@ -1014,7 +1055,7 @@ private:
   void EmitLoopEntry();
   void EmitLoopEntryFPRs();
   bool CompileCacheLoop();
-  static u32 RunCacheLoop(JitArm11* jit, u32 guest, u32 cycles, bool is_flush);
+  static u32 RunCacheLoop(JitArm11* jit, u32 guest, u32 cycles, bool is_dcbf);
   void FlushLines(u32 address, u32 count);
   void EmitLoopBack(u32 cycles, const LiveSet& live);
   void EmitLoopBackMoves();
@@ -1108,6 +1149,7 @@ private:
   bool CompileSystemRegister(UGeckoInstruction inst);
   bool CompileMfmsr(UGeckoInstruction inst);
   bool CompileMtmsr(UGeckoInstruction inst);
+  void EmitInterruptSwitch(UGeckoInstruction inst);
   bool CompileFloatLoadStore(UGeckoInstruction inst);
   bool CompileFloat(UGeckoInstruction inst);            // opcodes 59 and 63
   bool CompilePaired(UGeckoInstruction inst);           // opcode 4 arithmetic and moves
@@ -1134,6 +1176,7 @@ private:
   void EmitReadCRBit(u32 bit, Reg dest);
   void EmitWriteCRBit(u32 bit, Reg value, int known);
   bool IsSupervisorMode() const;
+  bool CanPassInterruptSwitches() const;
   void EmitTakenBranch(const PPCAnalyst::CodeOp& op, u32 cycles);
   void EmitBranchToRegister(RegState* regs, u32 guest, bool link, u32 pc, u32 cycles,
                             const LiveSet& live);
@@ -1194,7 +1237,8 @@ private:
       AddAccessExit();
   }
   bool CanUseFastMemory() const;
-  bool HasUsualCodeAddresses() const;
+  // Whether the block cache's bit set of lines with blocks can be used with the game's addresses.
+  bool CanCheckForBlocks() const;
   Arm11Gen::Indexing PrepareBaseAccess(const Address& address, u32 size, Reg* base, s32* offset);
   // Brings an offset that got too big, but wouldn't be without the home register's, into range.
   void LimitPlaceOffset(const Address& address, s32 limit, s32* offset);
@@ -1421,6 +1465,10 @@ private:
     u32 end;
   };
   std::vector<AddressRange> m_looked_at;
+  std::vector<BlockExit> m_exits;
+  std::vector<CodeAhead> m_code_ahead;
+  std::vector<u16> m_waiting_code;  // the pieces that LookAhead still has to go through
+  LiveSet m_changes;                // the registers that the block may change
 
   RegState m_regs;
   std::array<u64, HOME_REGS.size()> m_guests_in{};  // the guests that each home register has
@@ -1625,6 +1673,7 @@ private:
   u32 m_first_runs = 0;
   u32 m_slow_dispatches = 0;  // blocks that weren't in the dispatch table
   u32 m_slices = 0;
+  u32 m_short_breaks = 0;                   // between two of those slices, by StartNextSlice()
   std::unordered_set<u32> m_logged_blocks;  // their code is in the log
   static inline std::atomic<bool> s_profile_requested{false};
 
@@ -1648,6 +1697,8 @@ private:
 
   std::array<LastStep, 64> m_last_steps{};
   u32 m_step_count = 0;
+  u32 m_run_start = 0;    // where the generated code went on after the last step
+  u64 m_timed_since = 0;  // if the timing slice is a timed one: when the code went on, in ticks
 
   // Blocks in which timing slices ended, and how many (more than in others that share the place).
   // This many make a block hot.

@@ -91,6 +91,8 @@ int OSSaveContext(Context*);
 void OSLoadContext(Context*) __attribute__((noreturn));
 void DecrementerEntry(int, Context*);
 void SwitchFPUContext(int, Context*);
+void SaveFPUContext(int, int, Context*);
+void LoadFPUContext(int, Context*);
 
 #define LOW(offset, type) (*(volatile type*)(0x80000000 + (offset)))
 #define current ((Thread*)LOW(CURRENT_THREAD, u32))
@@ -141,6 +143,19 @@ static void SetCurrentContext(Context* c)
   LOW(VIRTUAL_CONTEXT, u32) = (u32)c;
   LOW(PHYSICAL_CONTEXT, u32) = (u32)c & 0x3FFFFFFF;
   u32 msr;
+#ifdef SWITCHES_FPU_AT_ONCE
+  // The other way: a thread gets its registers back in the middle of C code, long before it goes
+  // on.
+  asm volatile("mfmsr %0; ori %0,%0,0x2002; mtmsr %0; isync" : "=r"(msr));
+  c->srr1 |= 0x2000;
+  Context* const last = (Context*)LOW(FPU_CONTEXT, u32);
+  if (last == c)
+    return;
+  if (last)
+    SaveFPUContext(0, 0, last);
+  LoadFPUContext(0, c);
+  LOW(FPU_CONTEXT, u32) = (u32)c;
+#else
   if ((Context*)LOW(FPU_CONTEXT, u32) == c)
   {
     c->srr1 |= 0x2000;
@@ -151,6 +166,7 @@ static void SetCurrentContext(Context* c)
     c->srr1 &= ~0x2000;
     asm volatile("mfmsr %0; rlwinm %0,%0,0,19,17; ori %0,%0,2; mtmsr %0; isync" : "=r"(msr));
   }
+#endif
 }
 
 static void ClearContext(Context* c)
