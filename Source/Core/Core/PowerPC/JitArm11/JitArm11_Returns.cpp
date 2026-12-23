@@ -8,9 +8,10 @@
 // Config::MAIN_JIT_CALLING_CONVENTION.) That alone would be risky, as games have parts written in
 // assembly language too. So:
 //
-// - CheckCalls looks at the code after each call before it runs for the first time. If that reads
-//   an undefined register, or returns from an exception with it, that register is stored at the
-//   returns of the function that was called, or at all returns if that isn't known.
+// - CheckCall looks at the code after each call before it runs for the first time, in a block or in
+//   the interpreter. If that reads an undefined register, or returns from an exception with it,
+//   that register is stored at the returns of the function that was called, or at all returns if
+//   that isn't known.
 // - The stores are only left out if the function returns to where it was called from. A jump to
 //   anywhere else through LR does them (see EmitReturnExit).
 //
@@ -224,39 +225,63 @@ bool JitArm11::CheckCalls()
   for (u32 i = 0; i < code_block.m_num_instructions; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
-    if (!SetsLR(op.inst) || op.branchTo == op.address + 4)
-      continue;
-    LiveSet reads = FindReads(op.address + 4, LIVE_ALL & ~m_live_after_return, CALL_CHECK_BRANCHES);
-    if (reads.IsEmpty())
-      continue;
-    bool is_news = false;
-    if (const std::optional<SimpleFunction> function =
-            op.inst.OPCD == 16 || op.inst.OPCD == 18 ? LookAtFunction(op.branchTo) : std::nullopt)
+    if (SetsLR(op.inst) && op.branchTo != op.address + 4 && !CheckCall(op.inst, op.address))
+      is_fine = false;
+  }
+  return is_fine;
+}
+
+// The same for the call at address.
+bool JitArm11::CheckCall(UGeckoInstruction inst, u32 address)
+{
+  LiveSet reads = FindReads(address + 4, LIVE_ALL & ~m_live_after_return, CALL_CHECK_BRANCHES);
+  if (reads.IsEmpty())
+    return true;
+  bool is_news = false;
+  if (const std::optional<SimpleFunction> function =
+          inst.OPCD == 16 || inst.OPCD == 18 ? LookAtFunction(GetBranchTarget(inst, address)) :
+                                               std::nullopt)
+  {
+    // Functions that save or restore registers don't touch those that they aren't told to: what's
+    // read was there before the call.
+    reads &= function->writes;
+    for (const u32 return_address : function->returns)
     {
-      // Functions that save or restore registers don't touch those that they aren't told to: what's
-      // read was there before the call.
-      reads &= function->writes;
-      for (const u32 address : function->returns)
-      {
-        LiveSet& more = m_more_after_return[address];
-        is_news |= !(reads & ~more).IsEmpty();
-        more |= reads;
-      }
+      LiveSet& more = m_more_after_return[return_address];
+      is_news |= !(reads & ~more).IsEmpty();
+      more |= reads;
     }
-    else
-    {
-      m_live_after_return |= reads;
-      is_news = true;
-    }
-    if (!is_news)
-      continue;
+  }
+  else
+  {
+    m_live_after_return |= reads;
+    is_news = true;
+  }
+  if (is_news)
+  {
     NOTICE_LOG_FMT(DYNA_REC,
                    "JitArm11: the code after the call at {:08x} uses more than what functions "
                    "usually return ({:x} {:x})",
-                   op.address, reads.regs, reads.fprs);
-    is_fine = false;
+                   address, reads.regs, reads.fprs);
   }
-  return is_fine;
+  return !is_news;
+}
+
+// Called when the interpreter has run a branch at address that was taken. If that was a call, the
+// function's blocks may be there already.
+void JitArm11::CheckInterpretedCall(u32 address)
+{
+  if (!m_follows_convention || LR(m_ppc_state) != address + 4)
+    return;
+  const u32 next = m_mmu.TryReadInstruction(address + 4).hex;
+  CheckedCall& checked_call = m_checked_calls[(address / 4) % m_checked_calls.size()];
+  if (checked_call.address == address && checked_call.next == next)
+    return;
+  checked_call = {address, next};
+  analyzer.ForgetInstructions();
+  const UGeckoInstruction inst = analyzer.ReadInstruction(address).hex;
+  if (SetsLR(inst) && !CheckCall(inst, address))
+    ClearCache();
 }
 
 // Which of these registers the code at address reads before it overwrites them, as far as a look at

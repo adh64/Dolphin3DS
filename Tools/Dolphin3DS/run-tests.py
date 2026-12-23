@@ -30,9 +30,15 @@ JIT_SETTINGS = {
     "compatible": {"COMPAT": "1", "TIERS": "1"},
 }
 
-# What there's more of in random programs, in percent: accesses to arrays and loops with pointers, or
-# short branches.
-RANDOM_PROGRAMS = [{}, {"ARRAYS": "50"}, {"ARRAYS": "40", "SKIPS": "20"}, {}]
+# What there's more of in random programs, in percent: accesses to arrays and loops with pointers,
+# or short branches. The last ones keep to the rules for function calls, start in the interpreter,
+# and only sometimes take the usual path of their hot blocks.
+RANDOM_PROGRAMS = [
+    {},
+    {"ARRAYS": "50"},
+    {"ARRAYS": "40", "SKIPS": "20"},
+    {"ABI": "1", "FIRSTRUNS": "1", "HISTORY": "60"},
+]
 
 # LEARN is when to find out which code can be skipped.
 FRAMES_SETTINGS = [

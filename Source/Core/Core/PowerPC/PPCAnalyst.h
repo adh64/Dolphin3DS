@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <unordered_set>
 #include <vector>
@@ -311,6 +312,8 @@ public:
                        const PathRules& rules) const;
   // For the rest of the block's compilation.
   PowerPC::TryReadInstResult ReadInstruction(u32 address) const { return m_reader.Read(address); }
+  // Has to be called before ReadInstruction if the emulated CPU has run since the last analysis.
+  void ForgetInstructions() const { m_reader.Clear(); }
 
 private:
   enum class ReorderType
@@ -343,11 +346,14 @@ private:
     };
     End end = End::Leaves;
     u32 instructions = 0;
+    // About how often the program goes this way before it leaves it once.
+    u32 in_a_row = std::numeric_limits<u32>::max();
   };
   UsualPath FindUsualPath(u32 start, u32 max_instructions, const PathRules& rules,
                           std::size_t max_depth) const;
   std::optional<u32> GetCallLength(u32 function, u32 caller, u32 max_instructions,
                                    const PathRules& rules, std::size_t max_depth) const;
+  static u32 GetRoundsPerBlock(const UsualPath& path);
 
   // How long the usual path may be, and functions along it that are called from elsewhere, too.
   static constexpr u32 MAX_USUAL_PATH = 128;
@@ -370,8 +376,12 @@ private:
   {
     u8 count = 0;
     u8 else_count = 0;
+
+    // Whether the block goes on after it. If the branch hardly ever leads elsewhere, leaving out
+    // more than a few instructions that never run is worth an exit.
+    bool IsPartOfPath(bool is_sure, bool is_taken) const;
   };
-  ShortSkip FindShortSkip(const CodeOp& branch, u32 block_start) const;
+  ShortSkip FindShortSkip(UGeckoInstruction inst, u32 address, u32 block_start) const;
   bool CanBeInLoop(u32 start) const;
   LoopPath FindLoopPath(u32 start) const;
 
