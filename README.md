@@ -8,10 +8,12 @@
 
 [![Release](https://img.shields.io/github/v/release/adh64/Dolphin3DS?label=release)](https://github.com/adh64/Dolphin3DS/releases)
 [![Downloads](https://img.shields.io/github/downloads/adh64/Dolphin3DS/total)](https://github.com/adh64/Dolphin3DS/releases)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/BSwpVhjmMV)
 ![Platform](https://img.shields.io/badge/platform-New%203DS%20%2F%20New%202DS%20XL-red)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](COPYING)
 
 [Download](https://github.com/adh64/Dolphin3DS/releases) •
+[Discord](https://discord.gg/BSwpVhjmMV) •
 [Speed](#how-fast-is-it) •
 [Install](#install) •
 [Controls](#controls) •
@@ -158,6 +160,8 @@ into `sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log`: what the game drew, what the ti
 a crash, in which piece of the game's code it started. Then open an
 [issue](https://github.com/adh64/Dolphin3DS/issues) with that file, the name of the game, and a photo
 if something looks wrong. If the console is stuck, hold the POWER button, and get the file afterwards.
+
+**Questions, or just want to talk about it?** Join the [Discord server](https://discord.gg/BSwpVhjmMV).
 
 Please don't report problems with this port to the Dolphin team, and don't send them its code. They have
 nothing to do with it, and they [don't accept code written by an AI](AGENTS.md).
