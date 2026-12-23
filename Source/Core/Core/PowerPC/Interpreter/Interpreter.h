@@ -38,8 +38,8 @@ public:
   int SingleStepInner();
   // Runs instructions, and counts the downcount down, until one of them doesn't go on to the one
   // behind it. Much faster than single steps, because it reads whole cache lines of instructions
-  // and leaves out whatever games don't need.
-  void RunUntilJump(u32 max_instructions);
+  // and leaves out whatever games don't need. Returns the address of the last instruction.
+  u32 RunUntilJump(u32 max_instructions);
   // Runs the instruction at the PC, which the caller has read already, and returns its cycles.
   int RunInstruction(UGeckoInstruction inst);
 

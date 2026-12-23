@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -22,6 +23,7 @@ public:
   {
     u32 next;      // where the branch mostly leads
     bool is_sure;  // whether it hardly ever leads elsewhere
+    u32 in_a_row;  // about how often it leads there before it leads elsewhere once
   };
 
   void Clear() { m_entries = {}; }
@@ -64,7 +66,8 @@ public:
     if (entry.address != address)
       return std::nullopt;
     return Guess{entry.next,
-                 entry.count >= SURE_COUNT && entry.count > SURE_RATIO * entry.count_elsewhere};
+                 entry.count >= SURE_COUNT && entry.count > SURE_RATIO * entry.count_elsewhere,
+                 u32{entry.count} / std::max<u32>(entry.count_elsewhere, 1)};
   }
 
 private:

@@ -520,6 +520,8 @@ private:
   LiveSet LiveAt(u32 address, PPCAnalyst::ReturnTracker returns, int branches = 1);
   LiveSet LiveAtExit(const PPCAnalyst::CodeOp& op, PPCAnalyst::ReturnTracker returns);
   bool CheckCalls();
+  bool CheckCall(UGeckoInstruction inst, u32 address);
+  void CheckInterpretedCall(u32 address);
   LiveSet FindReads(u32 address, LiveSet registers, int branches) const;
   LiveSet LiveAfterReturn(u32 address) const;
   struct SimpleFunction
@@ -1458,6 +1460,13 @@ private:
   LiveSet m_live_after_return = LIVE_ALL;
   // What more is needed after some of the return instructions, by their addresses.
   std::unordered_map<u32, LiveSet> m_more_after_return;
+  // Calls that ran in the interpreter and that CheckInterpretedCall doesn't need to look at again.
+  struct CheckedCall
+  {
+    u32 address = 0;
+    u32 next = 0;  // the instruction behind it: games load other code to the same place
+  };
+  std::array<CheckedCall, 2048> m_checked_calls;
 
   // Code is compiled for XER[SO] = 0 until it's seen set (games never do that).
   bool m_so_possible = false;

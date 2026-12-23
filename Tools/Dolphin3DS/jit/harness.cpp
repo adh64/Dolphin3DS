@@ -365,7 +365,9 @@ struct HarnessAccess
       const u32 i = read(a), op = i >> 26;
       if (U(100) >= percent)
         continue;
-      const u32 sure = U(3), somewhere = begin + 4 * U((end - begin) / 4);
+      static constexpr u32 COUNTS[] = {1, 4, 7, 50, 50};
+      const u32 count = COUNTS[U(5)], somewhere = begin + 4 * U((end - begin) / 4);
+      const u32 regularity = count == 50 ? 60 : 5;  // one of this many goes elsewhere
       if (op == 16 || op == 18)
       {
         const u32 offset = op == 16 ? u32(s32(s16(i & 0xFFFC))) : u32(s32(i << 6) >> 6) & ~3u;
@@ -373,31 +375,78 @@ struct HarnessAccess
         if (op == 18)
         {
           if (i & 1)
-            for (u32 n = 0; n < 1 + 3 * sure; ++n)
+            for (u32 n = 0; n < count; ++n)
               j.m_branch_history.AddCall(target, U(5) ? a : somewhere);
           continue;
         }
         const u32 next = U(12) == 0 ? somewhere : U(2) ? target : a + 4;
-        for (u32 n = 0; n < 1 + 3 * sure; ++n)
-          j.m_branch_history.Add(a, U(5) ? next : a + 4);
+        for (u32 n = 0; n < count; ++n)
+          j.m_branch_history.Add(a, U(regularity) ? next : a + 4);
       }
       else if (op == 19 && ((i >> 1) & 0x3FF) % 512 == 16)
-        for (u32 n = 0; n < 1 + 3 * sure; ++n)
-          j.m_branch_history.Add(a, U(5) ? somewhere : a + 4);
+        for (u32 n = 0; n < count; ++n)
+          j.m_branch_history.Add(a, U(regularity) ? somewhere : a + 4);
+    }
+  }
+  // If a hot block at the address would be a loop: as if the program had gone around that often.
+  static void RememberLoop(JitArm11& j, u32 address, u32 rounds)
+  {
+    using PPCAnalyst::BranchAction;
+    j.m_branch_history.Clear();
+    j.analyzer.AnalyzeUsualPath(address, &j.code_block, &j.m_code_buffer,
+                                {j.m_branch_history, j.m_hot_blocks, true});
+    const auto end = j.m_code_buffer.begin() + j.code_block.m_num_instructions;
+    const auto back = std::find_if(j.m_code_buffer.begin(), end, [&](const auto& op) {
+      return op.branchTo == address && op.branchAction == BranchAction::Normal;
+    });
+    if (back == end)
+      return;
+    for (auto op = j.m_code_buffer.begin(); op <= back; ++op)
+    {
+      if (op->inst.OPCD != 16 || op->branchAction == BranchAction::Skip)
+        continue;
+      const bool taken = op == back || op->branchAction == BranchAction::FollowConditional;
+      for (u32 n = 0; n < rounds; ++n)
+        j.m_branch_history.Add(op->address, taken ? op->branchTo : op->address + 4);
     }
   }
   static bool IsInHotRing(JitArm11& j, const JitBlock& b)
   {
     return b.near_begin >= j.m_hot_code.begin && b.near_begin < j.m_hot_code.end;
   }
-  // What it learned about the program so far.
-  static void Forget(JitArm11& j)
+  // What it learned about the program so far. The next one is between begin and end: which of its
+  // blocks are hot, which of those are still to be watched, and how often each block has run in
+  // the interpreter is made up.
+  static void Forget(JitArm11& j, u32 seed, u32 begin, u32 end)
   {
     j.m_format_notes.clear();
     j.m_gqr_failures.clear();
     j.m_access_targets.clear();
     j.m_steady_losses = {};
     j.m_so_possible = false;
+    j.m_more_after_return.clear();
+    j.m_checked_calls = {};
+    j.m_live_after_return = JitArm11::LIVE_ALL;
+    if (j.m_follows_convention)
+      j.m_live_after_return &= ~JitArm11::GetUndefinedAfterReturn();
+    j.m_branch_history.Clear();
+    j.m_hot_candidates = {};
+    j.m_hot_blocks.clear();
+    j.m_watches_left.clear();
+    std::mt19937 rng(seed);
+    for (u32 address = begin; address < end; address += 4)
+    {
+      if (rng() % 3 != 0)
+        continue;
+      j.m_hot_blocks.insert(address);
+      if (rng() % 3 == 0)
+        j.m_watches_left[address] = 1 + rng() % JitArm11::WATCHES;
+    }
+    if (j.m_interprets_first_runs)
+    {
+      for (u8& runs : j.m_runs)
+        runs = rng() % (3 * JitArm11::MIN_FIRST_RUNS);
+    }
   }
 };
 
@@ -714,7 +763,8 @@ static std::string Compare(const Snapshot& ref, const Snapshot& jit, bool check_
   }
   add("so_ov", a.xer_so_ov, b.xer_so_ov);
   add("stringctrl", a.xer_stringctrl, b.xer_stringctrl);
-  add("msr", a.msr.Hex, b.msr.Hex);
+  // (Interrupts, which clear POW, come at other times.)
+  add("msr", a.msr.Hex & ~0x00040000, b.msr.Hex & ~0x00040000);
 
   add("fpscr.low", a.fpscr.Hex & 0xFF, b.fpscr.Hex & 0xFF);
   add("lr", LR(a), LR(b));
@@ -1239,7 +1289,8 @@ int RunElf(const char* path, bool jit_only)
 
 // Compiles the blocks of the "Profile:" lines in a dolphin.log as if a game had come to them, and
 // writes their code to HOTDIR/hot_<address>.bin. With TICKS=n, runs each for about that long.
-// SETUP="r24=80500000 r30=1000 80bd4f58:80600000 ..." sets registers and words.
+// SETUP="r24=80500000 r30=1000 80bd4f58:80600000 ..." sets registers and words. With ROUNDS=n, the
+// JIT remembers that the program went along its loops that often.
 static int HotMain(int argc, char** argv)
 {
   FILE* f = fopen(argv[1], "r");
@@ -1316,6 +1367,8 @@ static int HotMain(int argc, char** argv)
         p = end;
       }
     }
+    if (const char* rounds = getenv("ROUNDS"))
+      HarnessAccess::RememberLoop(*g_jit, address, atoi(rounds));
     LR(*g_ppc) = END_PC;
     g_ppc->pc = g_ppc->npc = address;
     g_sim.insns = g_sim.calls = g_sim.now = g_sim.entries = g_sim.loads = g_sim.stores = 0;

@@ -1438,16 +1438,18 @@ struct Gen
 
   // After a call: new values for everything a function may have left anything in, except for CTR,
   // which the functions here leave alone. But sometimes something reads the old value: that's what
-  // JitArm11::CheckCalls is for.
+  // JitArm11::CheckCall is for. (Not too many, as it only looks at 32 instructions.)
   void DefineUndefined()
   {
+    constexpr u32 MAX_READS = 4;
     static constexpr u32 KEPT[] = {3, 4, 22, 23, 24, 25, 26, 27};
     static constexpr u32 KEPT_FPRS[] = {1, 14, 15, 16, 17, 18, 19, 20};
     std::vector<std::vector<u32>> parts;
     const bool breaks_rules = r.P(20);
+    u32 reads = 0;
     const auto add = [&](u32 define, u32 read) {
       parts.push_back({define});
-      if (breaks_rules && r.P(10))
+      if (breaks_rules && r.P(10) && reads++ < MAX_READS)
         parts.back().insert(parts.back().begin(), read);
     };
     for (const u32 g : {0, 5, 6, 7, 8, 9, 10, 11, 12})
@@ -1662,6 +1664,19 @@ static void FillMemory(Rng& r, bool bits)
     }
 }
 
+// Of MEM1 and MEM2, what isn't in a Shot. Hardly any program gets there.
+static void ClearOtherMemory()
+{
+  for (const auto& [memory, size] : {std::pair{g_ram, RAM_SIZE}, std::pair{g_exram, EXRAM_SIZE}})
+  {
+    if (madvise(memory + SNAP, size - SNAP, MADV_DONTNEED) != 0)
+    {
+      perror("madvise");
+      _exit(4);
+    }
+  }
+}
+
 struct Shot
 {
   Snapshot s;
@@ -1675,6 +1690,7 @@ struct Shot
   }
   void Restore()
   {
+    ClearOtherMemory();
     s.Restore();
     memcpy(g_exram, ex.data(), ex.size());
     memcpy(g_system->GetMemory().GetL1Cache(), l1.data(), l1.size());
@@ -1805,7 +1821,7 @@ static bool HasSubnormalSingle(const Snapshot& s)
 static std::string RunCase(const Case& c, bool verbose)
 {
   std::string diffs;
-  HarnessAccess::Forget(*g_jit);
+  HarnessAccess::Forget(*g_jit, c.seed, CODE, u32(CODE + c.code.size() * 4));
   g_jit->ClearCache();
   const int variants = getenv("VARIANTS") ? atoi(getenv("VARIANTS")) : 4;
   for (int variant = 0; variant < variants && diffs.empty(); ++variant)
@@ -1872,6 +1888,7 @@ static std::string RunCase(const Case& c, bool verbose)
       g_ppc->Exceptions |= EXCEPTION_EXTERNAL_INT;
     }
     g_gather.clear();
+    ClearOtherMemory();
     init.Take();
     g_max_ticks = g_system->GetCoreTiming().GetTicks() + 200000;
     g_saw_subnormal = false;

@@ -222,6 +222,8 @@ void JitArm11::WatchPath()
     const UGeckoInstruction inst = instruction.hex;
     if (inst.OPCD == 18 && inst.LK)
       m_branch_history.AddCall(m_ppc_state.pc, address);
+    if (m_ppc_state.pc != address + 4)
+      CheckInterpretedCall(address);
     // bc, bclr and bcctr, unless they're always taken.
     const bool is_branch =
         inst.OPCD == 16 || (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528));
@@ -250,8 +252,11 @@ bool JitArm11::IsFirstRun(u32 address)
 void JitArm11::InterpretBlock()
 {
   const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
-  if (!SkipDrawFunction())
-    m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
+  if (SkipDrawFunction())
+    return;
+  const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
+  if (m_ppc_state.pc != address + 4)
+    CheckInterpretedCall(address);
 }
 
 bool JitArm11::SkipDrawFunction()
