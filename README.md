@@ -196,6 +196,13 @@ submodules.
 
 The CIA ends up at `build-3ds/Dolphin3DS.cia`. A full build takes a while, as it's all of Dolphin.
 
+### Tests
+
+[`Tools/Dolphin3DS`](Tools/Dolphin3DS) has programs that check the JIT, the GPU renderer, the sound and
+the work on several cores on a PC, mostly by comparing them with Dolphin's own code. They need no 3DS and no
+game. There are also tools for reading crash dumps and logs. [Its readme](Tools/Dolphin3DS/README.md) says
+how to use them.
+
 ## How it works
 
 [docs/How-It-Works.md](docs/How-It-Works.md) describes it all in detail: the JIT, the GPU renderer, where
@@ -210,6 +217,7 @@ new or very different from Dolphin's:
 | [`Source/Core/Common/CTR`](Source/Core/Common/CTR) | Memory for code, CPU cores, profiler, and what the 3DS's system lacks |
 | [`Source/Core/AudioCommon/NDSPStream.cpp`](Source/Core/AudioCommon/NDSPStream.cpp) | Sound output |
 | [`Source/Core/InputCommon/ControllerInterface/CTR`](Source/Core/InputCommon/ControllerInterface/CTR) | Buttons, sticks and touch screen |
+| [`Tools/Dolphin3DS`](Tools/Dolphin3DS) | Tests that run on a PC, and tools for logs and crash dumps |
 
 The first commit after the initial one is Dolphin as it was
 ([`ff4754b`](https://github.com/dolphin-emu/dolphin/tree/ff4754bc25541bc47513dd09823c6aee5bc133ac)), so

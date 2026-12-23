@@ -1,0 +1,140 @@
+# Tests and tools for Dolphin3DS
+
+The programs in this folder check the new parts of Dolphin3DS on a PC: the JIT, the 3DS GPU renderer, the
+work on several cores, the sound. They need no 3DS, no 3DS emulator and no game. Most of them do the same
+thing twice, once with Dolphin3DS' code and once with Dolphin's own, and compare the results.
+
+They can't replace a try on a real 3DS, see [What they can't show](#what-they-cant-show).
+
+## Running the tests
+
+You need Linux on an x86-64 PC. On Ubuntu 24.04:
+
+```sh
+sudo apt install build-essential g++-multilib git python3 \
+                 gcc-powerpc-linux-gnu clang csmith libcsmith-dev
+```
+
+Then, in this folder:
+
+```sh
+make -j8              # the test programs
+make guest-programs   # the PowerPC programs that the JIT has to run
+./run-tests.py        # all tests, 2 to 3 minutes with 4 cores
+```
+
+- Everything ends up in the folder `build-tests` of the repository.
+- The first `make` gets the sources of libctru and citro3d from GitHub, for the test of the GPU renderer. It
+  also takes some files from before the port out of this repository's history, so it needs a clone. The ZIP
+  file isn't enough.
+- `./run-tests.py jit gpu-state` only runs the tests whose names start with that. `--list` shows all names.
+- The tests use random numbers. `--seed 100` takes others, and `--scale 10` tests ten times as much. After
+  a bigger change, both are a good idea.
+- `buttons` needs a build for the 3DS, too (`build-3ds.sh`). Without one, it's left out.
+
+## What the tests check
+
+| Tests | What has to be right |
+| --- | --- |
+| `jit-programs-*` | C and C++ programs from GCC and Clang with different settings, and random ones from [Csmith](https://github.com/csmith-project/csmith). They run with Dolphin's interpreter and with the real JIT, whose ARM11 code runs in a small simulator. Registers and memory have to be the same |
+| `jit-system-*` | A small operating system with threads, interrupts, timers and exceptions, written the way the GameCube's is. It checks itself |
+| `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers |
+| `jit-time` | The time base register |
+| `vertices` | Vertices in random formats, with random matrices, lights and texture coordinates. What the vertex converter and the shader for the 3DS GPU make of them has to be the same as with Dolphin's vertex loader, transform unit and clipper |
+| `vertices-changes` | The same if the converter is only told what changed since the last draw |
+| `vertices-copies` | The ARM11 code that the converter writes for copying vertices |
+| `gpu-start` | The renderer's own test at the first start of a game, on a GPU that works and on broken ones, and what it does when the GPU gets stuck |
+| `gpu-state` | Random scenes look the same whether the renderer only sends the GPU what changed, or everything for each draw |
+| `gpu-room` | The same with hardly any memory for textures |
+| `gpu-compare` | Pictures with vertices from the GPU, compared to those with vertices from Dolphin's code |
+| `gpu-numbers` | Infinite and huge numbers from the game never reach the 3DS GPU, which could get stuck |
+| `gpu-textures`, `gpu-depth` | Converted textures, and depth from textures |
+| `copies` | The colours of all formats for copies of the screen |
+| `commands`, `commands-ahead` | The fast reader for the game's graphics commands does the same as Dolphin's, in the same order |
+| `ahead` | A made-up game and the video core on two real threads, with the game running ahead of the video |
+| `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port |
+| `mixer` | A made-up game with sound: mixing on another core has to give the same memory, mails and interrupts as mixing right away |
+| `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
+| `buttons` | The 3DS build itself: each button arrives at the GameCube controller, the Wii Remote and the Nunchuk |
+
+The JIT's tests run in four ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
+compiled again along the usual path, and as `compatible`, like the app's `JIT (compat.)`.
+
+## When a test fails
+
+`build-tests/reports` has the whole output of each test, with the command for running it again. These help
+with finding the reason (all of them are environment variables, unless they are arguments):
+
+| Program | For a closer look |
+| --- | --- |
+| `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it |
+| `jit ELF` | `WATCH=80001234` lists what writes to this address, `TRACEPC=1` every jump. `SHOW=1` prints what the program says |
+| `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |
+| `vertices` | The third argument is how many failures it shows |
+| `ahead` | `RUN=n` for one of the games, `LOG=1` for Dolphin's log, `AHEAD=0` for a game that always waits for the video core |
+| `timing`, `fifo` | `CASE=n` with `OPS=1` (`timing`), `DUMP=n` with `OPS=1` (`fifo`) |
+
+Three more tests aren't part of `run-tests.py`, as there's no simple right or wrong for them:
+
+- `gpu pixels CASES SEED` compares the colours of random materials with Dolphin's. The 3DS GPU can't do all
+  that a GameCube can, so a few of them are only close.
+- `gpu materials 300 < dolphin.log` does that with the materials of a real game. Press SELECT in the game, and
+  the log has them.
+- `frameskip` shows what the automatic frame skipping does with different loads.
+
+## How fast is it?
+
+These programs count instructions, and estimate the cycles of the 3DS's CPU with a simple model of it (one
+instruction at a time, caches, waiting for results). It's good for comparing two versions of the same code.
+Real numbers are only in `dolphin.log`.
+
+```sh
+cd ../../build-tests
+# The JIT's code, block by block, for a program that's built like a game
+PROFILE=1 HOTPC=1 TOP=20 MAX=10000000 bin/jit guest-programs/game/game-O2.elf
+# The busiest blocks of a real game, 20,000 cycles of each
+TICKS=20000 bin/jit hot dolphin.log
+# Reading the controls, converting vertices, and the "CPU speed" lines of the log
+bin/control-cost
+env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost
+bin/cpu-speed
+```
+
+The last three run functions of the finished 3DS build, so they need one. `wii-remote ELF` prints what the
+emulated Wii Remote reports for a random sequence of buttons, to compare two builds.
+
+## Tools
+
+| Script | What it does |
+| --- | --- |
+| `crash-dump.py DUMP [ELF]` | Explains a crash dump of Luma3DS: registers, and with the ELF of the same build also the functions on the stack |
+| `game-code.py LOG` | Disassembles the busiest pieces of the game's code that a `dolphin.log` lists |
+| `code-checksum.py FILE...` | The checksum of the code in an ELF or CIA. The first line of `dolphin.log` has the same, so it says which build a log is from |
+| `assemble-shaders.sh` | Assembles the renderer's vertex shaders after a change of a `.v.pica` file. Needs `picasso` from devkitPro |
+
+## What they can't show
+
+- How fast something really is on a 3DS.
+- Mistakes that only show with the ARM11's order of memory accesses. A PC is stricter there.
+- What the real 3DS GPU does with something that its model in `gpu/pica.cpp` doesn't know. It has only what the
+  renderer uses.
+- Anything about the 3DS's system, its sound chip, its Wi-Fi or its SD card.
+
+Three differences are known and allowed for:
+
+- The ARM11 has no multiply-add for doubles that only rounds once. The tests let Dolphin's interpreter round
+  twice, too.
+- Colours can be off by 1 or 2 of 255, because the 3DS GPU keeps fewer bits.
+- With other seeds, about one of 20,000 cases of `vertices` is off by a little more, because of rounding.
+
+## Where is what?
+
+| Folder | What |
+| --- | --- |
+| `jit`, `jit/guest` | The JIT's test, and the PowerPC programs for it |
+| `arm` | A simulator for the ARM11 code that the JIT and the vertex converter write |
+| `gpu` | The model of the 3DS GPU and the tests with it |
+| `vertices`, `copies`, `commands`, `ahead`, `frameskip` | Video |
+| `mixer`, `voices` | Sound |
+| `timing`, `fifo`, `original.patch` | Tests against the code from before the port. The patch makes that compile in here |
+| `elf` | Runs functions of the finished 3DS build, one ARM instruction at a time |

@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# Copyright 2026 Dolphin Emulator Project
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""Runs the tests of Dolphin3DS and prints which of them fail.
+
+Build the programs first, with "make -j8" and "make guest-programs". README.md says what each test
+checks.
+"""
+
+import argparse
+import concurrent.futures
+import dataclasses
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+REPOSITORY = pathlib.Path(__file__).resolve().parents[2]
+TIME_LIMIT = 900
+
+# How the compiled programs run on the JIT. The first is what compilers and games do, and the others
+# add interrupts at odd times, recompiled hot blocks, or turn the newer parts of the JIT off.
+JIT_SETTINGS = {
+    "usual": {"ABI": "1"},
+    "interrupts": {"IRQ": "997"},
+    "hot-blocks": {"TIERS": "1", "HISTORY": "100", "IRQ": "1501"},
+    "compatible": {"COMPAT": "1", "TIERS": "1"},
+}
+
+
+@dataclasses.dataclass
+class Run:
+    """One run of a program. It's right if its exit code is 0, and if `check` says so."""
+
+    command: list
+    settings: dict = dataclasses.field(default_factory=dict)
+    check: object = None
+    # A program that has to print the same.
+    same_as: list = None
+
+
+def is_right_program(output):
+    # Programs that never end are stopped, and compared up to there.
+    return re.search(r"ok  | time ticks", output) is not None
+
+
+def tests(programs, guests, elf, scale, seed):
+    def count(number):
+        return str(max(1, round(number * scale)))
+
+    def program(name, *arguments, settings=None, check=None):
+        return Run([programs / name, *arguments], settings or {}, check)
+
+    seeds = [str(seed + i) for i in range(4)]
+    compiled = sorted(
+        path
+        for folder in ("programs", "random", "tables", "game")
+        for path in guests.glob(f"{folder}/*.elf")
+    )
+    systems = sorted(guests.glob("os/*.elf"))
+    limits = {"FPTOL": "5e-7", "MAX": "10000000"}
+
+    for name, settings in JIT_SETTINGS.items():
+        yield f"jit-programs-{name}", [
+            program("jit", path, settings=limits | settings, check=is_right_program)
+            for path in compiled
+        ]
+    for i, (name, settings) in enumerate(JIT_SETTINGS.items()):
+        yield f"jit-system-{name}", [
+            program(
+                "jit",
+                "self",
+                count(6),
+                str(seed + 1000 * (4 * i + k)),
+                *systems[k::4],
+                settings=settings,
+            )
+            for k in range(4)
+        ]
+    for i, (name, settings) in enumerate(JIT_SETTINGS.items()):
+        yield f"jit-random-{name}", [
+            program("jit", "fuzz", str(seed + 1000 * (4 * i + k)), count(250), settings=settings)
+            for k in range(4)
+        ]
+
+    yield "jit-time", [program("jit", "time", count(20000), seeds[0])]
+
+    yield "vertices", [program("vertices", count(20000), seeds[0])]
+    yield "vertices-changes", [program("vertices", "dirty", count(10000), seeds[0])]
+    yield "vertices-copies", [program("vertices", "copies", count(20000), seeds[0])]
+
+    yield "gpu-start", [
+        program("gpu", "self"),
+        program("gpu", "self", settings={"STOCK": "1"}),
+        program("gpu", "watchdog"),
+        program("gpu", "broken"),
+    ]
+    yield "gpu-state", [program("gpu", "state", count(20), s) for s in seeds]
+    yield "gpu-room", [program("gpu", "room", count(25), s) for s in seeds]
+    yield "gpu-compare", [program("gpu", "compare", count(50), s) for s in seeds]
+    yield "gpu-numbers", [program("gpu", "numbers", count(500), seeds[0])]
+    yield "gpu-textures", [program("gpu", "textures", count(5000), seeds[0])]
+    yield "gpu-depth", [program("gpu", "depth", count(5000), seeds[0])]
+    yield "copies", [
+        program("copies", count(5000), check=lambda text: "\n0 formats differ" in text)
+    ]
+
+    yield "commands", [program("commands", "check", count(100), s) for s in seeds]
+    yield "commands-ahead", [
+        program("commands", "check", count(100), s, settings={"AHEAD": "1"}) for s in seeds
+    ]
+    yield "ahead", [program("ahead", s, count(60), "500") for s in seeds]
+    for name in ("fifo", "timing"):
+        yield name, [
+            Run(
+                [programs / name, s, count(500), "300"],
+                same_as=[programs / f"{name}-original", s, count(500), "300"],
+            )
+            for s in seeds
+        ]
+
+    yield "mixer", [program("mixer", str(seed + 10 * i), count(10), "200") for i in range(4)]
+    yield "voices", [program("voices", count(20000), seeds[0])]
+    yield "voices-arm11", [program("voices-arm11", count(20000), seeds[0])]
+
+    # This one needs a build for the 3DS.
+    yield "buttons", [program("buttons", elf)] if elf.exists() else []
+
+
+def execute(command, settings):
+    result = subprocess.run(
+        [str(part) for part in command],
+        env=os.environ | settings,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=TIME_LIMIT,
+        check=False,
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+def perform(run):
+    """Returns whether the run was right, the time it took, and what to write to the report."""
+    start = time.monotonic()
+    line = " ".join(
+        [f"{key}={value}" for key, value in run.settings.items()] + [str(x) for x in run.command]
+    )
+    try:
+        code, output, errors = execute(run.command, run.settings)
+        text = output.decode("utf-8", "replace")
+        right = code == 0 and (run.check is None or run.check(text))
+        if run.same_as:
+            other_code, other_output, _ = execute(run.same_as, run.settings)
+            right = right and other_code == 0 and output == other_output
+            text = "" if right else find_difference(output, other_output)
+        text += errors.decode("utf-8", "replace") + f"exit code {code}\n"
+    except subprocess.TimeoutExpired:
+        right, text = False, f"stopped after {TIME_LIMIT} seconds\n"
+    except OSError as error:
+        right, text = False, f"{error}\n"
+    return right, time.monotonic() - start, f"$ {line}\n{text}\n"
+
+
+def find_difference(output, other_output):
+    lines, other_lines = output.splitlines(), other_output.splitlines()
+    for i, (line, other_line) in enumerate(zip(lines, other_lines)):
+        if line != other_line:
+            return f"line {i + 1}:\n  {line[:500]}\nbut before the port:\n  {other_line[:500]}\n"
+    return f"{len(lines)} lines, but {len(other_lines)} before the port\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "names", nargs="*", help="only the tests whose names start with one of these"
+    )
+    parser.add_argument("--list", action="store_true", help="only print the names of the tests")
+    parser.add_argument(
+        "--jobs", type=int, default=os.cpu_count(), help="programs at the same time"
+    )
+    parser.add_argument("--scale", type=float, default=1, help="how much more there is to test")
+    parser.add_argument("--seed", type=int, default=1, help="for other random numbers")
+    parser.add_argument("--out", type=pathlib.Path, default=REPOSITORY / "build-tests")
+    parser.add_argument(
+        "--elf",
+        type=pathlib.Path,
+        default=REPOSITORY / "build-3ds/Binaries/Dolphin3DS.elf",
+        help="the 3DS build for the test of the buttons",
+    )
+    arguments = parser.parse_args()
+
+    selected = [
+        (name, runs)
+        for name, runs in tests(
+            arguments.out / "bin",
+            arguments.out / "guest-programs",
+            arguments.elf,
+            arguments.scale,
+            arguments.seed,
+        )
+        if not arguments.names or name.startswith(tuple(arguments.names))
+    ]
+    if not selected:
+        sys.exit("There is no test with such a name.")
+    if arguments.list:
+        print("\n".join(name for name, _ in selected))
+        return
+
+    reports = arguments.out / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    num_failed = num_skipped = 0
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(arguments.jobs) as pool:
+        futures = [(name, [pool.submit(perform, run) for run in runs]) for name, runs in selected]
+        for name, runs in futures:
+            if not runs:
+                num_skipped += 1
+                print(f"{name:26}left out: there's no program for it")
+                continue
+            results = [future.result() for future in runs]
+            report = reports / f"{name}.txt"
+            report.write_text("".join(text for _, _, text in results))
+            wrong = sum(not right for right, _, _ in results)
+            passed = wrong == 0
+            num_failed += not passed
+            seconds = sum(seconds for _, seconds, _ in results)
+            what = "ok" if passed else f"FAILED ({wrong} of {len(results)} runs, see {report})"
+            print(f"{name:26}{len(results):4} runs {seconds:7.1f} s  {what}", flush=True)
+    print(
+        f"{num_failed} of {len(selected) - num_skipped} tests failed, after "
+        f"{time.monotonic() - start:.0f} s"
+    )
+    sys.exit(num_failed != 0 or num_skipped == len(selected))
+
+
+if __name__ == "__main__":
+    main()
