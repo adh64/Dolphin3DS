@@ -63,6 +63,15 @@ u64 GetVolatileRegisters(const JitArm11::LiveSet& set)
     mask |= u64{1} << CallRecord::CARRY;
   return mask;
 }
+
+// ps_sum0 and ps_sum1 set one half of a register, and the other half to that of C. If C is the same
+// register, that half stays what it was. The usual functions for matrices and vectors do this with
+// halves that nobody uses.
+bool IsSumInPlace(UGeckoInstruction inst)
+{
+  return inst.OPCD == 4 && (inst.SUBOP5 == 10 || inst.SUBOP5 == 11) && inst.FC == inst.FD &&
+         inst.FA != inst.FD && inst.FB != inst.FD;
+}
 }  // namespace
 
 FrameRecorder::FrameRecorder(Core::System& system)
@@ -264,7 +273,9 @@ const FrameRecorder::Instruction& FrameRecorder::Decode(u32 address, u32 hex)
   op = {.address = address, .inst = UGeckoInstruction(hex)};
   const UGeckoInstruction inst = op.inst;
   op.access = GetAccess(inst);
-  const JitArm11::Effects effects = JitArm11::GetEffects(inst, PPCTables::GetOpInfo(inst, address));
+  JitArm11::Effects effects = JitArm11::GetEffects(inst, PPCTables::GetOpInfo(inst, address));
+  if (IsSumInPlace(inst))
+    effects.in.fprs &= ~effects.out.fprs;
   op.reads = GetVolatileRegisters(effects.in);
   op.writes = GetVolatileRegisters(effects.out);
 

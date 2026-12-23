@@ -54,6 +54,7 @@ void JitArm11::InitRegCache()
 {
   m_regs = RegState{};
   m_guests_in.fill(0);
+  m_last_use.fill(0);
   m_is_lazy = !m_is_compatible;
   m_cache_locked = 0;
   m_values_in_use = 0;
@@ -113,8 +114,10 @@ void JitArm11::BeginOp(u32 index)
   // The registers this instruction uses don't make room for each other.
   for (u32 k = 0; k < HOME_REGS.size(); ++k)
   {
-    if ((m_guests_in[k] & guests) != 0)
-      m_cache_locked |= 1U << k;
+    if ((m_guests_in[k] & guests) == 0)
+      continue;
+    m_cache_locked |= 1U << k;
+    m_last_use[k] = index;
   }
   for (u32 n = 0; n < m_info->fpr_count; ++n)
   {
@@ -200,7 +203,7 @@ bool JitArm11::IsLastUse(u32 index, u32 result) const
 }
 
 // Finds a home register for the guest register, if it's worth one. What the register had goes back
-// to PowerPCState.
+// to PowerPCState. (For the choice between free ones, see AllocateFPReg.)
 int JitArm11::AllocateHome(u32 guest, u16 next_use, bool is_result, bool is_address)
 {
   if (next_use == NEVER)
@@ -220,10 +223,15 @@ int JitArm11::AllocateHome(u32 guest, u16 next_use, bool is_result, bool is_addr
   const u32 distance = GetDistance(guest, next_use);
   int best = -1;
   u32 best_rank = distance;
+  const auto is_better = [&](u32 k) {
+    const int fit = get_fit(k);
+    const int best_fit = get_fit(static_cast<u32>(best));
+    return fit > best_fit || (fit == best_fit && m_last_use[k] < m_last_use[best]);
+  };
   for (u32 k = 0; k < CACHE_SIZE; ++k)
   {
     const u32 rank = get_rank(k);
-    if (rank > best_rank || (best >= 0 && rank == best_rank && get_fit(k) > get_fit(best)))
+    if (rank > best_rank || (best >= 0 && rank == best_rank && is_better(k)))
     {
       best = static_cast<int>(k);
       best_rank = rank;
@@ -252,6 +260,7 @@ int JitArm11::AllocateHome(u32 guest, u16 next_use, bool is_result, bool is_addr
   }
 
   const u32 index = static_cast<u32>(best);
+  m_last_use[index] = m_op_index;
   if (((m_cache_locked | m_values_in_use) >> index) & 1)
     return best;  // (FinishGuest makes room.)
   if (index < CACHE_SIZE)

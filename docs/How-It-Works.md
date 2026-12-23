@@ -249,7 +249,9 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Busy code:** most of a game's time goes into very little of its code. The JIT finds out which by
     looking at where the game is each time a timing slice ends. It compiles those blocks once more with
     extra effort, and puts them next to each other in a part of the code cache of their own. Blocks
-    start where a line of the ARM CPU's cache does, so that it has fewer lines to load.
+    start where a line of the ARM CPU's cache does, so that it has fewer lines to load. Every few
+    seconds, all these counts are halved: code that only runs now and then doesn't take the room of
+    code that's always busy.
   * **The usual path:** before it compiles a busy block again, the JIT watches the game go through it
     three times: which way each branch goes, and which functions get called from where. The new block
     follows that path for up to 128 instructions, into the functions and back out of them, and leaves
@@ -271,7 +273,8 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     round, about 48 of the game's instructions ahead. The memory can fetch it while the loop goes on.
   * **Order of the instructions:** the ARM11 runs one instruction after the other, and waits up to eight
     cycles if one needs the result of the last. So in the busy blocks, the JIT reorders the instructions
-    in such a way that others fill these gaps.
+    in such a way that others fill these gaps, also across the short exits and the game's memory
+    accesses. To have more freedom for that, it takes the ARM CPU's registers in turn.
   * **Code cache:** when its 8 MB are full (6 MB for normal blocks and 2 MB for busy ones), the oldest
     blocks make room for new ones, a little at a time. The rest stays compiled. After compiling a
     block, only that block's lines are thrown out of the ARM CPU's instruction cache, and not

@@ -5,6 +5,8 @@
 // pointers used directly, calls out of the code region run the real host function. Also estimates
 // cycles with a simple ARM11 MPCore model (single issue, result latencies, branch and cache costs).
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -82,7 +84,14 @@ struct ArmSimulator
   uint32_t last_line = 0;
   std::vector<uint32_t> places;  // where the instruction cache finds each instruction, if set
   CacheModel l1i{16384}, l1d{16384}, l2{2 * 1024 * 1024};
-  std::vector<uint8_t> bpred;  // 2-bit counters
+  // The 3DS CPU only remembers where 128 branches lead, and whether they were taken the last times
+  // (2 or 3: probably again). For others, it expects that they are taken if they lead back.
+  struct KnownBranch
+  {
+    uint32_t pc;
+    uint8_t state;
+  };
+  std::array<KnownBranch, 128> known_branches{};
   uint64_t c_stall = 0, c_branch = 0, c_icache = 0, c_dcache = 0;
   void (*profile)(ArmSimulator&, uint32_t insn) = nullptr;
   uint32_t call_cost = 0;  // cycles charged per C call (the callee itself isn't simulated)
@@ -131,7 +140,6 @@ struct ArmSimulator
     code = region;
     code_size = size;
     visible.assign(size, 0);
-    bpred.assign(4096, 1);
   }
   void FlushCode(const void* begin, const void* end)
   {
@@ -1002,42 +1010,31 @@ struct ArmSimulator
     (predicted == target ? good_returns : bad_returns)++;
     if (!model)
       return;
-    const uint32_t cost = predicted == target ? 3 : predicted ? 6 : 4;
+    const uint32_t cost = predicted == target ? 4 : 5;
     c_branch += cost;
     now += cost;
   }
 
-  void BranchCost(uint32_t pc, bool was_taken, bool conditional)
+  // The costs are those that Dolphin3DS measured on a New 3DS, but for branches that it knows.
+  void BranchCost(uint32_t pc, uint32_t target, bool was_taken, bool conditional)
   {
     branches++;
     taken += was_taken;
     if (!model)
       return;
-    if (!conditional)
-    {
-      c_branch += 1;
-      now += 1;
-      return;
-    }  // BTAC hit
-    uint8_t& p = bpred[(pc >> 2) & 4095];
-    const bool predicted = p >= 2;
-    if (predicted != was_taken)
-    {
-      c_branch += 6;
-      now += 6;
-    }
+    KnownBranch& entry = known_branches[(pc >> 3) % known_branches.size()];
+    const bool is_known = entry.pc == pc;
+    const bool leads_back = target < pc;
+    const bool predicted = is_known ? entry.state >= 2 : !conditional || leads_back;
+    const uint32_t cost = predicted != was_taken ? 5 : was_taken && !is_known ? 3 : 0;
+    c_branch += cost;
+    now += cost;
+    if (!is_known)
+      entry = {pc, static_cast<uint8_t>(was_taken ? 2 : 1)};
     else if (was_taken)
-    {
-      c_branch += 1;
-      now += 1;
-    }
-    if (was_taken)
-    {
-      if (p < 3)
-        p++;
-    }
-    else if (p > 0)
-      p--;
+      entry.state = std::min(entry.state + 1, 3);
+    else
+      entry.state = std::max(entry.state - 1, 0);
   }
 
   bool Step()
@@ -1094,22 +1091,22 @@ struct ArmSimulator
       Use(16);
     const bool pass = CondPass(cond);
     const bool is_branch = (insn & 0x0E000000) == 0x0A000000;
+    const uint32_t branch_target = pc + 8 + ((int32_t)(insn << 8) >> 6);
     if (!pass)
     {
       if (is_branch)
-        BranchCost(pc, false, true);
+        BranchCost(pc, branch_target, false, true);
       return true;
     }
     if (is_branch)
     {
-      const int32_t off = (int32_t)(insn << 8) >> 6;
       if (insn & (1u << 24))
       {
         r[14] = pc + 4;
         AddReturn(pc + 4);
       }
-      BranchCost(pc, true, cond != 14);
-      return Jump(pc + 8 + off);
+      BranchCost(pc, branch_target, true, cond != 14);
+      return Jump(branch_target);
     }
     if ((insn & 0x0C000000) == 0x0C000000)
     {

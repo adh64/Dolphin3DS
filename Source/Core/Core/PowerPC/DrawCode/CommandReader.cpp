@@ -113,7 +113,9 @@ void CommandReader::OnCommand(const u8* command, u32 call)
     OnFormat(command[1], Common::swap32(command + 2));
     break;
   case Opcode::GX_CMD_CALL_DL:
-    OnDisplayList(Common::swap32(command + 1) & ~31, Common::swap32(command + 5) & ~31, call);
+    // (Nintendo's library sends the address that the CPU uses. The GPU ignores the upper bits.)
+    OnDisplayList(Common::swap32(command + 1) & 0x3FFFFFE0, Common::swap32(command + 5) & ~31,
+                  call);
     break;
   case Opcode::GX_LOAD_BP_REG:
     switch (command[1])

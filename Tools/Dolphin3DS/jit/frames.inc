@@ -412,8 +412,12 @@ static size_t CountCommandBytes()
   return g_gather.size() + (g_ppc->gather_pipe_ptr - g_ppc->gather_pipe_base_ptr);
 }
 
+static constexpr u32 FRAMES_PER_SECOND = 3;
+
 static void SwitchIfNeeded()
 {
+  // (There's no video core that counts them.)
+  FrameSkip::s_frames_drawn = static_cast<u32>(Common::Timer::NowMs() * FRAMES_PER_SECOND / 1000);
   if (g_num_switched == g_switches.size() ||
       g_system->GetCoreTiming().GetTicks() < g_switches[g_num_switched].ticks)
   {
@@ -465,10 +469,12 @@ static bool RunFrames(const char* path)
     SWITCHING,
     // It was off at the end of that.
     OFF,
+    // It was on, but the file is from an older version. So it learns again after some time.
+    UPDATED,
     NUM_MODES,
   };
-  static constexpr const char* MODE_NAMES[NUM_MODES] = {"interpreter", "JIT",       "learning",
-                                                        "knowing",     "switching", "off"};
+  static constexpr const char* MODE_NAMES[NUM_MODES] = {"interpreter", "JIT", "learning", "knowing",
+                                                        "switching",   "off", "updated"};
   struct Result
   {
     std::string text;
@@ -480,6 +486,8 @@ static bool RunFrames(const char* path)
   std::array<Result, NUM_MODES> results;
   const std::map<u32, std::string> names = ReadFunctionNames(path);
   const std::string folder = File::CreateTempDir();
+  const std::string knowledge_file = folder + "/knowledge";
+  std::string knowledge;
   std::string errors, log;
   g_log = &log;
   for (int mode = 0; mode < NUM_MODES; ++mode)
@@ -488,7 +496,22 @@ static bool RunFrames(const char* path)
       errors += std::string("  ") + MODE_NAMES[mode] + ": " + error + "\n";
     };
     HLE::g_test_hooks.clear();
-    DrawCode::Skipper::SetFile(mode >= LEARNING ? folder + "/knowledge" : "");
+    if (mode == SWITCHING)
+    {
+      File::ReadFileToString(knowledge_file, knowledge);
+    }
+    else if (mode == UPDATED)
+    {
+      // It takes a while until it learns something by itself.
+      constexpr size_t MIN_FRAMES = 100;
+      // Where the file has the version, after whether it's on and how well it works.
+      constexpr size_t VERSION_POSITION = 8;
+      if (results[JIT].commands.frames.size() < MIN_FRAMES || knowledge.size() <= VERSION_POSITION)
+        break;
+      --knowledge[VERSION_POSITION];
+      File::WriteStringToFile(knowledge_file, knowledge);
+    }
+    DrawCode::Skipper::SetFile(mode >= LEARNING ? knowledge_file : "");
     HarnessAccess::ResetSkipper(*g_jit);
     g_jit->ClearCache();
     memset(g_ram, 0, RAM_SIZE);
@@ -528,8 +551,7 @@ static bool RunFrames(const char* path)
       add_error(result.commands.error);
     if (mode == INTERPRETER)
     {
-      // From now on, a frame takes a third of a second.
-      g_us_per_tick = result.commands.frames.size() * 1e6 / 3 / result.ticks;
+      g_us_per_tick = result.commands.frames.size() * 1e6 / FRAMES_PER_SECOND / result.ticks;
       continue;
     }
 
@@ -573,7 +595,7 @@ static bool RunFrames(const char* path)
     }
     if (mode < LEARNING)
       continue;
-    const bool is_on = mode == LEARNING || mode == KNOWING;
+    const bool is_on = mode == LEARNING || mode == KNOWING || mode == UPDATED;
     if (DrawCode::Skipper::GetState() != (is_on ? DrawCode::State::On : DrawCode::State::Off))
       add_error(is_on ? "nothing is skipped" : "it isn't off");
     if (std::ranges::any_of(frames, &Frame::is_skipped) != (mode != OFF))
@@ -583,7 +605,8 @@ static bool RunFrames(const char* path)
       if (const std::string error = CheckSwitches(frames); !error.empty())
         add_error(error);
     }
-    if (!is_on)
+    // (After an update, it depends on the length of the scenes when it learns them.)
+    if (!is_on || mode == UPDATED)
       continue;
     if (const std::string error =
             CheckScenes(frames, right_frames, mode == LEARNING, &result.skipped);

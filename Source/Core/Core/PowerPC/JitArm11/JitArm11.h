@@ -893,7 +893,12 @@ private:
   u32 AllocateFPReg(u32 fpr);
   void ReleaseFPR(u32 fpr);
   void SetFPReg(u32 fpr, u32 dreg, FPForm form);  // the D register has the FPR's value now
-  void LockFPR(u32 fpr) { m_fpr_cache_locked |= 1U << m_regs.fpr_host[fpr]; }
+  void LockFPReg(u32 dreg)
+  {
+    m_fpr_cache_locked |= 1U << dreg;
+    m_fpr_last_use[dreg] = m_op_index;
+  }
+  void LockFPR(u32 fpr) { LockFPReg(m_regs.fpr_host[fpr]); }
   // Each of these gets a value into a VFP register, in a form that has it as a single (LoadSingle),
   // that has both halves (LoadPair), or in any form (LoadDouble), unless it's there already. Uses
   // R2, R3 and the scratch VFP registers.
@@ -1496,8 +1501,8 @@ private:
     const u8* exit;
   };
   std::vector<AccessExit> m_access_exits;
-  Arm11Gen::Scheduler m_scheduler{PPC_REG};
-  std::vector<u32> m_fixed_instructions;  // for the scheduler
+  Arm11Gen::Scheduler m_scheduler{PPC_REG, 0x000F};
+  std::vector<Arm11Gen::Scheduler::AccessExit> m_scheduled_accesses;  // the same as indices
   bool m_catches_aborts = false;
   bool m_has_pairs = false;  // LDRD and STRD can be used for any two words
   bool m_may_trap = false;   // for the current block
@@ -1546,6 +1551,7 @@ private:
 
   RegState m_regs;
   std::array<u64, HOME_REGS.size()> m_guests_in{};  // the guests that each home register has
+  std::array<u32, HOME_REGS.size()> m_last_use{};   // the instruction that used each of them
   u32 m_cache_locked = 0;                           // cache registers this instruction uses
   u32 m_values_in_use = 0;  // home registers whose values the instruction still needs as they are
   // The register for the new value of a guest register that's being computed: an index, or -1. The
@@ -1562,6 +1568,7 @@ private:
   u32 m_unchecked_guests = 0;  // which of them the block changes without a check
 
   std::array<s8, 16> m_fpr_cache_guest{};  // the FPR in each D register, or -1
+  std::array<u32, 16> m_fpr_last_use{};    // the instruction that used each D register
   u32 m_fpr_cache_locked = 0;              // D registers this instruction uses
 
   // The FPRs (bit masks) at the block's entry: those that PowerPCState has as doubles, those that
@@ -1736,7 +1743,10 @@ private:
   void OnCodeChange(u32 address, u32 length);
   void CheckInterpretedDrawCall(u32 address);
   bool CheckCall(DrawCode::CallKind kind, u32 return_address, u32 function, bool through_pointer);
+  bool IsInInterruptHandler() const;
   void DoubtCallers(u32 return_address, u32 function);
+  // A word in emulated RAM, or 0 if the address is somewhere else.
+  u32 ReadRam(u32 address) const;
   void UpdateSkipper();
 
   DrawCode::Skipper m_skipper;
@@ -1787,14 +1797,17 @@ private:
   u64 m_timed_since = 0;  // if the timing slice is a timed one: when the code went on, in ticks
 
   // Blocks in which timing slices ended, and how many (more than in others that share the place).
-  // This many make a block hot.
-  static constexpr u32 HOT_SLICES = 4;
+  // This many make a block hot, but old ones count less and less: all code of a game takes that
+  // long sooner or later, and there's only room for the blocks that take up most of the time.
+  static constexpr u32 HOT_SLICES = 8;
+  static constexpr u32 SLICES_UNTIL_HALVED = 20'000;  // about 4 seconds
   struct HotCandidate
   {
     u32 address = 0;
     u32 slices = 0;
   };
-  std::array<HotCandidate, 1024> m_hot_candidates;
+  std::array<HotCandidate, 4096> m_hot_candidates;
+  u32 m_slices_since_halved = 0;
 
   JitArm11BlockCache m_block_cache;
   // All that blocks were compiled for since the cache was cleared, and which of these counts now.

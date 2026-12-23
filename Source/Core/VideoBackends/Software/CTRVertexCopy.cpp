@@ -508,7 +508,9 @@ const void* GetCopyCode(const VertexCopyFormat& format)
   if (end)
   {
     const std::span<u32> words(reinterpret_cast<u32*>(code), reinterpret_cast<const u32*>(end));
-    Scheduler scheduler(OUT);
+    // (It has enough registers that none has to be used for something else right away.)
+    constexpr u32 NO_REGISTERS = 0;
+    Scheduler scheduler(OUT, NO_REGISTERS);
     scheduler.Run(words, words.size(), {});
     Common::CTR::FlushCode(code, end);
     // Functions start where a line of the instruction cache does.
