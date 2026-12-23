@@ -123,6 +123,7 @@ void FifoManager::Init()
   m_sync_ticks.store(0);
   m_ahead_since = 0;
   m_stay_in_step = false;
+  m_wait_in_mid_frame = false;
   m_ram_writes = 0;
   m_changed_frames = 0;
   m_seen_ram_writes = 0;
@@ -130,8 +131,15 @@ void FifoManager::Init()
   m_frames_in_step = 0;
   m_pause = 0;
   m_frames_ahead = 0;
+  m_went_on_in_mid_frame = false;
+  m_went_on_at.reset();
+  m_last_finish_time = 0;
+  m_mid_frame_pause = {};
+  m_changed_mid_frames = 0;
+  m_seen_changed_mid_frames = 0;
   m_late_reads.Clear();
   m_late_finish = PixelEngine::PixelEngineManager::NO_ADDRESS;
+  m_late_from_mid_frame = false;
   m_idle_since = 0;
   FrameSkip::Reset();
 }
@@ -625,6 +633,9 @@ void FifoManager::OnIdle()
 // (OnRamRead), and then stay in step for a while. And what the video thread writes to emulated RAM
 // comes late, so that must not happen (OnRamWrite).
 //
+// Games also have nothing to do for a while in the middle of a frame, mostly because they wait for
+// the next field. The video thread needn't be done for that either (LetGameGoOnInMidFrame).
+//
 // Returns why the game has to wait for the video thread instead, if it has to.
 std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
 {
@@ -650,10 +661,15 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
 
   u32 bytes_before_end = 0;
   const std::optional<u32> finish = FindFinish(&bytes_before_end);
-  // Without one, the game is somewhere in the middle of a frame. Even if it only waits for the next
-  // field, it may then start on another frame, and must not get that far ahead.
   if (!finish)
+  {
+    // After the FIFO was full, the game waits until it's nearly empty.
+    if (fifo.bFF_LoWatermarkInt.load(std::memory_order_relaxed))
+      return CpuWait::FullFifo;
+    if (LetGameGoOnInMidFrame(now))
+      return std::nullopt;
     return CpuWait::MidFrame;
+  }
   const u32 last_finish = pixel_engine.GetEarlyFinish();
   if (*finish == last_finish)
   {
@@ -733,6 +749,94 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
   return std::nullopt;
 }
 
+// The game has nothing to do somewhere in the middle of a frame. If it waits for the next field, or
+// for the disc, it can go on: at the end of this frame, it waits until the last one is done, so it
+// doesn't get further ahead. But it may also wait for a token, or for a finish that it sent a while
+// ago. Then, nothing happens until the video thread gets there, and OnTokenOrFinish() notices.
+bool FifoManager::LetGameGoOnInMidFrame(u64 now)
+{
+  // The game gets to know of a token or a finish next.
+  if (m_system.GetPixelEngine().IsEventRaised())
+    return true;
+
+  // Emulated time passes quickly while a game does nothing, so it doesn't get much of it. And if a
+  // game never asks for the end of its frames, it could get any number of them ahead.
+  const u64 limit = m_system.GetSystemTimers().GetTicksPerSecond() / 20;
+  if (now - m_last_finish_time >= limit)
+    return false;
+
+  if (m_frames_in_step != 0 || m_ram_writes.load(std::memory_order_acquire) != m_seen_ram_writes ||
+      m_changed_frames.load(std::memory_order_acquire) != m_seen_changed_frames)
+  {
+    return false;
+  }
+  const u32 changed_mid_frames = m_changed_mid_frames.load(std::memory_order_acquire);
+  if (changed_mid_frames != m_seen_changed_mid_frames)
+  {
+    m_seen_changed_mid_frames = changed_mid_frames;
+    m_mid_frame_pause.Start();
+    INFO_LOG_FMT(VIDEO,
+                 "The game changed something that had only just been read. It waits for the video "
+                 "thread in the middle of each frame for {} frames.",
+                 m_mid_frame_pause.GetLength());
+  }
+  if (!m_mid_frame_pause.IsOver() || m_wait_in_mid_frame.load(std::memory_order_relaxed))
+    return false;
+
+  const u32 write_pointer =
+      m_system.GetCommandProcessor().GetFifo().CPWritePointer.load(std::memory_order_relaxed);
+  if (m_went_on_at != write_pointer)
+  {
+    FrameTrace::Add(FrameTrace::Event::NoWait);
+    m_went_on_at = write_pointer;
+    m_went_on_in_mid_frame.store(true, std::memory_order_release);
+  }
+  return true;
+}
+
+void FifoManager::OnTokenOrFinish(bool is_finish)
+{
+  using PixelEngine::PixelEngineManager;
+  const auto& fifo = m_system.GetCommandProcessor().GetFifo();
+  // If the game hasn't sent anything since it went on, it may have been waiting for just this. It
+  // isn't waiting for a token from the last frame if it knows that this frame is done.
+  if (m_went_on_at == fifo.CPWritePointer.load(std::memory_order_relaxed) &&
+      (is_finish || m_system.GetPixelEngine().GetEarlyFinish() == PixelEngineManager::NO_ADDRESS))
+  {
+    m_mid_frame_pause.Start();
+    m_went_on_at.reset();
+    INFO_LOG_FMT(VIDEO,
+                 "The game may have been waiting for the video thread in the middle of a frame. It "
+                 "does that properly for {} frames.",
+                 m_mid_frame_pause.GetLength());
+  }
+  if (is_finish)
+  {
+    m_last_finish_time = m_system.GetCoreTiming().GetTicks();
+    m_mid_frame_pause.OnFrame();
+    m_went_on_at.reset();
+    m_went_on_in_mid_frame.store(false, std::memory_order_release);
+  }
+}
+
+void FifoManager::Pause::Start()
+{
+  // It can be because the game loads something new, for example, so it is worth another try later.
+  constexpr u32 MIN_LENGTH = 60, MAX_LENGTH = 3600;
+  const bool soon = m_length != 0 && m_frames_since < 4 * m_length;
+  m_length = soon ? std::min(m_length * 2, MAX_LENGTH) : MIN_LENGTH;
+  m_frames_left = m_length;
+  m_frames_since = 0;
+}
+
+void FifoManager::Pause::OnFrame()
+{
+  if (m_frames_left != 0)
+    --m_frames_left;
+  else
+    ++m_frames_since;
+}
+
 // Looks for the end of a frame (GXDrawDone, GXSetDrawDone) among the last commands that the video
 // thread hasn't read yet.
 std::optional<u32> FifoManager::FindFinish(u32* bytes_before_end) const
@@ -744,26 +848,43 @@ std::optional<u32> FifoManager::FindFinish(u32* bytes_before_end) const
 
   const auto& fifo = m_system.GetCommandProcessor().GetFifo();
   const u32 base = fifo.CPBase.load(std::memory_order_relaxed);
+  const u32 end = fifo.CPEnd.load(std::memory_order_relaxed) + GPFifo::GATHER_PIPE_SIZE;
   const u32 write_pointer = fifo.CPWritePointer.load(std::memory_order_relaxed);
-  if (write_pointer <= base)
+  if (write_pointer < base || write_pointer > end)
+    return std::nullopt;
+  const u32 size =
+      std::min({fifo.CPReadWriteDistance.load(std::memory_order_acquire), end - base, MAX_BYTES});
+  if (size < COMMAND.size())
     return std::nullopt;
 
-  // Leaves out what is before the FIFO's end if these commands go on at its start.
-  const u32 bytes = std::min(
-      {fifo.CPReadWriteDistance.load(std::memory_order_acquire), write_pointer - base, MAX_BYTES});
-  if (bytes < COMMAND.size())
-    return std::nullopt;
-  const u8* const start = m_system.GetMemory().GetPointerForRange(write_pointer - bytes, bytes);
-  if (!start)
-    return std::nullopt;
-
-  const u8* const end = start + bytes;
-  for (const u8* data = end - COMMAND.size(); data >= start; --data)
+  // The commands can go on from the FIFO's end to its start.
+  const u32 size_at_start = std::min(size, write_pointer - base);
+  const u32 size_at_end = size - size_at_start;
+  const auto& memory = m_system.GetMemory();
+  std::array<u8, MAX_BYTES> both_parts;
+  const u8* commands = both_parts.data();
+  if (size_at_end == 0)
   {
-    if (*data == COMMAND[0] && std::memcmp(data, COMMAND.data(), COMMAND.size()) == 0)
+    commands = memory.GetPointerForRange(write_pointer - size, size);
+    if (!commands)
+      return std::nullopt;
+  }
+  else
+  {
+    memory.CopyFromEmu(both_parts.data(), end - size_at_end, size_at_end);
+    if (size_at_start != 0)
+      memory.CopyFromEmu(both_parts.data() + size_at_end, base, size_at_start);
+  }
+
+  for (u32 offset = size - static_cast<u32>(COMMAND.size()) + 1; offset-- != 0;)
+  {
+    if (commands[offset] == COMMAND[0] &&
+        std::memcmp(commands + offset, COMMAND.data(), COMMAND.size()) == 0)
     {
-      *bytes_before_end = static_cast<u32>(end - data);
-      return write_pointer - *bytes_before_end;
+      *bytes_before_end = size - offset;
+      if (*bytes_before_end <= size_at_start)
+        return write_pointer - *bytes_before_end;
+      return end - (*bytes_before_end - size_at_start);
     }
   }
   return std::nullopt;
@@ -771,8 +892,11 @@ std::optional<u32> FifoManager::FindFinish(u32* bytes_before_end) const
 
 void FifoManager::CatchUp()
 {
-  if (IsGameAhead())
-    FlushGpu(FrameSkip::CpuWait::Register);
+  if (!IsGameAhead())
+    return;
+  FlushGpu(FrameSkip::CpuWait::Register);
+  m_went_on_at.reset();
+  m_went_on_in_mid_frame.store(false, std::memory_order_release);
 }
 
 u32 FifoManager::GetFifoAddress(const u8* command) const
@@ -789,7 +913,9 @@ u32 FifoManager::GetFifoAddress(const u8* command) const
 
 bool FifoManager::IsGameAhead() const
 {
-  return m_system.GetPixelEngine().GetEarlyFinish() != PixelEngine::PixelEngineManager::NO_ADDRESS;
+  return m_system.GetPixelEngine().GetEarlyFinish() !=
+             PixelEngine::PixelEngineManager::NO_ADDRESS ||
+         m_went_on_in_mid_frame.load(std::memory_order_acquire);
 }
 
 void FifoManager::OnRamWrite()
@@ -799,34 +925,46 @@ void FifoManager::OnRamWrite()
 
 void FifoManager::OnRamRead(const u8* data, u32 size)
 {
+  if (!IsGameAhead())
+    return;
   using PixelEngine::PixelEngineManager;
   const u32 finish = m_system.GetPixelEngine().GetEarlyFinish();
-  if (finish == PixelEngineManager::NO_ADDRESS)
-    return;
   if (finish != m_late_finish)
   {
-    // What is left is from a frame that was never finished.
-    m_late_reads.Clear();
+    // What is left is from a frame that was never finished, unless it's from the middle of this
+    // one.
+    if (m_late_finish != PixelEngineManager::NO_ADDRESS)
+    {
+      m_late_reads.Clear();
+      m_late_from_mid_frame = false;
+    }
     m_late_finish = finish;
   }
+  m_late_from_mid_frame |= finish == PixelEngineManager::NO_ADDRESS;
   m_late_reads.Add(data, size);
 }
 
-void FifoManager::OnLateFrameDone()
+void FifoManager::OnFrameDone()
 {
   if (m_late_reads.HasChanged())
-    m_changed_frames.fetch_add(1, std::memory_order_release);
+  {
+    (m_late_from_mid_frame ? m_changed_mid_frames : m_changed_frames)
+        .fetch_add(1, std::memory_order_release);
+  }
   m_late_reads.Clear();
   m_late_finish = PixelEngine::PixelEngineManager::NO_ADDRESS;
+  m_late_from_mid_frame = false;
 }
 
 void FifoManager::OnBrokenDisplayList()
 {
-  if (m_stay_in_step.exchange(true, std::memory_order_relaxed))
+  auto& is_noticed = m_late_from_mid_frame ? m_wait_in_mid_frame : m_stay_in_step;
+  if (is_noticed.exchange(true, std::memory_order_relaxed))
     return;
   NOTICE_LOG_FMT(VIDEO,
                  "The game changed a display list before it was drawn. From now on, it waits "
-                 "for the video thread at the end of each frame.");
+                 "for the video thread {}.",
+                 m_late_from_mid_frame ? "in the middle of a frame" : "at the end of each frame");
 }
 
 void FifoManager::GpuMaySleep()

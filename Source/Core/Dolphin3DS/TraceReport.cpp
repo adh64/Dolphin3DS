@@ -37,6 +37,8 @@ std::string Describe(const Entry& entry)
     return "waits: disc";
   case Event::GoOn:
     return value ? "goes on for an interrupt" : "goes on";
+  case Event::NoWait:
+    return "doesn't wait";
   case Event::FinishEarly:
     return fmt::format("finish {:x} early", value);
   case Event::Finish:

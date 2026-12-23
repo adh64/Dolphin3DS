@@ -8,13 +8,16 @@
 //    lists that the game writes again two frames later,
 //  - each GXDrawDone is answered by exactly one interrupt,
 //  - the game never is more than one frame ahead,
+//  - it doesn't have to wait where it only waits for the next field, but time doesn't pass for it
+//    where it waits for the GPU,
 //  - the token register, copies to RAM and the FIFO's status are right when the game looks at them,
 //  - nothing hangs.
 //
 //   ahead SEED RUNS FRAMES
 //
-// Settings (environment variables): AHEAD=0 for a game that's always in step, KIND=n for one kind
-// of game, RUN=n for one run, LOG=1 for Dolphin's log.
+// Settings (environment variables): AHEAD=0 for a game that's always in step, MIDFRAME=0 for one
+// that is only in step in the middle of its frames, KIND=n for one kind of game, RUN=n for one run,
+// SHOW=1 for the numbers of each run, LOG=1 for Dolphin's log.
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -201,23 +204,33 @@ void OnPicture(int, int, int, int)
 
 enum class Kind : u32
 {
-  DrawDone,     // GXDrawDone at the end of each frame, then the picture is shown
-  SetDrawDone,  // GXSetDrawDone, and GXWaitDrawDone before the next frame's first command
-  NoRetrace,    // the same, but it doesn't always wait for the next field
-  Token,        // waits for a token's interrupt
-  Poll,         // waits until the FIFO is empty
-  TwoFifos,     // writes one FIFO while the GPU reads the other
-  Copies,       // copies the EFB to RAM and reads it, in some of the time
-  Skipping,     // like DrawDone, with frames skipped
-  Rewriting,    // changes its display lists right after GXDrawDone
+  DrawDone,      // GXDrawDone at the end of each frame, then the picture is shown
+  SetDrawDone,   // GXSetDrawDone, and GXWaitDrawDone before the next frame's first command
+  NoRetrace,     // the same, but it doesn't always wait for the next field
+  Token,         // waits for a token's interrupt
+  Poll,          // waits until the FIFO is empty
+  TwoFifos,      // writes one FIFO while the GPU reads the other
+  Copies,        // copies the EFB to RAM and reads it, in some of the time
+  Skipping,      // like DrawDone, with frames skipped
+  Rewriting,     // changes its display lists right after GXDrawDone
+  MidRetrace,    // like DrawDone, but it also waits for the next field in the middle of a frame
+  LateWait,      // sends much more between GXSetDrawDone and GXWaitDrawDone
+  LateToken,     // waits for a token in the middle of a frame
+  MidRewriting,  // changes a display list after it has waited for the next field
   COUNT,
 };
-const char* const KIND_NAMES[] = {"DrawDone", "SetDrawDone", "NoRetrace", "Token",    "Poll",
-                                  "TwoFifos", "Copies",      "Skipping",  "Rewriting"};
+const char* const KIND_NAMES[] = {
+    "DrawDone", "SetDrawDone", "NoRetrace",  "Token",    "Poll",      "TwoFifos",    "Copies",
+    "Skipping", "Rewriting",   "MidRetrace", "LateWait", "LateToken", "MidRewriting"};
 
 struct Stats
 {
   u64 frames = 0, ahead = 0, waits = 0, idles = 0, finishes = 0, suspends = 0;
+  // In the middle of a frame: how often the GPU still had something to do when the game began to
+  // wait for a field and when it had one, how often Dolphin made it wait for the GPU, and how many
+  // fields passed while the game waited for that itself.
+  u64 mid_busy = 0, mid_ahead = 0, mid_waits = 0, fields_lost = 0;
+  bool needs_no_mid_waits = false;  // It only ever waits for fields there.
 };
 
 class Game
@@ -251,6 +264,10 @@ public:
     g_video_load = m_random(5) == 0 ? 0.0 : m_random(150) / 100.0;
     m_draws_per_frame = 1 + m_random(m_random.Chance(30) ? 200 : 40);
     m_vertices = 3 + m_random(m_random.Chance(30) ? 250 : 40);
+    // Many games don't use tokens.
+    m_tokens_in_draws =
+        (m_kind != Kind::MidRetrace && m_kind != Kind::MidRewriting) || m_random.Chance(30);
+    m_stats.needs_no_mid_waits = m_kind == Kind::MidRetrace && !m_tokens_in_draws;
     if (m_kind != Kind::TwoFifos)
       SetFormat();
   }
@@ -571,7 +588,7 @@ private:
       }
       if (m_cpu_us != 0 && m_random(draws) < 4)
         Spin(m_random(m_cpu_us + 1) / 4.0);
-      if (m_random(10) == 0)
+      if (m_tokens_in_draws && m_random(10) == 0)
         SetToken(m_random.Chance(50));
       if (m_random(200) == 0)
         CheckStatus(false);
@@ -585,6 +602,7 @@ private:
     if (interrupt)
       AddBP(&c, BPMEM_PE_TOKEN_INT_ID, m_token);
     AddBP(&c, BPMEM_PE_TOKEN_ID, m_token);
+    m_token_draws = g_issued.load();
     Send(c);
   }
 
@@ -631,6 +649,29 @@ private:
     AddBP(&c, BPMEM_TRIGGER_EFB_COPY, 0x4003);
     Send(c);
     Flush();
+  }
+
+  // The same in the middle of a frame.
+  void WaitForRetraceInFrame()
+  {
+    Flush();
+    const u32 issued = g_issued.load();
+    if (g_seen.load() < issued)
+      ++m_stats.mid_busy;
+    WaitForRetrace();
+    if (g_seen.load(std::memory_order_acquire) < issued)
+      ++m_stats.mid_ahead;
+  }
+
+  void WaitForToken()
+  {
+    const u16 token = m_token;
+    const u32 retraces = m_retraces;
+    while (m_token_seen != token)
+      Idle();
+    m_stats.fields_lost += m_retraces - retraces;
+    if (g_check_order && g_seen < m_token_draws)
+      Error("draws left after the token", g_seen, m_token_draws);
   }
 
   void WaitForRetrace()
@@ -735,6 +776,52 @@ private:
         WaitForRetrace();
       break;
 
+    case Kind::MidRetrace:
+    case Kind::MidRewriting:
+      Logic();
+      WriteLists();
+      Draws();
+      WaitForRetraceInFrame();
+      if (m_kind == Kind::MidRewriting)
+        WriteLists();
+      Draws();
+      ShowPicture();
+      SetDrawDone();
+      WaitDrawDone();
+      if (m_random.Chance(50))
+        WaitForRetrace();
+      break;
+
+    case Kind::LateWait:
+    {
+      Logic();
+      WriteLists();
+      Draws();
+      ShowPicture();
+      SetDrawDone();
+      // Enough to hide the end of the frame from a look at the last commands.
+      Send(std::vector<u8>(1056 + 32 * m_random(200), 0));
+      const u32 retraces = m_retraces;
+      WaitDrawDone();
+      m_stats.fields_lost += m_retraces - retraces;
+      WaitForRetrace();
+      break;
+    }
+
+    case Kind::LateToken:
+      Logic();
+      WriteLists();
+      Draws();
+      SetToken(true);
+      Flush();
+      WaitForToken();
+      Draws();
+      ShowPicture();
+      SetDrawDone();
+      WaitDrawDone();
+      WaitForRetrace();
+      break;
+
     case Kind::Token:
     {
       Logic();
@@ -743,11 +830,7 @@ private:
       ShowPicture();
       SetToken(true);
       Flush();
-      const u16 token = m_token;
-      while (m_token_seen != token)
-        Idle();
-      if (g_seen != g_issued)
-        Error("draws left after the token", g_seen, g_issued);
+      WaitForToken();
       WaitForRetrace();
       break;
     }
@@ -899,12 +982,14 @@ private:
   u32 m_cpu_us = 0;
   u32 m_draws_per_frame = 0;
   u32 m_vertices = 0;
+  bool m_tokens_in_draws = true;
 
   bool m_in_interrupt = false;
   bool m_suspended = false;
   u32 m_control = 0;
   u32 m_retraces = 0;
   u16 m_token = 0, m_token_seen = 0, m_finish_token = 0;
+  u32 m_token_draws = 0;
   u32 m_finishes = 0, m_finish_interrupts = 0;
   std::deque<u32> m_finish_draws;
 
@@ -964,6 +1049,8 @@ int main(int argc, char** argv)
   const u32 seed = argc > 1 ? atoi(argv[1]) : 1, runs = argc > 2 ? atoi(argv[2]) : 20;
   const u32 frames = argc > 3 ? atoi(argv[3]) : 500;
   const char* const ahead = getenv("AHEAD");
+  const char* const mid_frame = getenv("MIDFRAME");
+  const bool show = getenv("SHOW") != nullptr;
   const char* const only_kind = getenv("KIND");
   auto& system = Core::System::GetInstance();
   Core::DeclareAsCPUThread();
@@ -989,7 +1076,8 @@ int main(int argc, char** argv)
     g_issued = g_seen = 0;
     g_errors = g_mismatches = g_pictures = 0;
     g_alerts = 0;
-    const bool changes_data = kind == Kind::Rewriting || kind == Kind::NoRetrace;
+    const bool changes_data =
+        kind == Kind::Rewriting || kind == Kind::NoRetrace || kind == Kind::MidRewriting;
     g_check_order = kind != Kind::Skipping && !changes_data;
     FrameSkip::s_skipping = false;
     FrameSkip::s_auto_skip = {};
@@ -1000,9 +1088,13 @@ int main(int argc, char** argv)
     fifo.Init();
     fifo.Prepare();
     fifo.m_config_game_ahead = !ahead || atoi(ahead) != 0;
+    fifo.m_wait_in_mid_frame = mid_frame && atoi(mid_frame) == 0;
     std::thread video([&fifo] { fifo.RunGpuLoop(); });
     fifo.EmulatorState(true);
 
+    const auto& mid_waits =
+        FrameSkip::s_cpu_waits[static_cast<u32>(FrameSkip::CpuWait::MidFrame)].count;
+    const u32 mid_waits_before = mid_waits;
     const auto start = Clock::now();
     Stats stats;
     {
@@ -1016,15 +1108,33 @@ int main(int argc, char** argv)
     fifo.Shutdown();
     system.GetCoreTiming().Shutdown();
 
+    stats.mid_waits = mid_waits - mid_waits_before;
+    if (show)
+    {
+      printf(
+          "%s: %llu frames, waited for the GPU in the middle %llu times, %llu fields passed while "
+          "it waited, %llu overflows\n",
+          g_what.c_str(), stats.frames, stats.mid_waits, stats.fields_lost, stats.suspends);
+    }
+    // Where games go on too often or not often enough. The computer that runs this can be busy,
+    // too, so these limits are far from what is usual.
+    if (stats.suspends == 0 && !ahead && !mid_frame)
+    {
+      if (stats.needs_no_mid_waits && stats.mid_waits > stats.frames / 2 + 100)
+        Error("waited in the middle of its frames", u32(stats.mid_waits), u32(stats.frames));
+      if (kind == Kind::LateWait && stats.fields_lost > stats.frames / 2 + 50)
+        Error("time passed for a game that waited", u32(stats.fields_lost), u32(stats.frames));
+    }
+
     if (changes_data)
     {
       printf("%s: %u wrong draws of %u, %llu frames, ahead of %llu, noticed %u times, pause %u, "
              "lists broken %d, %u alerts\n",
              g_what.c_str(), g_mismatches.load(), g_issued.load(), stats.frames, stats.ahead,
-             fifo.m_changed_frames.load(), fifo.m_pause, int(fifo.m_stay_in_step.load()),
-             g_alerts.load());
+             fifo.m_changed_frames + fifo.m_changed_mid_frames, fifo.m_pause,
+             fifo.m_stay_in_step + fifo.m_wait_in_mid_frame, g_alerts.load());
       rewritten += g_mismatches;
-      in_step += fifo.m_changed_frames;
+      in_step += fifo.m_changed_frames + fifo.m_changed_mid_frames;
     }
     else if (g_errors != 0 || g_mismatches != 0 || g_alerts != 0)
     {
@@ -1039,6 +1149,10 @@ int main(int argc, char** argv)
     total.idles += stats.idles;
     total.finishes += stats.finishes;
     total.suspends += stats.suspends;
+    total.mid_busy += stats.mid_busy;
+    total.mid_ahead += stats.mid_ahead;
+    total.mid_waits += stats.mid_waits;
+    total.fields_lost += stats.fields_lost;
     times[KIND_NAMES[u32(kind)]] += seconds;
     ++g_progress;
   }
@@ -1050,6 +1164,16 @@ int main(int argc, char** argv)
            "%.3f ms a frame\n",
            name.c_str(), s.frames, s.ahead, s.finishes, s.idles, s.suspends,
            times[name] * 1000 / std::max<u64>(s.frames, 1));
+    if (s.mid_waits != 0)
+      printf("             waited for the GPU in the middle %llu times\n", s.mid_waits);
+    if (s.mid_busy != 0)
+    {
+      printf(
+          "             GPU busy at %llu waits for a field in mid-frame, and after %llu of them\n",
+          s.mid_busy, s.mid_ahead);
+    }
+    if (s.fields_lost != 0)
+      printf("             %llu fields passed while it waited for the GPU\n", s.fields_lost);
   }
   printf("games that change data too early: %u wrong draws, noticed %u times\n", rewritten,
          in_step);

@@ -10,9 +10,9 @@
 
 namespace Fifo
 {
-// Notices when a game changes something in emulated RAM that the video thread has read late, that is,
-// after the game was told that the GPU is done with the frame. The game may have been in the middle
-// of changing it then.
+// Notices when a game changes something in emulated RAM that the video thread has read late, that
+// is, after the game was told that the GPU is done with the frame, or after it went on in the
+// middle of the frame instead of waiting. The game may have been in the middle of changing it then.
 class LateReadCheck
 {
 public:

@@ -89,14 +89,18 @@ public:
   // For the video thread, after it has scheduled an event for the CPU thread.
   void OnEventRaised();
 
+  // For the CPU thread, when the game gets to know of a token or a finish from the GPU.
+  void OnTokenOrFinish(bool is_finish);
+
   // For the CPU thread, before something that depends on how far the video thread is: waits for it
-  // if the game has gone ahead of it.
+  // if the game has gone ahead of it, or has gone on in the middle of a frame.
   void CatchUp();
 
   // For the video thread: where one of the commands that it is running is in the game's FIFO.
   u32 GetFifoAddress(const u8* command) const;
 
-  // For the video thread: whether the game may have gone on with its next frame already.
+  // Whether the game may have gone on already although the commands that the video thread is
+  // running are from before that: with its next frame, or in the middle of a frame.
   bool IsGameAhead() const;
 
   // For the video thread, when it writes something to emulated RAM that wasn't there after the last
@@ -107,11 +111,12 @@ public:
   // For the video thread, when a command makes it read `size` bytes of emulated RAM.
   void OnRamRead(const u8* data, u32 size);
 
-  // For the video thread, when it is done with a frame that the game has gone ahead of.
-  void OnLateFrameDone();
+  // For the video thread, when it comes to the end of a frame, before the game can hear of that
+  // from it.
+  void OnFrameDone();
 
   // For the video thread, when a display list makes no sense and the game has gone ahead. That may
-  // be the reason, so the game doesn't do it any more.
+  // be the reason, so the game doesn't do it in this way any more.
   void OnBrokenDisplayList();
 
   void GpuMaySleep();
@@ -121,6 +126,22 @@ public:
   void ResetVideoBuffer();
 
 private:
+  // After something has gone wrong, it isn't tried again for some frames: for more of them each
+  // time, if it goes wrong again soon.
+  class Pause
+  {
+  public:
+    void Start();
+    void OnFrame();
+    bool IsOver() const { return m_frames_left == 0; }
+    u32 GetLength() const { return m_length; }
+
+  private:
+    u32 m_length = 0;
+    u32 m_frames_left = 0;
+    u32 m_frames_since = 0;
+  };
+
   void RefreshConfig();
   u32 GetReadSize(u32 read_ptr) const;
   void ReadDataFromFifo(u32 read_ptr, u32 size);
@@ -130,6 +151,7 @@ private:
   int WaitForGpuThread(int ticks);
   void WaitForCommands(FrameSkip::CpuWait reason, bool or_event);
   std::optional<FrameSkip::CpuWait> LetGameGoAhead();
+  bool LetGameGoOnInMidFrame(u64 now);
   std::optional<u32> FindFinish(u32* bytes_before_end) const;
   void TraceBusy();
   void TraceIdle();
@@ -176,8 +198,10 @@ private:
 
   // The emulated time when the game last went ahead of the video thread.
   u64 m_ahead_since = 0;
-  // This game changes what the video thread still has to read.
+  // This game changes what the video thread still has to read: at the end of a frame, or in the
+  // middle.
   std::atomic<bool> m_stay_in_step = false;
+  std::atomic<bool> m_wait_in_mid_frame = false;
   // While the CPU thread waits in FlushGpu().
   std::atomic<bool> m_flushing = false;
   // How often the video thread has written to emulated RAM, and in how many frames the game has
@@ -194,9 +218,23 @@ private:
   FrameSkip::CpuWait m_in_step_reason = FrameSkip::CpuWait::InStep;
   u32 m_pause = 0;
   u32 m_frames_ahead = 0;
-  // Only for the video thread: what it has read in the frame that ends at m_late_finish.
+  // The game went on in the middle of a frame, and doesn't know of the end of this frame yet.
+  std::atomic<bool> m_went_on_in_mid_frame = false;
+  // The FIFO's write pointer when it did, as long as it hasn't heard of the GPU since then.
+  std::optional<u32> m_went_on_at;
+  // The emulated time when the game last got to know that the GPU is done.
+  u64 m_last_finish_time = 0;
+  // While the game waits in the middle of a frame after all.
+  Pause m_mid_frame_pause;
+  // In how many frames the game has changed something that the video thread had only just read
+  // after the game went on in the middle, and how much of that the CPU thread knows of.
+  std::atomic<u32> m_changed_mid_frames = 0;
+  u32 m_seen_changed_mid_frames = 0;
+  // Only for the video thread: what it has read in the frame that ends at m_late_finish, and
+  // whether that began in the middle of the frame.
   LateReadCheck m_late_reads;
   u32 m_late_finish = 0;
+  bool m_late_from_mid_frame = false;
   // Only for the video thread: when it ran out of commands, in microseconds, or 0 if it hasn't.
   u64 m_idle_since = 0;
 

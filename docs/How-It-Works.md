@@ -245,6 +245,9 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     three times: which way each branch goes, and which functions get called from where. The new block
     follows that path for up to 128 instructions, into the functions and back out of them, and leaves
     the rest to short exits.
+  * **Short loops:** a busy loop of up to 16 instructions that usually goes around many times gets up
+    to four rounds in one block, one behind the other. That saves most of the jumps, and the JIT can
+    reorder the instructions of different rounds (see below).
   * **Tables:** a loop that goes through a table or an array asks the CPU's cache for the data of a later
     round, about 48 of the game's instructions ahead. The memory can fetch it while the loop goes on.
   * **Order of the instructions:** the ARM11 runs one instruction after the other, and waits up to eight
@@ -288,6 +291,10 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     copy that the game reads.
   * If the game has nothing to do but wait for the video core, it goes on as soon as that sends it an
     interrupt.
+  * Many games also have nothing to do for a while in the middle of a frame, mostly because they wait
+    for the TV's next picture. They go on there while the video core is still busy. If a game was
+    waiting for the video core after all, for a mark between its commands for example, then the time
+    that has passed for it is lost, so it waits properly for the next 60 frames or more.
   * **L** in the game list turns this off (`always, in step`).
 * **Auto frameskip:** after each frame, Dolphin3DS works out whether drawing holds the game back: whether
   the emulated CPU waits for the video core for more than 4% of the time, and for longer than it has
