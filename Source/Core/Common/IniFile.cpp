@@ -36,7 +36,9 @@ void IniFile::ParseLine(std::string_view line, std::string* keyOut, std::string*
   }
 }
 
-const std::string& IniFile::NULL_STRING = "";
+// Bind to a named object instead of a temporary: GCC 16.1 (devkitARM) ICEs on the latter.
+static const std::string s_null_string;
+const std::string& IniFile::NULL_STRING = s_null_string;
 
 IniFile::Section::Section() = default;
 

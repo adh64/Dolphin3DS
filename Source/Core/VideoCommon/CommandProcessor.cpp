@@ -19,6 +19,9 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "VideoCommon/Fifo.h"
+#include "VideoCommon/FrameSkip.h"
+#include "VideoCommon/FrameTrace.h"
+#include "VideoCommon/PixelEngine.h"
 
 namespace CommandProcessor
 {
@@ -336,7 +339,26 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
   mmio->Register(base | FIFO_READ_POINTER_HI, fifo_read_hi_r, fifo_read_hi_w);
 }
 
-void CommandProcessorManager::GatherPipeBursted()
+void CommandProcessorManager::PrepareGatherPipeBursts()
+{
+  if (m_cp_ctrl_reg.GPLinkEnable || !IsOnThread(m_system) ||
+      m_system.GetFifo().UseDeterministicGPUThread())
+  {
+    return;
+  }
+
+  // In multibuffer mode is not allowed write in the same FIFO attached to the GPU.
+  // Fix Pokemon XD in DC mode.
+  const auto& processor_interface = m_system.GetProcessorInterface();
+  if (processor_interface.m_fifo_cpu_end == m_fifo.CPEnd.load(std::memory_order_relaxed) &&
+      processor_interface.m_fifo_cpu_base == m_fifo.CPBase.load(std::memory_order_relaxed) &&
+      m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > 0)
+  {
+    m_system.GetFifo().FlushGpu(FrameSkip::CpuWait::InStep);
+  }
+}
+
+void CommandProcessorManager::GatherPipeBursted(u32 size)
 {
   SetCPStatusFromCPU();
 
@@ -345,30 +367,23 @@ void CommandProcessorManager::GatherPipeBursted()
   // if we aren't linked, we don't care about gather pipe data
   if (!m_cp_ctrl_reg.GPLinkEnable)
   {
-    if (IsOnThread(m_system) && !m_system.GetFifo().UseDeterministicGPUThread())
-    {
-      // In multibuffer mode is not allowed write in the same FIFO attached to the GPU.
-      // Fix Pokemon XD in DC mode.
-      if ((processor_interface.m_fifo_cpu_end == m_fifo.CPEnd.load(std::memory_order_relaxed)) &&
-          (processor_interface.m_fifo_cpu_base == m_fifo.CPBase.load(std::memory_order_relaxed)) &&
-          m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > 0)
-      {
-        m_system.GetFifo().FlushGpu();
-      }
-    }
     m_system.GetFifo().RunGpu();
     return;
   }
 
   // update the fifo pointer
-  if (m_fifo.CPWritePointer.load(std::memory_order_relaxed) ==
-      m_fifo.CPEnd.load(std::memory_order_relaxed))
+  const u32 write_pointer = m_fifo.CPWritePointer.load(std::memory_order_relaxed);
+  const u32 end = m_fifo.CPEnd.load(std::memory_order_relaxed);
+  if (write_pointer <= end && size > end - write_pointer)
   {
-    m_fifo.CPWritePointer.store(m_fifo.CPBase, std::memory_order_relaxed);
+    // The FIFO's end is the address of its last burst.
+    const u32 size_after_end = write_pointer + size - end - GPFifo::GATHER_PIPE_SIZE;
+    m_fifo.CPWritePointer.store(m_fifo.CPBase.load(std::memory_order_relaxed) + size_after_end,
+                                std::memory_order_relaxed);
   }
   else
   {
-    m_fifo.CPWritePointer.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_relaxed);
+    m_fifo.CPWritePointer.store(write_pointer + size, std::memory_order_relaxed);
   }
 
   if (m_cp_ctrl_reg.GPReadEnable && m_cp_ctrl_reg.GPLinkEnable)
@@ -383,7 +398,7 @@ void CommandProcessorManager::GatherPipeBursted()
   if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != 0)
     m_system.GetCoreTiming().ForceExceptionCheck(0);
 
-  m_fifo.CPReadWriteDistance.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_seq_cst);
+  m_fifo.CPReadWriteDistance.fetch_add(size, std::memory_order_seq_cst);
 
   m_system.GetFifo().RunGpu();
 
@@ -408,6 +423,7 @@ void CommandProcessorManager::GatherPipeBursted()
 
 void CommandProcessorManager::UpdateInterrupts(u64 userdata)
 {
+  FrameTrace::Add(FrameTrace::Event::FifoInterrupt, userdata != 0);
   if (userdata)
   {
     m_interrupt_set.Set();
@@ -431,6 +447,7 @@ void CommandProcessorManager::UpdateInterruptsFromVideoBackend(u64 userdata)
   {
     m_system.GetCoreTiming().ScheduleEvent(0, m_event_type_update_interrupts, userdata,
                                            CoreTiming::FromThread::NON_CPU);
+    m_system.GetFifo().OnEventRaised();
   }
 }
 
@@ -574,16 +591,25 @@ void CommandProcessorManager::SetCpStatusRegister()
 void CommandProcessorManager::SetCpControlRegister()
 {
   // Just before disabling reads, give the GPU a chance to catch up.
-  if (m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable)
-  {
+  const bool stops_reading =
+      m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable;
+  if (stops_reading)
     m_system.GetFifo().SyncGPUForRegisterAccess();
-  }
   m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
+  if (stops_reading)
+  {
+    // The game may change the FIFO's registers now.
+    m_system.GetFifo().WaitUntilReadsStop();
+    // What the FIFO still has may never be read, and something else can be there next time.
+    m_system.GetPixelEngine().ForgetEarlyFinish();
+  }
   m_fifo.bFF_BPInt.store(m_cp_ctrl_reg.BPInt, std::memory_order_relaxed);
   m_fifo.bFF_BPEnable.store(m_cp_ctrl_reg.BPEnable, std::memory_order_relaxed);
   m_fifo.bFF_HiWatermarkInt.store(m_cp_ctrl_reg.FifoOverflowIntEnable, std::memory_order_relaxed);
   m_fifo.bFF_LoWatermarkInt.store(m_cp_ctrl_reg.FifoUnderflowIntEnable, std::memory_order_relaxed);
   m_fifo.bFF_GPLinkEnable.store(m_cp_ctrl_reg.GPLinkEnable, std::memory_order_relaxed);
+  FrameTrace::Add(FrameTrace::Event::FifoControl, m_cp_ctrl_reg.Hex,
+                  m_fifo.CPBreakpoint.load(std::memory_order_relaxed));
 
   DEBUG_LOG_FMT(COMMANDPROCESSOR, "\t GPREAD {} | BP {} | Int {} | OvF {} | UndF {} | LINK {}",
                 m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) ? "ON" : "OFF",

@@ -3,9 +3,11 @@
 
 #include "Core/HW/GPFifo.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
+#include "Common/Align.h"
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
@@ -15,6 +17,11 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "VideoCommon/CommandProcessor.h"
+#include "VideoCommon/FrameSkip.h"
+
+#ifdef __3DS__
+#include "Common/CTR/CpuProfile.h"
+#endif
 
 namespace GPFifo
 {
@@ -53,7 +60,7 @@ void GPFifoManager::DoState(PointerWrap& p)
 
 void GPFifoManager::Init()
 {
-  ResetGatherPipe();
+  SetGatherPipeCount(0);
   m_system.GetPPCState().gather_pipe_base_ptr = m_gather_pipe;
   memset(m_gather_pipe, 0, sizeof(m_gather_pipe));
 }
@@ -79,31 +86,49 @@ bool GPFifoManager::IsBNE() const
 
 void GPFifoManager::ResetGatherPipe()
 {
+  // Whole bursts have already left the real gather pipe.
+  FastCheckGatherPipe();
   SetGatherPipeCount(0);
 }
 
 void GPFifoManager::UpdateGatherPipe()
 {
+#ifdef __3DS__
+  const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Fifo);
+#endif
   auto& system = m_system;
   auto& memory = system.GetMemory();
   auto& processor_interface = system.GetProcessorInterface();
+  auto& command_processor = system.GetCommandProcessor();
 
-  size_t pipe_count = GetGatherPipeCount();
-  size_t processed;
-  for (processed = 0; pipe_count >= GATHER_PIPE_SIZE; processed += GATHER_PIPE_SIZE)
+  command_processor.PrepareGatherPipeBursts();
+
+  u32 pipe_count = static_cast<u32>(GetGatherPipeCount());
+  FrameSkip::Count(FrameSkip::s_fifo_bytes, pipe_count);
+  FrameSkip::Count(FrameSkip::s_fifo_pieces);
+  u32 processed = 0;
+  while (pipe_count >= GATHER_PIPE_SIZE)
   {
+    // As many bursts as there are before the FIFO's end, which is the address of its last one.
+    const u32 write_pointer = processor_interface.m_fifo_cpu_write_pointer;
+    const u32 end = processor_interface.m_fifo_cpu_end;
+    u32 size = pipe_count;
+    if (write_pointer <= end)
+      size = std::min(size, end - write_pointer + GATHER_PIPE_SIZE);
+    size = Common::AlignDown(size, GATHER_PIPE_SIZE);
+
     // copy the GatherPipe
-    memory.CopyToEmu(processor_interface.m_fifo_cpu_write_pointer, m_gather_pipe + processed,
-                     GATHER_PIPE_SIZE);
-    pipe_count -= GATHER_PIPE_SIZE;
+    memory.CopyToEmu(write_pointer, m_gather_pipe + processed, size);
+    pipe_count -= size;
+    processed += size;
 
     // increase the CPUWritePointer
-    if (processor_interface.m_fifo_cpu_write_pointer == processor_interface.m_fifo_cpu_end)
+    if (write_pointer + size - GATHER_PIPE_SIZE == end)
       processor_interface.m_fifo_cpu_write_pointer = processor_interface.m_fifo_cpu_base;
     else
-      processor_interface.m_fifo_cpu_write_pointer += GATHER_PIPE_SIZE;
+      processor_interface.m_fifo_cpu_write_pointer += size;
 
-    system.GetCommandProcessor().GatherPipeBursted();
+    command_processor.GatherPipeBursted(size);
   }
 
   // move back the spill bytes
@@ -121,7 +146,7 @@ void GPFifoManager::FastCheckGatherPipe()
 
 void GPFifoManager::CheckGatherPipe()
 {
-  if (GetGatherPipeCount() >= GATHER_PIPE_SIZE)
+  if (GetGatherPipeCount() >= GATHER_PIPE_BATCH_SIZE)
   {
     UpdateGatherPipe();
 

@@ -13,6 +13,7 @@
 #else
 #include <sys/select.h>
 #include <sys/socket.h>
+#include "Common/CTR/SocketCompat.h"
 #endif
 
 #include "Common/BitUtils.h"

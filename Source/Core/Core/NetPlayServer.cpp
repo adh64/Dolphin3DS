@@ -74,7 +74,7 @@
 #ifdef __HAIKU__
 #define _BSD_SOURCE
 #include <bsd/ifaddrs.h>
-#elif !defined ANDROID
+#elif !defined(ANDROID) && !defined(__3DS__)
 #include <ifaddrs.h>
 #endif
 #include <arpa/inet.h>
@@ -2391,9 +2391,9 @@ std::vector<std::pair<std::string, std::string>> NetPlayServer::GetInterfaceList
   {
     WARN_LOG_FMT(NETPLAY, "GetAdaptersAddresses: {}", adapters_result);
   }
-#elif defined(ANDROID)
-// Android has no getifaddrs for some stupid reason.  If this
-// functionality ends up actually being used on Android, fix this.
+#elif defined(ANDROID) || defined(__3DS__)
+// Android and the 3DS have no getifaddrs.  If this
+// functionality ends up actually being used there, fix this.
 #else
   ifaddrs* ifp = nullptr;
   char buf[512];

@@ -23,6 +23,7 @@
 
 #include "Core/HW/DSP.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "AudioCommon/AudioCommon.h"
@@ -37,6 +38,7 @@
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/HW/ProcessorInterface.h"
+#include "Core/HW/SystemTimers.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 
@@ -151,13 +153,17 @@ void DSPManager::Reinit(bool hle)
 
 void DSPManager::Shutdown()
 {
+  // First of all: its thread may still be reading the ARAM.
+  m_dsp_emulator->Shutdown();
+
   if (!m_aram.wii_mode)
   {
     Common::FreeMemoryPages(m_aram.ptr, m_aram.size);
     m_aram.ptr = nullptr;
   }
 
-  m_dsp_emulator->Shutdown();
+  m_audio_dma = {};
+
   m_dsp_emulator.reset();
 }
 
@@ -266,6 +272,7 @@ void DSPManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
         // only viewable to DSP emulator
         if (val & 1 /*DSPReset*/)
         {
+          dsp.DiscardPlannedAudioDMAUpdate();
           dsp.m_audio_dma.AudioDMAControl.Hex = 0;
         }
 
@@ -325,6 +332,7 @@ void DSPManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
       base | AUDIO_DMA_CONTROL_LEN, MMIO::DirectRead<u16>(&m_audio_dma.AudioDMAControl.Hex),
       MMIO::ComplexWrite<u16>([](Core::System& system, u32, u16 val) {
         auto& dsp = system.GetDSP();
+        dsp.DiscardPlannedAudioDMAUpdate();
         bool already_enabled = dsp.m_audio_dma.AudioDMAControl.Enable;
         dsp.m_audio_dma.AudioDMAControl.Hex = val;
 
@@ -354,6 +362,7 @@ void DSPManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                    // remaining_blocks_count is zero-based.  DreamMix World Fighters will hang if it
                    // never reaches zero.
                    auto& dsp = system.GetDSP();
+                   dsp.CatchUpAudioDMA();
                    return (dsp.m_audio_dma.remaining_blocks_count > 0 ?
                                dsp.m_audio_dma.remaining_blocks_count - 1 :
                                0);
@@ -421,22 +430,76 @@ void DSPManager::UpdateDSPSlice(int cycles)
 }
 
 // This happens at 4 khz, since 32 bytes at 4khz = 4 bytes at 32 khz (16bit stereo pcm)
+static constexpr u32 AUDIO_DMA_BLOCK_SIZE = 32;
+static constexpr u32 AUDIO_DMA_BLOCK_SAMPLES = 8;
+// Moving more blocks at once makes their sound come later: by 2 ms with this.
+static constexpr u32 MAX_AUDIO_DMA_BLOCKS = 8;
+
+// How many blocks can share an event: at most those until the next interrupt.
+u32 DSPManager::GetAudioDMABlocksUntilEvent() const
+{
+  if (!m_audio_dma.AudioDMAControl.Enable)
+    return MAX_AUDIO_DMA_BLOCKS;
+  return std::clamp<u32>(m_audio_dma.remaining_blocks_count, 1, MAX_AUDIO_DMA_BLOCKS);
+}
+
 void DSPManager::UpdateAudioDMA()
 {
-  static short zero_samples[8 * 2] = {0};
+  MoveAudioDMABlocks(m_audio_dma.planned_blocks);
+}
+
+u32 DSPManager::PlanNextAudioDMAUpdate(u64 ticks, u32 ticks_per_block)
+{
+  m_audio_dma.planned_blocks = GetAudioDMABlocksUntilEvent();
+  m_audio_dma.ticks_per_block = ticks_per_block;
+  m_audio_dma.last_block_ticks = ticks;
+  return m_audio_dma.planned_blocks * ticks_per_block;
+}
+
+// Moves the blocks that would have been moved by now if each had its own event.
+void DSPManager::CatchUpAudioDMA()
+{
+  // The last block belongs to the event.
+  if (m_audio_dma.planned_blocks <= 1)
+    return;
+  const u32 ticks =
+      static_cast<u32>(m_system.GetCoreTiming().GetTicks() - m_audio_dma.last_block_ticks);
+  const u32 blocks = std::min(ticks / m_audio_dma.ticks_per_block, m_audio_dma.planned_blocks - 1);
+  if (blocks == 0)
+    return;
+  MoveAudioDMABlocks(blocks);
+  m_audio_dma.planned_blocks -= blocks;
+  m_audio_dma.last_block_ticks += u64{blocks} * m_audio_dma.ticks_per_block;
+}
+
+void DSPManager::DiscardPlannedAudioDMAUpdate()
+{
+  CatchUpAudioDMA();
+  if (m_audio_dma.planned_blocks <= 1)
+    return;
+  m_audio_dma.planned_blocks = 1;
+  m_system.GetSystemTimers().RescheduleAudioDMA(m_audio_dma.last_block_ticks +
+                                                m_audio_dma.ticks_per_block);
+}
+
+void DSPManager::MoveAudioDMABlocks(u32 count)
+{
+  static short zero_samples[AUDIO_DMA_BLOCK_SAMPLES * 2 * MAX_AUDIO_DMA_BLOCKS] = {0};
   if (m_audio_dma.AudioDMAControl.Enable)
   {
     // Read audio at g_audioDMA.current_source_address in RAM and push onto an
     // external audio fifo in the emulator, to be mixed with the disc
     // streaming output.
     auto& memory = m_system.GetMemory();
-    void* address = memory.GetPointerForRange(m_audio_dma.current_source_address, 32);
-    AudioCommon::SendAIBuffer(m_system, static_cast<short*>(address), 8);
+    void* address =
+        memory.GetPointerForRange(m_audio_dma.current_source_address, count * AUDIO_DMA_BLOCK_SIZE);
+    AudioCommon::SendAIBuffer(m_system, static_cast<short*>(address),
+                              count * AUDIO_DMA_BLOCK_SAMPLES);
 
     if (m_audio_dma.remaining_blocks_count != 0)
     {
-      m_audio_dma.remaining_blocks_count--;
-      m_audio_dma.current_source_address += 32;
+      m_audio_dma.remaining_blocks_count -= count;
+      m_audio_dma.current_source_address += count * AUDIO_DMA_BLOCK_SIZE;
     }
 
     if (m_audio_dma.remaining_blocks_count == 0)
@@ -449,7 +512,7 @@ void DSPManager::UpdateAudioDMA()
   }
   else
   {
-    AudioCommon::SendAIBuffer(m_system, &zero_samples[0], 8);
+    AudioCommon::SendAIBuffer(m_system, &zero_samples[0], count * AUDIO_DMA_BLOCK_SAMPLES);
   }
 }
 
@@ -616,6 +679,19 @@ void DSPManager::WriteARAM(u8 value, u32 address)
 u8* DSPManager::GetARAMPtr() const
 {
   return m_aram.ptr;
+}
+
+const u8* DSPManager::GetARAMRange(u32 address, u32 size) const
+{
+  if (!m_aram.wii_mode || (address & 0x10000000) != 0)
+  {
+    const u32 offset = address & m_aram.mask;
+    return offset + size <= m_aram.size ? m_aram.ptr + offset : nullptr;
+  }
+
+  auto& memory = m_system.GetMemory();
+  const u32 offset = address & memory.GetRamMask();
+  return offset + size <= memory.GetRamSizeReal() ? memory.GetRAM() + offset : nullptr;
 }
 
 u32 DSPManager::GetARAMSize() const

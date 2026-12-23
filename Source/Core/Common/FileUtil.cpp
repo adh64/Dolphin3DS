@@ -60,6 +60,12 @@
 
 namespace fs = std::filesystem;
 
+#ifdef __3DS__
+// Provided by libctru (system/initArgv.c).
+extern "C" int __system_argc;
+extern "C" char** __system_argv;
+#endif
+
 namespace File
 {
 #ifdef ANDROID
@@ -281,6 +287,16 @@ bool Rename(const std::string& srcFilename, const std::string& destFilename)
 {
   DEBUG_LOG_FMT(COMMON, "{}: {} --> {}", __func__, srcFilename, destFilename);
   std::error_code error;
+#ifdef __3DS__
+  // The 3DS FS service refuses to rename onto an existing file, while POSIX rename() replaces it
+  // (Dolphin's atomic writes rely on that). Remove the old file first.
+  if (srcFilename != destFilename && fs::exists(StringToPath(srcFilename), error) &&
+      fs::is_regular_file(StringToPath(destFilename), error))
+  {
+    fs::remove(StringToPath(destFilename), error);
+  }
+  error.clear();
+#endif
   std::filesystem::rename(StringToPath(srcFilename), StringToPath(destFilename), error);
   if (error)
   {
@@ -664,10 +680,17 @@ std::string CreateTempDir()
 
 std::string GetTempFilenameForAtomicWrite(std::string path)
 {
-  std::error_code error;
-  auto absolute_path = fs::absolute(StringToPath(path), error);
-  if (!error)
-    path = PathToString(absolute_path);
+#ifdef __3DS__
+  // std::filesystem sees device paths such as "sdmc:/3ds/..." as relative and would prepend the
+  // current directory, producing an invalid path. They are absolute already.
+  if (path.find(":/") == std::string::npos)
+#endif
+  {
+    std::error_code error;
+    auto absolute_path = fs::absolute(StringToPath(path), error);
+    if (!error)
+      path = PathToString(absolute_path);
+  }
   return std::move(path) + ".xxx";
 }
 
@@ -740,6 +763,11 @@ std::string GetExePath()
   if (sysctl(name, 4, dolphin_exe_path.data(), &length, nullptr, 0) != 0)
     return {};
   return dolphin_exe_path;
+#elif defined(__3DS__)
+  // Dolphin3DS runs as a CIA, which has no executable file on the SD card.
+  if (__system_argc > 0 && __system_argv && __system_argv[0])
+    return __system_argv[0];
+  return DOLPHIN_3DS_ROOT_DIR "/Dolphin3DS";
 #elif defined(__OpenBSD__) && defined(HAVE_GETEXECPATH)
   char dolphin_exe_path[PATH_MAX];
   if (getexecpath(dolphin_exe_path, sizeof(dolphin_exe_path)) != 0)
@@ -778,6 +806,12 @@ static std::string CreateSysDirectoryPath()
 #elif defined ANDROID
   sys_directory = s_android_sys_directory + DIR_SEP;
   ASSERT_MSG(COMMON, !s_android_sys_directory.empty(), "Sys directory has not been set");
+#elif defined(__3DS__)
+  // Dolphin3DS embeds Data/Sys in its CIA's RomFS and reads it in place. The frontend mounts
+  // romfs:/ before anything asks for this path. A Sys folder on the SD card is the fallback.
+  sys_directory = "romfs:/" SYS_FOLDER_NAME DIR_SEP;
+  if (!IsDirectory(sys_directory + "GameSettings"))
+    sys_directory = DOLPHIN_3DS_ROOT_DIR DIR_SEP SYS_FOLDER_NAME DIR_SEP;
 #else
   const std::string local_sys_directory = GetExeDirectory() + DIR_SEP SYS_FOLDER_NAME DIR_SEP;
   if (IsDirectory(local_sys_directory))

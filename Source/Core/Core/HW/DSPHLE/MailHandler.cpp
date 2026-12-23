@@ -20,6 +20,12 @@ CMailHandler::~CMailHandler()
 
 void CMailHandler::PushMail(u32 mail, bool interrupt, int cycles_into_future)
 {
+  if (m_is_holding_mails)
+  {
+    m_held_mails.emplace_back(mail, interrupt, cycles_into_future);
+    return;
+  }
+
   if (interrupt)
   {
     if (m_pending_mails.empty())
@@ -33,6 +39,19 @@ void CMailHandler::PushMail(u32 mail, bool interrupt, int cycles_into_future)
   }
   m_pending_mails.emplace_back(mail, false);
   DEBUG_LOG_FMT(DSP_MAIL, "DSP writes {:#010x}", mail);
+}
+
+void CMailHandler::HoldMails()
+{
+  m_is_holding_mails = true;
+}
+
+void CMailHandler::SendHeldMails()
+{
+  m_is_holding_mails = false;
+  for (const HeldMail& held : m_held_mails)
+    PushMail(held.mail, held.interrupt, held.cycles_into_future);
+  m_held_mails.clear();
 }
 
 u16 CMailHandler::ReadDSPMailboxHigh()
@@ -71,6 +90,8 @@ u16 CMailHandler::ReadDSPMailboxLow()
 void CMailHandler::ClearPending()
 {
   m_pending_mails.clear();
+  m_held_mails.clear();
+  m_is_holding_mails = false;
 }
 
 bool CMailHandler::HasPending() const

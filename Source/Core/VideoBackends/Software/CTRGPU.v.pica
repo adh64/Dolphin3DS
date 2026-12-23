@@ -1,0 +1,32 @@
+; Dolphin3DS GPU renderer vertex shader.
+; Positions arrive in clip space (already transformed, lit and clipped by Dolphin's software
+; pipeline), so the shader only applies an optional projection (identity for EFB draws, the
+; rotated screen projection for the final present) and passes the rest through.
+
+.fvec projection[4]
+
+.constf consts(0.0, 1.0, 0.003921568627, 0.0)
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+
+.alias inpos v0
+.alias inclr v1
+.alias intc0 v2
+.alias intc1 v3
+.alias intc2 v4
+
+.proc main
+	dp4 outpos.x, projection[0], inpos
+	dp4 outpos.y, projection[1], inpos
+	dp4 outpos.z, projection[2], inpos
+	dp4 outpos.w, projection[3], inpos
+	mul outclr, consts.zzzz, inclr
+	mov outtc0, intc0
+	mov outtc1, intc1
+	mov outtc2, intc2
+	end
+.end

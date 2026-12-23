@@ -23,6 +23,10 @@
 #include "AudioCommon/AudioCommon.h"
 
 #include "Common/Assert.h"
+#ifdef __3DS__
+#include "Common/CTR/Cores.h"
+#include "Common/CTR/InputDebug.h"
+#endif
 #include "Common/CPUDetect.h"
 #include "Common/CommonPaths.h"
 #include "Common/CommonTypes.h"
@@ -466,6 +470,9 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
     std::promise<bool> init_from_thread;
 
     // Spawn the GPU thread.
+#ifdef __3DS__
+    Common::CTR::ExpectVideoThread();
+#endif
     std::thread gpu_thread{[&] {
       Common::SetCurrentThreadName("Video thread");
 
@@ -1035,6 +1042,10 @@ void UpdateInputGate(bool require_focus, bool require_full_focus)
   const bool full_focus_passes =
       !require_focus || !require_full_focus || (focus_passes && Host_RendererHasFullFocus());
   ControlReference::SetInputGate(focus_passes && full_focus_passes);
+#ifdef __3DS__
+  Common::CTR::InputDebug::s_gate.store(focus_passes && full_focus_passes ? 1 : 0,
+                                        std::memory_order_relaxed);
+#endif
 }
 
 CPUThreadGuard::CPUThreadGuard(Core::System& system)

@@ -4,12 +4,14 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 #include "Common/Common.h"
 
 #include "Core/HW/WiimoteCommon/WiimoteReport.h"
 #include "Core/HW/WiimoteEmu/Dynamics.h"
 #include "Core/HW/WiimoteEmu/Extension/Extension.h"
+#include "Core/HW/WiimoteEmu/MotionInputs.h"
 
 namespace ControllerEmu
 {
@@ -182,6 +184,8 @@ public:
   static constexpr const char* Z_BUTTON = "Z";
 
 private:
+  WiimoteCommon::AccelData GetDesiredAcceleration();
+
   ControllerEmu::Tilt* m_tilt;
   ControllerEmu::Force* m_swing;
   ControllerEmu::Shake* m_shake;
@@ -193,5 +197,9 @@ private:
   MotionState m_swing_state;
   RotationalState m_tilt_state;
   PositionalState m_shake_state;
+
+  MotionInputs m_motion_inputs;
+  // The result while the Nunchuk is at rest, otherwise nothing.
+  std::optional<WiimoteCommon::AccelData> m_acceleration_at_rest;
 };
 }  // namespace WiimoteEmu

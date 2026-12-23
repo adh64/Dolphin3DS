@@ -6,6 +6,9 @@
 #include "Common/GL/GLContext.h"
 
 #include "VideoBackends/Software/EfbCopy.h"
+#ifdef __3DS__
+#include "VideoBackends/Software/CTRGPU.h"
+#endif
 #include "VideoBackends/Software/Rasterizer.h"
 #include "VideoBackends/Software/SWOGLWindow.h"
 #include "VideoBackends/Software/SWTexture.h"
@@ -62,6 +65,12 @@ bool SWGfx::BindBackbuffer(const ClearColor& clear_color)
     return true;
 
   GLContext* context = m_window->GetContext();
+  if (!context)
+  {
+    // Windowless presenter (Nintendo 3DS): the frontend scales the XFB itself.
+    g_presenter->SetBackbuffer(EFB_WIDTH, EFB_HEIGHT);
+    return true;
+  }
   context->Update();
   g_presenter->SetBackbuffer(context->GetBackBufferWidth(), context->GetBackBufferHeight());
   return true;
@@ -117,6 +126,13 @@ void SWGfx::ShowImage(const AbstractTexture* source_texture,
 void SWGfx::ClearRegion(const MathUtil::Rectangle<int>& target_rc, bool colorEnable,
                         bool alphaEnable, bool zEnable, u32 color, u32 z)
 {
+#ifdef __3DS__
+  if (SW::CTRGPU::IsActive())
+  {
+    SW::CTRGPU::ClearEfb(target_rc, colorEnable, alphaEnable, zEnable, color, z);
+    return;
+  }
+#endif
   EfbCopy::ClearEfb();
 }
 
@@ -138,6 +154,11 @@ void SWGfx::SetScissorRect(const MathUtil::Rectangle<int>& rc)
 SurfaceInfo SWGfx::GetSurfaceInfo() const
 {
   GLContext* context = m_window->GetContext();
+  if (!context)
+  {
+    // Windowless presenter (Nintendo 3DS): same fixed backbuffer as BindBackbuffer().
+    return {EFB_WIDTH, EFB_HEIGHT, 1.0f, AbstractTextureFormat::RGBA8};
+  }
   return {std::max(context->GetBackBufferWidth(), 1u), std::max(context->GetBackBufferHeight(), 1u),
           1.0f, AbstractTextureFormat::RGBA8};
 }

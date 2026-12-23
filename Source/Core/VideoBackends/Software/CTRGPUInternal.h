@@ -1,0 +1,294 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// What the parts of the 3DS GPU renderer share:
+//   CTRGPU.cpp          command lists, targets, clears, showing the picture, and draws that
+//   Dolphin's
+//                       software pipeline has already transformed
+//   CTRGPUCopies.cpp    EFB copies
+//   CTRGPUDraw.cpp      draws straight from the game's vertices
+//   CTRGPUReport.cpp    describes a picture in the log
+//   CTRGPUState.cpp     combiners, textures, depth, blending and scissor
+//   CTRGPUTextures.cpp  textures from emulated RAM
+//   CTRGPUWatchdog.cpp  gets the GPU going again when it's stuck
+// All of it runs on the video thread.
+
+#pragma once
+
+#include <array>
+#include <optional>
+#include <span>
+
+#define DOLPHIN_CTR_WANT_CITRO3D
+#include "Common/CTR/CTRInclude.h"
+#include "Common/CommonTypes.h"
+#include "Common/MathUtil.h"
+#include "VideoBackends/Software/CTRGPUTev.h"
+#include "VideoBackends/Software/CTRVertex.h"
+#include "VideoCommon/TextureDecoder.h"
+
+struct FramebufferCopyResolvedData;
+
+namespace SW::CTRGPU
+{
+// ---- Command lists and targets (CTRGPU.cpp) ----
+
+// The EFB (640x528) is drawn at half resolution into a 512x512 texture in VRAM. EFB row 0 is
+// memory row 0, which is what the 3DS GPU calls the top (y = +1) of its render target.
+constexpr int TARGET_SIZE = 512;
+constexpr float EFB_TO_TARGET = 0.5f;
+
+enum class Target
+{
+  None,
+  Efb,
+  Screen,
+  Copy,
+};
+
+// The memory for vertices and indices. Each command list fills it from the start.
+struct DrawMemory
+{
+  u8* vertices = nullptr;
+  u32 vertex_size = 0;  // in bytes
+  u32 vertex_pos = 0;
+  u16* indices = nullptr;
+  u32 index_size = 0;  // number of indices
+  u32 index_pos = 0;
+  u32 base_paddr = 0;  // physical address of `vertices`; the indices come after them
+};
+inline DrawMemory g_draw_memory;
+
+// citro3d has been told something since its last draw.
+inline bool g_context_changed = true;
+
+// Starts a command list, or a new one when the current one is nearly full.
+void EnsureFrame();
+// Runs everything queued so far and waits for it.
+void SyncGpu();
+// Goes up with each wait for the GPU: whatever was queued before the last one is done.
+u32 GetSyncCount();
+// Goes up with each picture shown.
+u32 GetPictureCount();
+void SetTarget(Target target);
+// Draws to `texture` until the next SetTarget().
+void SetCopyTarget(C3D_Tex* texture);
+// Frees a texture as soon as the GPU is done with the draws queued so far.
+void RetireTexture(const C3D_Tex& texture);
+
+const C3D_Tex& GetWhiteTexture();
+const C3D_Tex& GetEfbTexture();
+// The EFB's depth buffer as an RGBA8 texture: green, blue and alpha are the high, middle and low
+// byte of the depth.
+const C3D_Tex& GetDepthTexture();
+
+// Makes sure that `count` rectangles fit into the vertex memory. To be called before anything is
+// set for them, because this can start a new command list.
+void ReserveQuads(u32 count);
+// A rectangle from (x0, y0) to (x1, y1) in the target's space (clip space for the EFB and copies,
+// pixels for the screen) at depth z (-1 near, 0 far), with texture coordinates u0..u1, v0..v1.
+void DrawQuad(float x0, float y0, float x1, float y1, float z, float u0, float v0, float u1,
+              float v1);
+
+// The vertex shader for the game's vertices.
+enum class DrawProgram
+{
+  Plain,  // CTRGPUDraw.v.pica: positions and texture coordinates, the rest is up to the CPU
+  Shade,  // CTRGPUShade.v.pica: lights and more kinds of texture coordinates as well
+};
+void SetDrawProgram(DrawProgram program);
+// Switches to that shader, with vertex 0 at `offset` in the vertex memory.
+void UseDrawPipeline(const VertexLayout& layout, u32 offset);
+// Where both have their uniforms, which are those of VertexUniforms (the first ones for Plain).
+int GetUniformsRegister();
+
+// ---- State (CTRGPUState.cpp) ----
+// The setters compare with what citro3d has already been told. When something is different, they
+// send the draws that are waiting for their turn first.
+
+struct FragmentOps
+{
+  bool depth_test = false;
+  GPU_TESTFUNC depth_func = GPU_ALWAYS;
+  u32 write_mask = GPU_WRITE_COLOR;
+  bool alpha_test = false;
+  GPU_TESTFUNC alpha_func = GPU_ALWAYS;
+  int alpha_ref = 0;
+  bool logic = false;
+  GPU_LOGICOP logic_op = GPU_LOGICOP_COPY;
+  GPU_BLENDEQUATION rgb_equation = GPU_BLEND_ADD;
+  GPU_BLENDFACTOR src_rgb = GPU_ONE, dst_rgb = GPU_ZERO;
+  GPU_BLENDEQUATION alpha_equation = GPU_BLEND_ADD;
+  GPU_BLENDFACTOR src_alpha = GPU_ONE, dst_alpha = GPU_ZERO;
+  u32 constant_alpha = 0;  // for GPU_CONSTANT_ALPHA
+  GPU_CULLMODE cull = GPU_CULL_NONE;
+
+  bool operator==(const FragmentOps&) const = default;
+};
+
+struct Combiners
+{
+  std::array<C3D_TexEnv, 6> stages;
+  u8 buffer_update_rgb = 0;
+  u8 buffer_update_alpha = 0;
+};
+
+// What the game's combiners need.
+struct PixelProgram
+{
+  Combiners combiners;
+  int num_units = 0;
+  std::array<u8, NUM_UNITS> texmap{};
+  std::array<u8, NUM_UNITS> coord{};
+  ColorSource rgb = ColorSource::None;
+  ColorSource alpha = ColorSource::None;
+  bool exact = true;  // false: the 3DS can only do something similar
+};
+
+// What the last stage's texture does to the depth of a draw, if the game has it do anything (a
+// "Z texture"). Many games clear the depth buffer by drawing a quad with such a texture, which has
+// the same value everywhere.
+struct DepthEffect
+{
+  enum class Kind : u8
+  {
+    None,
+    Replace,  // all pixels get `value`
+    Add,      // `value` is added to their own depth
+    Varies,   // each pixel gets another depth, and the 3DS GPU can't do that
+  };
+  Kind kind = Kind::None;
+  float value = 0;  // 1 is the whole range
+
+  bool operator==(const DepthEffect&) const = default;
+};
+
+// The part of the EFB that the game draws to.
+struct DrawArea
+{
+  bool visible = false;
+  u32 scissor[4] = {0, 0, 0, 0};  // left, top, right, bottom for C3D_SetScissor
+  float x_offset = 0;
+  float y_offset = 0;
+};
+
+void SetFragmentOps(const FragmentOps& ops);
+void SetCombiners(const Combiners& combiners);
+void SetTexture(int unit, const C3D_Tex& texture);
+// `rectangle` is left, top, right, bottom; null switches the scissor off.
+void SetScissor(const u32* rectangle);
+
+// A new target has no scissor.
+void OnTargetChanged();
+// The GPU's texture cache may hold old texels: bind all textures again.
+void ForgetTextures();
+void ResetState();
+
+Combiners MakeCombiners(const PicaTevConfig& config);
+// One combiner stage: `source` for the colour (`color` when it is GPU_CONSTANT), `color`'s alpha.
+Combiners MakeSimpleCombiners(GPU_TEVSRC source, u32 color);
+
+// From the game's registers.
+bool EfbHasAlpha();
+DepthEffect GetDepthEffect();
+FragmentOps GetFragmentOps(bool cull, const DepthEffect& depth);
+// Which alpha the combiners have to give: the pixels' own, any at all if nothing depends on it, or
+// (from 0 on) a fixed one. Games can have such a one written to the EFB instead of the pixels' own.
+constexpr int OWN_ALPHA = -1;
+constexpr int ANY_ALPHA = -2;
+int GetCombinerAlpha();
+const PixelProgram& GetPixelProgram();
+DrawArea GetDrawArea();
+// Sets the textures of a program, and fills in what the vertices need for them.
+void SetProgramTextures(const PixelProgram& program, VertexNeeds* needs);
+
+// ---- Textures (CTRGPUTextures.cpp) ----
+
+constexpr int MAX_TEXTURE_SIZE = 512;
+
+// The smallest texture size for `size` texels.
+u32 NextPow2(u32 size);
+// Where a texel is in a texture that is `width` texels wide.
+u32 TiledIndex(u32 x, u32 memory_row, u32 width);
+
+// The GPU texture for the game's texture map `texmap`, or null if it can't be used. `scale` turns
+// the game's texels into texture coordinates.
+const C3D_Tex* LoadTexture(u32 texmap, float (&scale)[2]);
+// The colour (0xAABBGGRR) of the game's texture map `texmap`, if it's a small one that has the same
+// everywhere.
+std::optional<u32> GetOnlyTexel(u32 texmap);
+// Textures in emulated RAM may have changed.
+void OnTexturesMayHaveChanged();
+void ReleaseTextures();
+
+// ---- EFB copies (CTRGPUCopies.cpp) ----
+
+// The EFB copy for a texture that the game has in RAM, or null if there is none.
+const C3D_Tex* FindCopyTexture(u32 address, u32 size, TextureFormat format, u32 width, u32 height,
+                               float (&scale)[2]);
+void ReleaseCopies();
+
+// ---- The game's draws (CTRGPUDraw.cpp) ----
+
+// Takes draws straight from the game (DirectDraw::s_draw).
+void DrawVertices(const VertexLoaderBase& loader, const TVtxDesc& desc, const VAT& vat,
+                  const DirectDraw::Draws& draws);
+// Draws a few small shapes in that way and looks at the pixels. Returns false if they aren't right.
+bool TestDraws();
+// Sends the draws that are waiting for more of the same kind.
+void FlushPendingDraws();
+// Something else has used the GPU: the next draw sets everything again.
+void ForgetDrawState();
+// The game ends.
+void ReleaseDraws();
+
+// ---- Watchdog (CTRGPUWatchdog.cpp) ----
+
+// To be called after C3D_Init(), and before C3D_Fini().
+void StartWatchdog();
+void StopWatchdog();
+
+// To be called before each C3D_FrameEnd().
+void OnFrameEnd();
+
+enum class FrameStart
+{
+  Good,
+  // The same, but the GPU has got stuck and been reset a few times in the last seconds.
+  StuckOften,
+  // The GPU doesn't work any more. Citro3d can't start a frame, and waits forever if it's asked to
+  // release something.
+  Dead,
+};
+// Waits for the GPU and starts a frame, like C3D_FrameBegin(0).
+FrameStart BeginFrame();
+
+// ---- Report (CTRGPUReport.cpp) ----
+
+// The current picture is to be described in the log.
+inline bool g_is_reporting = false;
+
+struct ReportedDraw
+{
+  const TVtxDesc& desc;
+  const VAT& vat;
+  const PixelProgram& program;
+  const DepthEffect& depth;
+  // The vertices that the GPU gets. None if the draw is out of sight.
+  u32 num_vertices;
+  const u8* vertices;
+  const VertexLayout& layout;
+  const float (&transform)[4][4];
+  const VertexShading& shading;
+  // The colours of the game's vertices.
+  std::span<const u32> colors;
+};
+// To be called for everything in the picture while g_is_reporting is set.
+void ReportDraw(const ReportedDraw& draw);
+void ReportCopy(const FramebufferCopyResolvedData& copy);
+void ReportClear(const MathUtil::Rectangle<int>& rc, bool color, bool alpha, bool z, u32 color_argb,
+                 u32 z24);
+// To be called after each picture.
+void OnPictureShown();
+void CancelReport();
+}  // namespace SW::CTRGPU

@@ -369,7 +369,6 @@ void ZeldaUCode::HandleMailLight(u32 mail)
     m_sync_max_voice_id = 0xFFFFFFFF;
     m_sync_voice_skip_flags.fill(0xFFFF);
     RenderAudio();
-    m_dsphle->GetSystem().GetDSP().GenerateDSPInterruptFromDSPEmu(INT_DSP);
     break;
 
   case MailState::HALTED:
@@ -615,23 +614,46 @@ void ZeldaUCode::SendCommandAck(CommandAck ack_type, u16 sync_value)
   }
 }
 
+u16 ZeldaUCode::GetNumberOfVoices() const
+{
+  // TODO: Find out the actual hardware behavior for the case where
+  //       (m_rendering_voices_per_frame >> 4) >= m_sync_voice_skip_flags.size()
+  return std::min(m_rendering_voices_per_frame,
+                  static_cast<u16>(m_sync_voice_skip_flags.size() << 4));
+}
+
 void ZeldaUCode::RenderAudio()
 {
   if (!RenderingInProgress())
   {
     WARN_LOG_FMT(DSPHLE, "Trying to render audio while no rendering should be happening.");
+    FinishRendering();
     return;
   }
 
+  // Some versions send a sync mail for every 16 voices. It's better to render them in one go.
+  if (m_renderer.IsFramePrepared() && m_sync_max_voice_id < GetNumberOfVoices())
+    return;
+
+  // This is one frame: it has 0x50 samples, which last for 2.5 ms.
+  constexpr int MICROSECONDS = 500;
+  m_dsphle->RunBesideCPU([this] { RenderFrames(); }, [this] { FinishRendering(); }, MICROSECONDS);
+}
+
+void ZeldaUCode::FinishRendering()
+{
+  if (m_flags & LIGHT_PROTOCOL)
+    m_dsphle->GetSystem().GetDSP().GenerateDSPInterruptFromDSPEmu(INT_DSP);
+}
+
+void ZeldaUCode::RenderFrames()
+{
   while (m_rendering_curr_frame < m_rendering_requested_frames)
   {
     if (m_rendering_curr_voice == 0)
       m_renderer.PrepareFrame();
 
-    // TODO: Find out the actual hardware behavior for the case where
-    //       (m_rendering_voices_per_frame >> 4) >= m_sync_voice_skip_flags.size()
-    const u16 number_of_voices = std::min(m_rendering_voices_per_frame,
-                                          static_cast<u16>(m_sync_voice_skip_flags.size() << 4));
+    const u16 number_of_voices = GetNumberOfVoices();
     while (m_rendering_curr_voice < number_of_voices)
     {
       // If we are not meant to render this voice yet, go back to message
@@ -1904,7 +1926,7 @@ void ZeldaAudioRenderer::DownloadRawSamplesFromMRAM(s16* dst, VPB* vpb, u16 requ
       last_sample = dst[remaining_length - 1];
     }
     for (u16 i = remaining_length; i < requested_samples_count; ++i)
-      *dst++ = last_sample;
+      dst[i] = last_sample;
 
     vpb->current_position_h += remaining_length;
     vpb->SetRemainingLength(0);

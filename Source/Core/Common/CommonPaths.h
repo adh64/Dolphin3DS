@@ -17,6 +17,11 @@
 #define NORMAL_USER_DIR "Library/Application Support/Dolphin"
 #elif defined(ANDROID)
 #define NORMAL_USER_DIR "/sdcard/dolphin-emu"
+#elif defined(__3DS__)
+// Dolphin3DS reads Sys from its RomFS (romfs:/Sys/). The SD card folder is Dolphin's user folder,
+// holding only the user's data: Games/, Config/, Saves/, Cache/, Load/ (see Dolphin3DS/Settings).
+#define DOLPHIN_3DS_ROOT_DIR "sdmc:/3ds/Dolphin"
+#define NORMAL_USER_DIR DOLPHIN_3DS_ROOT_DIR
 #else
 #define NORMAL_USER_DIR "dolphin-emu"
 #endif

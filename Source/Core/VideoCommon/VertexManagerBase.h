@@ -94,6 +94,10 @@ public:
   static constexpr u32 MAXVBUFFERSIZE =
       MathUtil::NextPowerOf2(MAX_PRIMITIVES_PER_COMMAND * LARGEST_POSSIBLE_VERTEX);
 
+#ifdef __3DS__
+  static constexpr u32 INITIAL_CPU_VERTEX_BUFFER_SIZE = 1024 * 1024;
+#endif
+
   // We may convert triangle-fans to triangle-lists, almost 3x as many indices.
   static constexpr u32 MAXIBUFFERSIZE = MathUtil::NextPowerOf2(MAX_PRIMITIVES_PER_COMMAND * 3);
 

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 
 #include "Common/BlockingLoop.h"
@@ -12,6 +13,8 @@
 #include "Common/Config/Config.h"
 #include "Common/Event.h"
 #include "Common/Flag.h"
+#include "VideoCommon/FrameSkip.h"
+#include "VideoCommon/LateReadCheck.h"
 
 class PointerWrap;
 
@@ -68,8 +71,49 @@ public:
   void PushFifoAuxBuffer(const void* ptr, size_t size);
   void* PopFifoAuxBuffer(size_t size);
 
-  void FlushGpu();
+  // For the CPU thread: waits until the GPU thread is done with all commands.
+  void FlushGpu(FrameSkip::CpuWait reason);
   void RunGpu();
+
+  // For the CPU thread, after the game has switched off that the GPU reads the FIFO. The video
+  // thread may still be in the middle of some commands, and changes the FIFO's registers after
+  // them.
+  void WaitUntilReadsStop();
+
+  // For the CPU thread, when the game has nothing to do until the next timed event. It may be
+  // waiting for the video thread. This gives the video thread the time to finish or to raise an
+  // interrupt, or lets the game go ahead with its next frame while the last one is still being
+  // drawn.
+  void OnIdle();
+
+  // For the video thread, after it has scheduled an event for the CPU thread.
+  void OnEventRaised();
+
+  // For the CPU thread, before something that depends on how far the video thread is: waits for it
+  // if the game has gone ahead of it.
+  void CatchUp();
+
+  // For the video thread: where one of the commands that it is running is in the game's FIFO.
+  u32 GetFifoAddress(const u8* command) const;
+
+  // For the video thread: whether the game may have gone on with its next frame already.
+  bool IsGameAhead() const;
+
+  // For the video thread, when it writes something to emulated RAM that wasn't there after the last
+  // frame. If the game went ahead, it could use this memory for something else by then, so it
+  // doesn't for the next few frames.
+  void OnRamWrite();
+
+  // For the video thread, when a command makes it read `size` bytes of emulated RAM.
+  void OnRamRead(const u8* data, u32 size);
+
+  // For the video thread, when it is done with a frame that the game has gone ahead of.
+  void OnLateFrameDone();
+
+  // For the video thread, when a display list makes no sense and the game has gone ahead. That may
+  // be the reason, so the game doesn't do it any more.
+  void OnBrokenDisplayList();
+
   void GpuMaySleep();
   void RunGpuLoop();
   void ExitGpuLoop();
@@ -78,10 +122,17 @@ public:
 
 private:
   void RefreshConfig();
-  void ReadDataFromFifo(u32 read_ptr);
+  u32 GetReadSize(u32 read_ptr) const;
+  void ReadDataFromFifo(u32 read_ptr, u32 size);
+  u32 RunFifoInPlace(u32 read_ptr, u32 size);
   void ReadDataFromFifoOnCPU(u32 read_ptr);
   int RunGpuOnCpu(int ticks);
   int WaitForGpuThread(int ticks);
+  void WaitForCommands(FrameSkip::CpuWait reason, bool or_event);
+  std::optional<FrameSkip::CpuWait> LetGameGoAhead();
+  std::optional<u32> FindFinish(u32* bytes_before_end) const;
+  void TraceBusy();
+  void TraceIdle();
   static void SyncGPUCallback(Core::System& system, u64 ticks, s64 cyclesLate);
 
   static constexpr u32 FIFO_SIZE = 2 * 1024 * 1024;
@@ -119,6 +170,34 @@ private:
   // polls, it's just atomic.
   // - The pp_read_ptr is the CPU preprocessing version of the read_ptr.
 
+  // Host address minus FIFO address of the commands that the video thread is running. Only for
+  // commands that a backend takes straight from the FIFO.
+  uintptr_t m_command_offset = 0;
+
+  // The emulated time when the game last went ahead of the video thread.
+  u64 m_ahead_since = 0;
+  // This game changes what the video thread still has to read.
+  std::atomic<bool> m_stay_in_step = false;
+  // How often the video thread has written to emulated RAM, and in how many frames the game has
+  // changed something that the video thread had only just read. Then how much of that the CPU
+  // thread knows of.
+  std::atomic<u32> m_ram_writes = 0;
+  std::atomic<u32> m_changed_frames = 0;
+  u32 m_seen_ram_writes = 0;
+  u32 m_seen_changed_frames = 0;
+  // For how many more frames the game stays in step because of that, how long the last pause for a
+  // changed frame was, and how many frames the game has gone ahead of since then.
+  u32 m_frames_in_step = 0;
+  u32 m_counted_frame = 0;  // the last frame in step, by the number of frames that came before it
+  FrameSkip::CpuWait m_in_step_reason = FrameSkip::CpuWait::InStep;
+  u32 m_pause = 0;
+  u32 m_frames_ahead = 0;
+  // Only for the video thread: what it has read in the frame that ends at m_late_finish.
+  LateReadCheck m_late_reads;
+  u32 m_late_finish = 0;
+  // Only for the video thread: when it ran out of commands, in microseconds, or 0 if it hasn't.
+  u64 m_idle_since = 0;
+
   std::atomic<int> m_sync_ticks = 0;
   bool m_syncing_suspended = false;
   Common::Event m_sync_wakeup_event;
@@ -128,6 +207,7 @@ private:
   int m_config_sync_gpu_max_distance = 0;
   int m_config_sync_gpu_min_distance = 0;
   float m_config_sync_gpu_overclock = 0.0f;
+  bool m_config_game_ahead = false;
 
   Core::System& m_system;
 };

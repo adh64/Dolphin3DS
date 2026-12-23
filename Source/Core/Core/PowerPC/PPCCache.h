@@ -5,6 +5,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -30,6 +31,12 @@ constexpr u32 CACHE_BLOCK_SIZE = 8;
 
 constexpr u32 CACHE_EXRAM_BIT = 0x10000000;
 constexpr u32 CACHE_VMEM_BIT = 0x20000000;
+
+#ifdef __3DS__
+// Memory-constrained hosts: find a block by searching the 8 ways of its set instead of keeping
+// 4 MiB of lookup tables per cache (8 MiB for the instruction and data caches together).
+#define PPCCACHE_NO_LOOKUP_TABLES
+#endif
 
 struct Cache
 {
@@ -67,6 +74,12 @@ struct Cache
   void Reset();
 
   void DoState(Memory::MemoryManager& memory, PointerWrap& p);
+
+protected:
+  // Returns the way that holds the block containing addr, or 0xff if it isn't cached.
+  u32 LookupWay(Memory::MemoryManager& memory, u32 addr) const;
+  // Records that the block containing addr is now held in `way` (0xff: no longer cached).
+  void SetLookupWay(Memory::MemoryManager& memory, u32 addr, u8 way);
 };
 
 struct InstructionCache : public Cache
@@ -78,6 +91,9 @@ struct InstructionCache : public Cache
   InstructionCache() = default;
   ~InstructionCache();
   u32 ReadInstruction(Memory::MemoryManager& memory, PowerPC::PowerPCState& ppc_state, u32 addr);
+  // All instructions of the cache line that starts at addr.
+  void ReadInstructionLine(Memory::MemoryManager& memory, PowerPC::PowerPCState& ppc_state,
+                           u32 addr, std::span<u32, 8> instructions);
   void Invalidate(Memory::MemoryManager& memory, JitInterface& jit_interface, u32 addr);
   void Init(Memory::MemoryManager& memory);
   void Reset(JitInterface& jit_interface);

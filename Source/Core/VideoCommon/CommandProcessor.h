@@ -171,7 +171,10 @@ public:
 
   void SetCPStatusFromGPU();
   void SetCPStatusFromCPU();
-  void GatherPipeBursted();
+  // The CPU is about to write bursts to its FIFO.
+  void PrepareGatherPipeBursts();
+  // The CPU has written this many bytes to its FIFO, in whole bursts.
+  void GatherPipeBursted(u32 size);
   void UpdateInterrupts(u64 userdata);
   void UpdateInterruptsFromVideoBackend(u64 userdata);
 

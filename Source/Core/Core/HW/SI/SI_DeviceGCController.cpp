@@ -7,6 +7,9 @@
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
+#ifdef __3DS__
+#include "Common/CTR/InputDebug.h"
+#endif
 #include "Core/Config/MainSettings.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/GCPad.h"
@@ -155,6 +158,16 @@ GCPadStatus CSIDevice_GCController::GetPadStatus()
   // Watch for this to calibrate real controllers on connection.
   if (pad_status.button & PAD_GET_ORIGIN)
     SetOrigin(pad_status);
+
+#ifdef __3DS__
+  if (m_device_number == 0)
+  {
+    namespace InputDebug = Common::CTR::InputDebug;
+    InputDebug::s_gc_buttons.store(pad_status.button, std::memory_order_relaxed);
+    InputDebug::s_gc_connected.store(pad_status.isConnected ? 1 : 0, std::memory_order_relaxed);
+    InputDebug::s_gc_polls.fetch_add(1, std::memory_order_relaxed);
+  }
+#endif
 
   return pad_status;
 }

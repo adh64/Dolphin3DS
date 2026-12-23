@@ -15,6 +15,10 @@
 #include "Core/CPUThreadConfigCallback.h"
 #include "Core/Debugger/BranchWatch.h"
 #include "Core/Debugger/PPCDebugInterface.h"
+#ifdef __3DS__
+#include "Core/PowerPC/BigEndianState.h"
+#include "Core/PowerPC/JitArm11/JitArm11Context.h"
+#endif
 #include "Core/PowerPC/BreakPoints.h"
 #include "Core/PowerPC/ConditionRegister.h"
 #include "Core/PowerPC/Gekko.h"
@@ -38,6 +42,7 @@ enum class CPUCore
   JIT64 = 1,
   JITARM64 = 4,
   CachedInterpreter = 5,
+  JITARM11 = 6,  // Nintendo 3DS (32-bit ARMv6K)
 };
 
 enum class CoreMode
@@ -67,6 +72,15 @@ struct TLBEntry
 
   void Invalidate() { tag.fill(INVALID_TAG); }
 };
+
+// How the registers that are used most are stored.
+#ifdef __3DS__
+using StoredGPR = BigEndian<u32>;
+using StoredPointer = BigEndian<u8*>;
+#else
+using StoredGPR = u32;
+using StoredPointer = u8*;
+#endif
 
 struct PairedSingle
 {
@@ -119,6 +133,10 @@ static_assert(std::is_standard_layout<PairedSingle>(), "PairedSingle must be sta
 // Unfortunately not all of those fit in 520 bytes, but we can fit most of ps and all of the rest.
 struct PowerPCState
 {
+#ifdef __3DS__
+  JitArm11Context jit_context;
+#endif
+
   u32 pc = 0;  // program counter
   u32 npc = 0;
 
@@ -126,12 +144,20 @@ struct PowerPCState
   u8* stored_stack_pointer = nullptr;
 
   // gather pipe pointer for JIT access
-  u8* gather_pipe_ptr = nullptr;
-  u8* gather_pipe_base_ptr = nullptr;
+  StoredPointer gather_pipe_ptr{};
+  StoredPointer gather_pipe_base_ptr{};
 
-  u32 gpr[32]{};  // General purpose registers. r1 = stack pointer.
+  StoredGPR gpr[32]{};  // General purpose registers. r1 = stack pointer.
 
-#ifndef _M_X86_64
+#ifdef __3DS__
+  // For JitArm11, these are registers like the GPRs. They're only here, not in spr.
+  StoredGPR lr{};
+  StoredGPR ctr{};
+#endif
+
+#ifdef __3DS__
+  alignas(16) PairedSingles ps;
+#elif !defined(_M_X86_64)
   // The paired singles are strange : PS0 is stored in the full 64 bits of each FPR
   // but ps calculations are only done in 32-bit precision, and PS1 is only 32 bits.
   // Since we want to use SIMD, SSE2 is the only viable alternative - 2x double.
@@ -351,8 +377,13 @@ void CheckAndHandleBreakPointsFromJIT(PowerPCManager& power_pc);
 #define THRM2(ppc_state) ((UReg_THRM12&)(ppc_state).spr[SPR_THRM2])
 #define THRM3(ppc_state) ((UReg_THRM3&)(ppc_state).spr[SPR_THRM3])
 
+#ifdef __3DS__
+#define LR(ppc_state) (ppc_state).lr
+#define CTR(ppc_state) (ppc_state).ctr
+#else
 #define LR(ppc_state) (ppc_state).spr[SPR_LR]
 #define CTR(ppc_state) (ppc_state).spr[SPR_CTR]
+#endif
 #define SRR0(ppc_state) (ppc_state).spr[SPR_SRR0]
 #define SRR1(ppc_state) (ppc_state).spr[SPR_SRR1]
 #define GQR(ppc_state, x) (ppc_state).spr[SPR_GQR0 + (x)]

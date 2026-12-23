@@ -38,7 +38,20 @@ bool CachedInterpreter::Init()
 
   RefreshConfig();
 
-  AllocCodeSpace(CODE_SIZE);
+#ifdef __3DS__
+  // Jit64's 128 MiB code size would take all of the 3DS' memory. 8 MiB holds a few hundred
+  // thousand PowerPC instructions; when it fills up, the cache is cleared and the blocks that
+  // still run are rebuilt.
+  constexpr size_t CACHED_INTERPRETER_CODE_SIZE = 8 * 1024 * 1024;
+#else
+  constexpr size_t CACHED_INTERPRETER_CODE_SIZE = CODE_SIZE;
+#endif
+  AllocCodeSpace(CACHED_INTERPRETER_CODE_SIZE);
+#ifdef __3DS__
+  // Not enough memory: Dolphin falls back to the plain interpreter.
+  if (!region)
+    return false;
+#endif
   ResetFreeMemoryRanges();
 
   jo.enableBlocklink = false;

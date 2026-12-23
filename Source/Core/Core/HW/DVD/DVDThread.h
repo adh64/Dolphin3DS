@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -84,6 +85,12 @@ public:
                               const DiscIO::Partition& partition, DVD::ReplyType reply_type,
                               s64 ticks_until_completion);
 
+#ifdef __3DS__
+  // For the CPU thread, when the game has nothing to do until the next timed event: if a read should
+  // be finished by now, waits until it is.
+  void WaitForLateRead();
+#endif
+
 private:
   void WaitUntilIdle();
 
@@ -93,6 +100,13 @@ private:
 
   static void GlobalFinishRead(Core::System& system, u64 id, s64 cycles_late);
   void FinishRead(u64 id, s64 cycles_late);
+#ifdef __3DS__
+  bool Postpone(u64 id);
+  void ScheduleLateReads();
+  static void GlobalFinishLateReads(Core::System& system, u64 userdata, s64 cycles_late);
+  void FinishLateReads(s64 cycles_late);
+  bool HasResult(u64 id);
+#endif
 
   struct ReadRequest
   {
@@ -116,6 +130,13 @@ private:
     u64 time_started_ticks = 0;
     u64 realtime_started_us = 0;
     u64 realtime_done_us = 0;
+
+#ifdef __3DS__
+    // Set by the DVD thread when it read straight into emulated RAM (big copy_to_ram reads), so
+    // the result carries no buffer. A 16 MB read would otherwise need a 16 MB host buffer.
+    bool read_direct = false;
+    bool read_ok = false;
+#endif
   };
 
   void ProcessReadRequest(ReadRequest&& read_request);
@@ -123,6 +144,11 @@ private:
   using ReadResult = std::pair<ReadRequest, std::vector<u8>>;
 
   CoreTiming::EventType* m_finish_read = nullptr;
+#ifdef __3DS__
+  // Reads that should be finished by now, by their IDs, in the order in which they have to finish.
+  CoreTiming::EventType* m_finish_late_reads = nullptr;
+  std::deque<u64> m_late_reads;
+#endif
 
   u64 m_next_id = 0;
 

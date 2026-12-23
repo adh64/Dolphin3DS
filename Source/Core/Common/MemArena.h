@@ -142,6 +142,9 @@ private:
   void* m_reserved_region = nullptr;
   void* m_memory_handle = nullptr;
   WindowsMemoryFunctions m_memory_functions;
+#elif defined(__3DS__)
+  u8* m_shm_base = nullptr;
+  size_t m_shm_size = 0;
 #elif defined(__APPLE__)
   vm_address_t m_shm_address = 0;
   vm_size_t m_shm_size = 0;

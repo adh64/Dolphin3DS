@@ -87,13 +87,27 @@ void TextureCacheBase::CheckTempSize(size_t required_size)
   m_temp_size = required_size;
   Common::FreeAlignedMemory(m_temp);
   m_temp = static_cast<u8*>(Common::AllocateAlignedMemory(m_temp_size, 16));
+  if (!m_temp)
+  {
+    // Out of memory. Callers check m_temp and skip the texture; the next call tries again.
+    ERROR_LOG_FMT(VIDEO, "Out of memory for a {} KiB texture decoding buffer", required_size / 1024);
+    m_temp_size = 0;
+  }
 }
 
 TextureCacheBase::TextureCacheBase()
 {
   SetBackupConfig(g_ActiveConfig);
 
+#ifdef __3DS__
+  // 16 MiB up front is a sixth of the 3DS' heap; CheckTempSize() grows the buffer when a texture
+  // needs more (at most ~7 MiB: 1024x1024 RGBA8 with mipmaps). 2 MiB holds the largest XFB
+  // (640x576 RGBA8, 1.4 MiB), which the software renderer decodes every frame, so presenting a
+  // frame never needs a new allocation once a game is running and memory is tight.
+  m_temp_size = 2 * 1024 * 1024;
+#else
   m_temp_size = 2048 * 2048 * 4;
+#endif
   m_temp = static_cast<u8*>(Common::AllocateAlignedMemory(m_temp_size, 16));
 
   TexDecoder_SetTexFmtOverlayOptions(m_backup_config.texfmt_overlay,
@@ -1833,6 +1847,8 @@ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
 
       CheckTempSize(total_texture_size);
       dst_buffer = m_temp;
+      if (!dst_buffer)
+        return {};
       if (!(texture_info.GetTextureFormat() == TextureFormat::RGBA8 && texture_info.IsFromTmem()))
       {
         TexDecoder_Decode(dst_buffer, texture_info.GetData(), expanded_width, expanded_height,
@@ -2000,6 +2016,8 @@ RcTcacheEntry TextureCacheBase::GetXFBTexture(u32 address, u32 width, u32 height
   {
     const u32 decoded_size = width * height * sizeof(u32);
     CheckTempSize(decoded_size);
+    if (!m_temp)
+      return {};
     TexDecoder_DecodeXFB(m_temp, src_data, width, height, stride);
     entry->texture->Load(0, width, height, width, m_temp, decoded_size);
   }

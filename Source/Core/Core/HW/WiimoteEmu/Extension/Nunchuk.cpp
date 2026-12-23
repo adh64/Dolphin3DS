@@ -4,6 +4,7 @@
 #include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
 
 #include <array>
+#include <tuple>
 
 #include "Common/Assert.h"
 #include "Common/Common.h"
@@ -75,6 +76,19 @@ void Nunchuk::BuildDesiredExtensionState(DesiredExtensionState* target_state)
   nc_data.SetButtons(buttons);
 
   // Acceleration data:
+  nc_data.SetAccel(GetDesiredAcceleration().value);
+
+  target_state->data = nc_data;
+}
+
+WiimoteCommon::AccelData Nunchuk::GetDesiredAcceleration()
+{
+  const bool are_inputs_unchanged = m_motion_inputs.AreUnchanged(0) && !m_input_override_function;
+  if (are_inputs_unchanged && m_acceleration_at_rest)
+    return *m_acceleration_at_rest;
+
+  const auto last_dynamics = std::make_tuple(m_swing_state, m_tilt_state, m_shake_state);
+
   EmulateSwing(&m_swing_state, m_swing, 1.f / ::Wiimote::UPDATE_FREQ);
   EmulateTilt(&m_tilt_state, m_tilt, 1.f / ::Wiimote::UPDATE_FREQ);
   EmulateShake(&m_shake_state, m_shake, 1.f / ::Wiimote::UPDATE_FREQ);
@@ -94,9 +108,13 @@ void Nunchuk::BuildDesiredExtensionState(DesiredExtensionState* target_state)
 
   // Calibration values are 8-bit but we want 10-bit precision, so << 2.
   const auto acc = ConvertAccelData(accel, ACCEL_ZERO_G << 2, ACCEL_ONE_G << 2);
-  nc_data.SetAccel(acc.value);
 
-  target_state->data = nc_data;
+  if (are_inputs_unchanged && last_dynamics == std::tie(m_swing_state, m_tilt_state, m_shake_state))
+    m_acceleration_at_rest = acc;
+  else
+    m_acceleration_at_rest.reset();
+
+  return acc;
 }
 
 void Nunchuk::Update(const DesiredExtensionState& target_state)
@@ -112,6 +130,9 @@ void Nunchuk::Reset()
 
   m_swing_state = {};
   m_tilt_state = {};
+
+  m_motion_inputs.Reset({m_shake, m_tilt, m_swing, m_imu_accelerometer});
+  m_acceleration_at_rest.reset();
 
   // Build calibration data:
   m_reg.calibration = {{
@@ -172,6 +193,9 @@ void Nunchuk::DoState(PointerWrap& p)
   p.Do(m_swing_state);
   p.Do(m_tilt_state);
   p.Do(m_shake_state);
+
+  if (p.IsReadMode())
+    m_acceleration_at_rest.reset();
 }
 
 void Nunchuk::LoadDefaults()

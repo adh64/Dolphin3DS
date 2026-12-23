@@ -356,6 +356,8 @@ add_library(core
   HW/WiimoteEmu/ExtensionPort.h
   HW/WiimoteEmu/I2CBus.cpp
   HW/WiimoteEmu/I2CBus.h
+  HW/WiimoteEmu/MotionInputs.cpp
+  HW/WiimoteEmu/MotionInputs.h
   HW/WiimoteEmu/MotionPlus.cpp
   HW/WiimoteEmu/MotionPlus.h
   HW/WiimoteEmu/Speaker.cpp
@@ -547,10 +549,13 @@ add_library(core
   PowerPC/JitInterface.h
   PowerPC/GDBStub.cpp
   PowerPC/GDBStub.h
+  PowerPC/BadAccessLog.cpp
+  PowerPC/BadAccessLog.h
   PowerPC/MMU.cpp
   PowerPC/MMU.h
   PowerPC/PowerPC.cpp
   PowerPC/PowerPC.h
+  PowerPC/BranchHistory.h
   PowerPC/PPCAnalyst.cpp
   PowerPC/PPCAnalyst.h
   PowerPC/PPCCache.cpp
@@ -676,6 +681,30 @@ elseif(_M_ARM_64)
     PowerPC/JitArm64/JitArm64_Tables.cpp
     PowerPC/JitArmCommon/BackPatch.h
   )
+elseif(NINTENDO_3DS)
+  target_sources(core PRIVATE
+    PowerPC/JitArm11/Arm11Emitter.cpp
+    PowerPC/JitArm11/Arm11Emitter.h
+    PowerPC/JitArm11/Arm11Scheduler.cpp
+    PowerPC/JitArm11/Arm11Scheduler.h
+    PowerPC/JitArm11/JitArm11.cpp
+    PowerPC/JitArm11/JitArm11.h
+    PowerPC/JitArm11/JitArm11_AccessExits.cpp
+    PowerPC/JitArm11/JitArm11_Analysis.cpp
+    PowerPC/JitArm11/JitArm11_Branch.cpp
+    PowerPC/JitArm11/JitArm11_FloatingPoint.cpp
+    PowerPC/JitArm11/JitArm11_FPRCache.cpp
+    PowerPC/JitArm11/JitArm11_Integer.cpp
+    PowerPC/JitArm11/JitArm11_LoadStore.cpp
+    PowerPC/JitArm11/JitArm11_LoadStoreFloating.cpp
+    PowerPC/JitArm11/JitArm11_Profile.cpp
+    PowerPC/JitArm11/JitArm11_RegCache.cpp
+    PowerPC/JitArm11/JitArm11_Returns.cpp
+    PowerPC/JitArm11/JitArm11Context.h
+    PowerPC/JitArm11/JitArm11Memory.cpp
+    PowerPC/JitArm11/JitArm11Memory.h
+    PowerPC/JitArm11/JitArm11Offsets.h
+  )
 endif()
 
 target_link_libraries(core
@@ -690,7 +719,6 @@ PUBLIC
   pugixml
   sfml-network
   videonull
-  videoogl
   videosoftware
 
 PRIVATE
@@ -743,6 +771,10 @@ if(TARGET LibUSB::LibUSB)
   )
 endif()
 
+if(NOT NINTENDO_3DS)
+  target_link_libraries(core PUBLIC videoogl)
+endif()
+
 if(ENABLE_VULKAN)
   target_link_libraries(core PUBLIC videovulkan)
 endif()
@@ -781,7 +813,8 @@ elseif(APPLE)
     HW/EXI/BBA/TAP_Apple.cpp
   )
   target_link_libraries(core PUBLIC ${IOB_LIBRARY})
-elseif(UNIX)
+elseif(UNIX OR NINTENDO_3DS)
+  # On the 3DS this only provides the "TAP unavailable" stubs.
   target_sources(core PRIVATE
     HW/EXI/BBA/TAP_Unix.cpp
   )

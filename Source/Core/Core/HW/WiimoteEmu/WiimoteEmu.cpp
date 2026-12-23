@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <tuple>
 
 #include <fmt/format.h>
 
@@ -201,6 +202,10 @@ void Wiimote::Reset()
   m_shake_state = {};
 
   m_imu_cursor_state = {};
+
+  m_motion_inputs.Reset({m_ir, m_shake, m_tilt, m_swing, m_imu_ir, m_ir_passthrough,
+                         m_imu_accelerometer, m_imu_gyroscope});
+  m_state_at_rest.reset();
 }
 
 Wiimote::Wiimote(const unsigned int index) : m_index(index), m_bt_device_index(index)
@@ -479,15 +484,42 @@ void Wiimote::BuildDesiredWiimoteState(DesiredWiimoteState* target_state,
   // Data is later accessed in IsSideways and IsUpright
   m_hotkeys->UpdateState();
 
-  // Update our motion simulations.
-  StepDynamics();
-
   // Fetch pressed buttons from user input.
   target_state->buttons.hex = 0;
   m_buttons->GetState(&target_state->buttons.hex, button_bitmasks, m_input_override_function);
   m_dpad->GetState(&target_state->buttons.hex,
                    IsSideways() ? dpad_sideways_bitmasks : dpad_bitmasks,
                    m_input_override_function);
+
+  BuildDesiredMotion(target_state, sensor_bar_state);
+
+  // Build Extension state.
+  // This also allows the extension to perform any regular duties it may need.
+  // (e.g. Nunchuk motion simulation step)
+  static_cast<Extension*>(
+      m_attachments->GetAttachmentList()[m_attachments->GetSelectedAttachment()].get())
+      ->BuildDesiredExtensionState(&target_state->extension);
+}
+
+void Wiimote::BuildDesiredMotion(DesiredWiimoteState* target_state, SensorBarState sensor_bar_state)
+{
+  const u32 other_inputs = u32(IsSideways()) | u32(IsUpright()) << 1 |
+                           u32(sensor_bar_state == SensorBarState::Enabled) << 2 |
+                           u32(ControlReference::GetInputGate()) << 3;
+  const bool are_inputs_unchanged = m_motion_inputs.AreUnchanged(other_inputs) &&
+                                    !m_ir->ChangesOverTime() && !m_input_override_function;
+  if (are_inputs_unchanged && m_state_at_rest)
+  {
+    target_state->acceleration = m_state_at_rest->acceleration;
+    target_state->camera_points = m_state_at_rest->camera_points;
+    target_state->motion_plus = m_state_at_rest->motion_plus;
+    return;
+  }
+
+  // Update our motion simulations.
+  const auto last_dynamics = std::make_tuple(m_swing_state, m_tilt_state, m_point_state,
+                                             m_shake_state, m_imu_cursor_state);
+  StepDynamics();
 
   // Calculate accelerometer state.
   // Calibration values are 8-bit but we want 10-bit precision, so << 2.
@@ -518,12 +550,13 @@ void Wiimote::BuildDesiredWiimoteState(DesiredWiimoteState* target_state,
   else
     target_state->motion_plus = std::nullopt;
 
-  // Build Extension state.
-  // This also allows the extension to perform any regular duties it may need.
-  // (e.g. Nunchuk motion simulation step)
-  static_cast<Extension*>(
-      m_attachments->GetAttachmentList()[m_attachments->GetSelectedAttachment()].get())
-      ->BuildDesiredExtensionState(&target_state->extension);
+  const bool is_at_rest =
+      are_inputs_unchanged && last_dynamics == std::tie(m_swing_state, m_tilt_state, m_point_state,
+                                                        m_shake_state, m_imu_cursor_state);
+  if (is_at_rest)
+    m_state_at_rest = std::make_unique<DesiredWiimoteState>(*target_state);
+  else
+    m_state_at_rest.reset();
 }
 
 u8 Wiimote::GetWiimoteDeviceIndex() const

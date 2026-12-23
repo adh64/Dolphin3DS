@@ -21,20 +21,36 @@
 #include "Core/CPUThreadConfigCallback.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/HW/DVD/DVDThread.h"
+#include "Core/HW/GPFifo.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 
 #include "VideoCommon/Fifo.h"
+#include "VideoCommon/FrameSkip.h"
+#include "VideoCommon/FrameTrace.h"
 #include "VideoCommon/OnScreenDisplay.h"
 #include "VideoCommon/PerformanceMetrics.h"
 #include "VideoCommon/VideoBackendBase.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/VideoEvents.h"
 
+#ifdef __3DS__
+#include "Common/CTR/CpuProfile.h"
+#endif
+
 namespace CoreTiming
 {
+#ifdef __3DS__
+// Ending a slice takes time even if there is no event, so slices are longer here. (Not longer
+// still, because events from the video thread wait for the end of the slice.)
+static constexpr int MAX_SLICE_LENGTH = 50000;
+#else
 static constexpr int MAX_SLICE_LENGTH = 20000;
+#endif
+// The CPU looks at an interrupt that it has disabled for now again after this many cycles.
+static constexpr int MAX_INTERRUPT_DELAY = 20000;
 
 static void EmptyTimedCallback(Core::System& system, u64 userdata, s64 cyclesLate)
 {
@@ -88,6 +104,7 @@ void CoreTimingManager::Init()
   m_globals.slice_length = MAX_SLICE_LENGTH;
   m_globals.global_timer = 0;
   m_idled_cycles = 0;
+  m_last_idle_end = 0;
 
   // The time between CoreTiming being initialized and the first call to Advance() is considered
   // the slice boundary between slice -1 and slice 0. Dispatcher loops must call Advance() before
@@ -348,6 +365,7 @@ void CoreTimingManager::Advance()
 {
   CPUThreadConfigCallback::CheckForConfigChanges();
 
+  m_system.GetGPFifo().FastCheckGatherPipe();
   MoveEvents();
 
   auto& power_pc = m_system.GetPowerPC();
@@ -366,16 +384,23 @@ void CoreTimingManager::Advance()
     Event evt = m_event_queue.front();
     std::ranges::pop_heap(m_event_queue, std::ranges::greater{});
     m_event_queue.pop_back();
+#ifdef __3DS__
+    const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Events,
+                                               reinterpret_cast<uintptr_t>(evt.type));
+#endif
     evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
   }
 
   m_is_global_timer_sane = false;
 
+  if ((ppc_state.Exceptions & EXCEPTION_EXTERNAL_INT) != 0)
+    m_globals.slice_length = MAX_INTERRUPT_DELAY;
+
   // Still events left (scheduled in the future)
   if (!m_event_queue.empty())
   {
     m_globals.slice_length = static_cast<int>(
-        std::min<s64>(m_event_queue.front().time - m_globals.global_timer, MAX_SLICE_LENGTH));
+        std::min<s64>(m_event_queue.front().time - m_globals.global_timer, m_globals.slice_length));
   }
 
   ppc_state.downcount = CyclesToDowncount(m_globals.slice_length);
@@ -413,6 +438,9 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
 
   if (Core::IsCPUThread())
   {
+#ifdef __3DS__
+    const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Wait);
+#endif
     const TimePoint time = Clock::now();
 
     if (use_precision_timer)
@@ -423,6 +451,9 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
     // Count amount of time sleeping for analytics
     const TimePoint time_after_sleep = Clock::now();
     m_system.GetPerfMetrics().CountThrottleSleep(time_after_sleep - time);
+    FrameSkip::s_cpu_spare_us.fetch_add(
+        std::chrono::duration_cast<std::chrono::microseconds>(time_after_sleep - time).count(),
+        std::memory_order_relaxed);
   }
   else
   {
@@ -578,13 +609,34 @@ void CoreTimingManager::Idle()
     // When the FIFO is processing data we must not advance because in this way
     // the VI will be desynchronized. So, We are waiting until the FIFO finish and
     // while we process only the events required by the FIFO.
-    m_system.GetFifo().FlushGpu();
+    m_system.GetGPFifo().FastCheckGatherPipe();
+    m_system.GetFifo().OnIdle();
   }
+#ifdef __3DS__
+  m_system.GetDVDThread().WaitForLateRead();
+#endif
 
   auto& ppc_state = m_system.GetPPCState();
+  TraceIdle();
   PowerPC::UpdatePerformanceMonitor(ppc_state.downcount, 0, 0, ppc_state);
   m_idled_cycles += DowncountToCycles(ppc_state.downcount);
   ppc_state.downcount = 0;
+}
+
+// Once the game has done something since it was idle the last time.
+void CoreTimingManager::TraceIdle()
+{
+  constexpr u32 MIN_WORK_TIME = 100;
+  const auto& ppc_state = m_system.GetPPCState();
+  const s64 now = GetTicks();
+  const s64 work = now - m_last_idle_end;
+  m_last_idle_end = now + DowncountToCycles(ppc_state.downcount);
+  const u32 ticks_per_us = m_system.GetSystemTimers().GetTicksPerSecond() / 1'000'000;
+  if (work >= s64(MIN_WORK_TIME) * ticks_per_us)
+  {
+    FrameTrace::Add(FrameTrace::Event::Idle, ppc_state.pc,
+                    static_cast<u32>(std::min<s64>(work, 0xFFFFFFFF)) / ticks_per_us);
+  }
 }
 
 std::string CoreTimingManager::GetScheduledEventsSummary() const

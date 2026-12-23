@@ -137,6 +137,10 @@ void VideoConfig::Refresh()
   bTexFmtOverlayCenter = Config::Get(Config::GFX_TEXFMT_OVERLAY_CENTER);
   bWireFrame = Config::Get(Config::GFX_ENABLE_WIREFRAME);
   bDisableFog = Config::Get(Config::GFX_DISABLE_FOG);
+#ifdef __3DS__
+  // Fog is per-pixel work for the software renderer, and the 3DS GPU renderer doesn't draw it.
+  bDisableFog = true;
+#endif
   bBorderlessFullscreen = Config::Get(Config::GFX_BORDERLESS_FULLSCREEN);
   bEnableValidationLayer = Config::Get(Config::GFX_ENABLE_VALIDATION_LAYER);
   bBackendMultithreading = Config::Get(Config::GFX_BACKEND_MULTITHREADING);
@@ -177,6 +181,12 @@ void VideoConfig::Refresh()
   bStereoEFBMonoDepth = Config::Get(Config::GFX_STEREO_EFB_MONO_DEPTH);
 
   bEFBAccessEnable = Config::Get(Config::GFX_HACK_EFB_ACCESS_ENABLE);
+#ifdef __3DS__
+  // Each CPU read of the EFB makes the emulated CPU wait until the video core has drawn everything
+  // before it, which undoes dual core (the Galaxy games do it every frame through their game
+  // settings). With the 3DS GPU renderer the values would be out of date anyway.
+  bEFBAccessEnable = false;
+#endif
   bEFBAccessDeferInvalidation = Config::Get(Config::GFX_HACK_EFB_DEFER_INVALIDATION);
   bBBoxEnable = Config::Get(Config::GFX_HACK_BBOX_ENABLE);
   bSkipEFBCopyToRam = Config::Get(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM);

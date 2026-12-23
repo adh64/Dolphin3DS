@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <memory>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -33,13 +34,17 @@
 #include "VideoCommon/OnScreenDisplay.h"
 
 #if defined(__linux__) or defined(__APPLE__) or defined(__FreeBSD__) or defined(__NetBSD__) or     \
-    defined(__OpenBSD__) or defined(__HAIKU__)
+    defined(__OpenBSD__) or defined(__HAIKU__) or defined(__3DS__)
 
 #include <unistd.h>
 
+#include "Common/CTR/SocketCompat.h"
 #include "Common/UnixUtil.h"
 
+#ifndef __3DS__
+// libctru already provides closesocket().
 static constexpr auto* closesocket = close;
+#endif
 static auto ioctlsocket(auto... args)
 {
   return ioctl(args...);
@@ -157,7 +162,6 @@ static File::IOFile s_dimm;
 
 static std::unique_ptr<DiscIO::BlobReader> s_dimm_disc;
 
-static std::array<u8, 0x200000> s_firmware;
 static std::array<u32, 0xc0> s_media_buffer_32;
 static u8* const s_media_buffer = reinterpret_cast<u8*>(s_media_buffer_32.data());
 
@@ -167,10 +171,19 @@ static std::array<u32, 8> s_exec1_last_response{};
 static std::array<u32, 8> s_exec2_last_response{};
 
 static CoreTiming::EventType* s_et_test_hw_phase2 = nullptr;
-static std::array<u8, 0x4ffe00> s_network_command_buffer;
-static std::array<u8, 0x80000> s_network_buffer;
 static std::array<u8, 0x1000> s_allnet_buffer;
-static std::array<u8, 0x8500> s_allnet_settings;
+
+// The large Triforce-only buffers live on the heap and are allocated by Init(), so that GameCube
+// and Wii sessions don't carry ~7.5 MiB of .bss. That matters on memory-constrained hosts such as
+// the Nintendo 3DS port.
+struct LargeBuffers
+{
+  std::array<u8, 0x200000> firmware;
+  std::array<u8, 0x4ffe00> network_command_buffer;
+  std::array<u8, 0x80000> network_buffer;
+  std::array<u8, 0x8500> allnet_settings;
+};
+static std::unique_ptr<LargeBuffers> s_large_buffers;
 
 static Common::IPAddress s_game_modified_ip_address;
 
@@ -186,24 +199,26 @@ constexpr char s_allnet_reply[] = {
     "second=12&place_id=1234&setting=0x123&region0=jap&region_name0=japan&region_name1=usa&region_"
     "name2=asia&region_name3=export&end"};
 
-static const MediaBoardRange s_mediaboard_ranges[] = {
-    {DIMMCommandVersion1, 0x40, Common::AsWritableU8Span(s_media_buffer_32)},
-    {DIMMCommandVersion2, 0x60, Common::AsWritableU8Span(s_media_buffer_32)},
-    {DIMMCommandVersion2_2, 0x220, Common::AsWritableU8Span(s_media_buffer_32)},
-    {NetworkCommandAddress1, 0x1040, s_network_command_buffer},
-    {NetworkCommandAddress2, 0x40000, s_network_command_buffer},  // TODO: Guesswork, verify this.
-    {NetworkBufferAddress1, 0x10000, s_network_buffer},
-    {NetworkBufferAddress2, 0x10000, s_network_buffer},
-    {NetworkBufferAddress3, 0x50000, s_network_buffer},
-    {NetworkBufferAddress4, 0xc0000, s_network_buffer},  // TODO: size bigger than buffer's?
-    {NetworkBufferAddress5, 0x10000, s_network_buffer},
-    {AllNetSettings, 0x8000, s_allnet_settings},
-    {AllNetBuffer, 0x1000, s_allnet_buffer},
-};
-
 static std::span<u8> GetSpanForMediaboardAddress(u32 address)
 {
-  for (const auto& range : s_mediaboard_ranges)
+  const MediaBoardRange mediaboard_ranges[] = {
+      {DIMMCommandVersion1, 0x40, Common::AsWritableU8Span(s_media_buffer_32)},
+      {DIMMCommandVersion2, 0x60, Common::AsWritableU8Span(s_media_buffer_32)},
+      {DIMMCommandVersion2_2, 0x220, Common::AsWritableU8Span(s_media_buffer_32)},
+      {NetworkCommandAddress1, 0x1040, s_large_buffers->network_command_buffer},
+      // TODO: Guesswork, verify this.
+      {NetworkCommandAddress2, 0x40000, s_large_buffers->network_command_buffer},
+      {NetworkBufferAddress1, 0x10000, s_large_buffers->network_buffer},
+      {NetworkBufferAddress2, 0x10000, s_large_buffers->network_buffer},
+      {NetworkBufferAddress3, 0x50000, s_large_buffers->network_buffer},
+      // TODO: size bigger than buffer's?
+      {NetworkBufferAddress4, 0xc0000, s_large_buffers->network_buffer},
+      {NetworkBufferAddress5, 0x10000, s_large_buffers->network_buffer},
+      {AllNetSettings, 0x8000, s_large_buffers->allnet_settings},
+      {AllNetBuffer, 0x1000, s_allnet_buffer},
+  };
+
+  for (const auto& range : mediaboard_ranges)
   {
     if (address >= range.start && address < range.end)
       return std::span{range.buffer, range.buffer_size}.subspan(address - range.start);
@@ -430,15 +445,18 @@ static void TestHwPhase2Callback(Core::System& system, u64 userdata, s64 cycles_
 
 void Init()
 {
+  if (!s_large_buffers)
+    s_large_buffers = std::make_unique<LargeBuffers>();
+
   s_media_buffer_32.fill(0);
   s_exec1_last_response.fill(0);
   s_exec2_last_response.fill(0);
-  s_network_buffer.fill(0);
-  s_network_command_buffer.fill(0);
-  s_firmware.fill(-1);
+  s_large_buffers->network_buffer.fill(0);
+  s_large_buffers->network_command_buffer.fill(0);
+  s_large_buffers->firmware.fill(-1);
   s_sockets.fill(SOCKET_ERROR);
   s_allnet_buffer.fill(0);
-  s_allnet_settings.fill(0);
+  s_large_buffers->allnet_settings.fill(0);
 
   s_game_modified_ip_address = {};
   s_netconfig_read_pending = false;
@@ -495,8 +513,8 @@ void Init()
     return;
   }
 
-  const u64 length = std::min<u64>(sega_boot.GetSize(), sizeof(s_firmware));
-  sega_boot.ReadBytes(s_firmware.data(), length);
+  const u64 length = std::min<u64>(sega_boot.GetSize(), sizeof(s_large_buffers->firmware));
+  sega_boot.ReadBytes(s_large_buffers->firmware.data(), length);
 
   s_test_menu = true;
 }
@@ -1676,7 +1694,8 @@ u32 ExecuteCommand(std::array<u32, 3>& dicmd_buf, u32* diimm_buf, u32 address, u
         break;
       case AMMBCommand::InetAddr:
       {
-        const char* ip_address = reinterpret_cast<char*>(s_network_command_buffer.data());
+        const char* ip_address =
+            reinterpret_cast<char*>(s_large_buffers->network_command_buffer.data());
 
         // IP address shouldn't be longer than 15
         // TODO: Shouldn't this look at 16 characters for lack of null-termination?
@@ -1845,7 +1864,8 @@ u32 ExecuteCommand(std::array<u32, 3>& dicmd_buf, u32* diimm_buf, u32 address, u
 
     if (s_firmware_map)
     {
-      if (!SafeCopyToEmu(memory, address, s_firmware.data(), s_firmware.size(), offset, length))
+      if (!SafeCopyToEmu(memory, address, s_large_buffers->firmware.data(),
+                         s_large_buffers->firmware.size(), offset, length))
       {
         ERROR_LOG_FMT(AMMEDIABOARD, "GC-AM: Invalid firmware buffer range: offset={}, length={}",
                       offset, length);
@@ -1886,8 +1906,8 @@ u32 ExecuteCommand(std::array<u32, 3>& dicmd_buf, u32* diimm_buf, u32 address, u
       if (offset >= 0x00400000 && offset <= 0x600000)
       {
         const u32 fw_offset = offset - 0x00400000;
-        if (!SafeCopyFromEmu(memory, s_firmware.data(), address, s_firmware.size(), fw_offset,
-                             length))
+        if (!SafeCopyFromEmu(memory, s_large_buffers->firmware.data(), address,
+                             s_large_buffers->firmware.size(), fw_offset, length))
         {
           ERROR_LOG_FMT(AMMEDIABOARD, "GC-AM: Invalid firmware write: offset={}, length={}",
                         fw_offset, length);
@@ -2357,6 +2377,8 @@ void Shutdown()
   s_dimm_disc.reset();
 
   CloseAllSockets();
+
+  s_large_buffers.reset();
 }
 
 void DoState(PointerWrap& p)
@@ -2368,14 +2390,14 @@ void DoState(PointerWrap& p)
   p.Do(s_gcam_key_a);
   p.Do(s_gcam_key_b);
   p.Do(s_gcam_key_c);
-  p.Do(s_firmware);
+  p.Do(s_large_buffers->firmware);
   p.Do(s_media_buffer_32);
   p.Do(s_exec1_last_response);
   p.Do(s_exec2_last_response);
-  p.Do(s_network_command_buffer);
-  p.Do(s_network_buffer);
+  p.Do(s_large_buffers->network_command_buffer);
+  p.Do(s_large_buffers->network_buffer);
   p.Do(s_allnet_buffer);
-  p.Do(s_allnet_settings);
+  p.Do(s_large_buffers->allnet_settings);
   p.Do(s_next_valid_fd);
 
   p.Do(s_game_modified_ip_address);

@@ -223,7 +223,7 @@ void Interpreter::rlwimix(Interpreter& interpreter, UGeckoInstruction inst)
   const u32 mask = MakeRotationMask(inst.MB, inst.ME);
   auto& ppc_state = interpreter.m_ppc_state;
   ppc_state.gpr[inst.RA] =
-      (ppc_state.gpr[inst.RA] & ~mask) | (std::rotl(ppc_state.gpr[inst.RS], inst.SH) & mask);
+      (ppc_state.gpr[inst.RA] & ~mask) | (std::rotl(u32{ppc_state.gpr[inst.RS]}, inst.SH) & mask);
 
   if (inst.Rc)
     Helper_UpdateCR0(ppc_state, ppc_state.gpr[inst.RA]);
@@ -233,7 +233,7 @@ void Interpreter::rlwinmx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   const u32 mask = MakeRotationMask(inst.MB, inst.ME);
   auto& ppc_state = interpreter.m_ppc_state;
-  ppc_state.gpr[inst.RA] = std::rotl(ppc_state.gpr[inst.RS], inst.SH) & mask;
+  ppc_state.gpr[inst.RA] = std::rotl(u32{ppc_state.gpr[inst.RS]}, inst.SH) & mask;
 
   if (inst.Rc)
     Helper_UpdateCR0(ppc_state, ppc_state.gpr[inst.RA]);
@@ -243,7 +243,8 @@ void Interpreter::rlwnmx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   const u32 mask = MakeRotationMask(inst.MB, inst.ME);
   auto& ppc_state = interpreter.m_ppc_state;
-  ppc_state.gpr[inst.RA] = std::rotl(ppc_state.gpr[inst.RS], ppc_state.gpr[inst.RB] & 0x1F) & mask;
+  ppc_state.gpr[inst.RA] =
+      std::rotl(u32{ppc_state.gpr[inst.RS]}, ppc_state.gpr[inst.RB] & 0x1F) & mask;
 
   if (inst.Rc)
     Helper_UpdateCR0(ppc_state, ppc_state.gpr[inst.RA]);
@@ -286,7 +287,7 @@ void Interpreter::cmpl(Interpreter& interpreter, UGeckoInstruction inst)
 void Interpreter::cntlzwx(Interpreter& interpreter, UGeckoInstruction inst)
 {
   auto& ppc_state = interpreter.m_ppc_state;
-  ppc_state.gpr[inst.RA] = u32(std::countl_zero(ppc_state.gpr[inst.RS]));
+  ppc_state.gpr[inst.RA] = u32(std::countl_zero(u32{ppc_state.gpr[inst.RS]}));
 
   if (inst.Rc)
     Helper_UpdateCR0(ppc_state, ppc_state.gpr[inst.RA]);

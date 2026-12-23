@@ -3,17 +3,38 @@
 
 #include "Core/HW/DSPHLE/DSPHLE.h"
 
+#include <utility>
+
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/MsgHandler.h"
+#include "Common/Thread.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/DSPHLE/UCodes/UCodes.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/System.h"
 
+#ifdef __3DS__
+#include "Common/CTR/Cores.h"
+#include "Common/CTR/CpuProfile.h"
+#endif
+
 namespace DSP::HLE
 {
+namespace
+{
+// Elsewhere, the emulated CPU doesn't need help.
+bool HasCoreToSpare()
+{
+#ifdef __3DS__
+  return Common::CTR::GetHelperCore() != Common::CTR::USUAL_CORE;
+#else
+  return false;
+#endif
+}
+}  // namespace
+
 DSPHLE::DSPHLE(Core::System& system) : m_mail_handler(system.GetDSP()), m_system(system)
 {
 }
@@ -35,6 +56,11 @@ bool DSPHLE::Initialize(bool wii, bool dsp_thread)
 
   m_dsp_state.Reset();
 
+  m_event_type_finish_work = m_system.GetCoreTiming().RegisterEvent(
+      "DSPHLEFinishWork", [this](Core::System&, u64, s64) { FinishWork(); });
+  if (HasCoreToSpare())
+    m_work_thread = std::thread(&DSPHLE::WorkThread, this);
+
   return true;
 }
 
@@ -44,12 +70,82 @@ void DSPHLE::DSP_StopSoundStream()
 
 void DSPHLE::Shutdown()
 {
+  DropWork();
+  if (m_work_thread.joinable())
+  {
+    // Nothing to do: that ends the thread.
+    m_work = nullptr;
+    m_work_ready.Set();
+    m_work_thread.join();
+  }
+
   m_ucode = nullptr;
+}
+
+void DSPHLE::WorkThread()
+{
+  Common::SetCurrentThreadName("DSP HLE work");
+
+  while (true)
+  {
+    m_work_ready.Wait();
+    if (!m_work)
+      return;
+
+    m_work();
+    m_work_done.Set();
+  }
+}
+
+void DSPHLE::RunBesideCPU(std::function<void()> work, std::function<void()> finish,
+                          int microseconds)
+{
+  if (!m_work_thread.joinable())
+  {
+    work();
+    finish();
+    return;
+  }
+
+  FinishWork();
+  m_work = std::move(work);
+  m_finish_work = std::move(finish);
+  m_mail_handler.HoldMails();
+  m_work_ready.Set();
+
+  const s64 ticks_per_microsecond = m_system.GetSystemTimers().GetTicksPerSecond() / 1'000'000;
+  m_system.GetCoreTiming().ScheduleEvent(ticks_per_microsecond * microseconds,
+                                         m_event_type_finish_work);
+}
+
+void DSPHLE::FinishWork()
+{
+  if (!m_finish_work)
+    return;
+
+#ifdef __3DS__
+  const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Audio);
+#endif
+  m_work_done.Wait();
+  m_system.GetCoreTiming().RemoveEvent(m_event_type_finish_work);
+  m_mail_handler.SendHeldMails();
+  std::exchange(m_finish_work, nullptr)();
+}
+
+void DSPHLE::DropWork()
+{
+  if (!m_finish_work)
+    return;
+
+  m_work_done.Wait();
+  m_system.GetCoreTiming().RemoveEvent(m_event_type_finish_work);
+  m_finish_work = nullptr;
 }
 
 void DSPHLE::DSP_Update(int cycles)
 {
-  if (m_ucode != nullptr)
+  // While it works, it has nothing else to do.
+  if (m_ucode != nullptr && !m_finish_work)
     m_ucode->Update();
 }
 
@@ -64,13 +160,18 @@ void DSPHLE::SendMailToDSP(u32 mail)
 {
   if (m_ucode != nullptr)
   {
+#ifdef __3DS__
+    const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Audio);
+#endif
     DEBUG_LOG_FMT(DSP_MAIL, "CPU writes {:#010x}", mail);
+    FinishWork();
     m_ucode->HandleMail(mail);
   }
 }
 
 void DSPHLE::SetUCode(u32 crc)
 {
+  DropWork();
   m_mail_handler.ClearPending();
   m_ucode = UCodeFactory(crc, this, m_wii);
   m_ucode->Initialize();
@@ -81,6 +182,7 @@ void DSPHLE::SetUCode(u32 crc)
 // Even callers are deleted.
 void DSPHLE::SwapUCode(u32 crc)
 {
+  FinishWork();
   m_mail_handler.ClearPending();
 
   if (m_last_ucode && UCodeInterface::GetCRC(m_last_ucode.get()) == crc)
@@ -98,6 +200,8 @@ void DSPHLE::SwapUCode(u32 crc)
 
 void DSPHLE::DoState(PointerWrap& p)
 {
+  FinishWork();
+
   bool is_hle = true;
   p.Do(is_hle);
   if (!is_hle && p.IsReadMode())
@@ -244,6 +348,8 @@ u16 DSPHLE::DSP_ReadControlRegister()
 
 void DSPHLE::PauseAndLock()
 {
+  // So that a savestate never has unfinished work.
+  FinishWork();
 }
 
 void DSPHLE::UnpauseAndUnlock()

@@ -98,8 +98,24 @@ struct JitBlock : public JitBlockData
     u32 exitAddress;
     bool linkStatus;  // is it already linked?
     bool call;
+#ifdef __3DS__
+    // JitArm11: where the code after a call starts
+    bool return_point;
+    // JitArm11: the FPRs whose format is known after this exit, and those of them that are doubles
+    u32 known_fprs;
+    u32 double_fprs;
+#endif
   };
   std::vector<LinkData> linkData;
+
+#ifdef __3DS__
+  // JitArm11: the FPRs that the entry checks the format of, those of them that have to be doubles,
+  // and where the code after the check starts.
+  u32 checked_fprs = 0;
+  u32 double_fprs = 0;
+  u32 paired_fprs = 0;  // read by instructions that take singles only
+  u8* checked_entry = nullptr;
+#endif
 
   // This set stores all physical addresses of all occupied instructions.
   Common::RangeSet<u32> physical_addresses;
@@ -119,7 +135,12 @@ public:
   // The size of the fast map is determined like this:
   // ((4 GiB guest memory space) / (4-byte alignment) * sizeof(JitBlock*)) << (3 feature flag bits)
   static constexpr u64 FAST_BLOCK_MAP_SIZE = 0x10'0000'0000;
+#ifdef __3DS__
+  // (JitArm11 has its own table in front of this one.)
+  static constexpr u32 FAST_BLOCK_MAP_FALLBACK_ELEMENTS = 0x4000;
+#else
   static constexpr u32 FAST_BLOCK_MAP_FALLBACK_ELEMENTS = 0x10000;
+#endif
   static constexpr u32 FAST_BLOCK_MAP_FALLBACK_MASK = FAST_BLOCK_MAP_FALLBACK_ELEMENTS - 1;
 
   explicit JitBaseBlockCache(JitBase& jit);
@@ -159,6 +180,11 @@ public:
   void EraseSingleBlock(const JitBlock& block);
 
   const u32* GetBlockBitSet() const;
+#ifdef __3DS__
+  // The bit set begins with the lines of MEM1 and its padding. Those of MEM2 follow.
+  static constexpr u32 VALID_BLOCK_MEM1_SIZE = 0x02000000;
+  static constexpr u32 VALID_BLOCK_MEM2_SIZE = 0x04000000;
+#endif
 
 protected:
   virtual void DestroyBlock(JitBlock& block);
@@ -197,7 +223,22 @@ private:
   // This bitset shows which cachelines overlap with any blocks.
   // It is used to provide a fast way to query if no icache invalidation is needed.
   static constexpr u32 VALID_BLOCK_CACHE_LINE_SIZE = 32;
+#ifdef __3DS__
+  // A bit for every cache line of the 4 GiB physical address space takes 16 MiB, which the 3DS
+  // can't spare. Cache lines in the ranges that code runs from (MEM1, MEM2, fake VMEM, the
+  // locked L1 cache) get their own bit, about 512 KiB in all. Any other address shares a small
+  // pool of bits that are never cleared: sharing can cause an extra invalidation check, never a
+  // missed one. See JitCache.cpp.
+  static constexpr u32 VALID_BLOCK_LINES =
+      (0x02000000 + 0x04000000 + 0x02000000 + 0x40000) / VALID_BLOCK_CACHE_LINE_SIZE + 2048;
+  void SetValidBlockRange(u32 start, u32 end);
+  bool TestValidBlockLine(u32 physical_address) const;
+  void ClearValidBlockLine(u32 physical_address);
+  void ClearValidBlockLines(u64 start, u64 end);
+  Common::LazyMemoryRegionBitSet valid_block{VALID_BLOCK_LINES};
+#else
   Common::LazyMemoryRegionBitSet valid_block{(1ULL << 32) / VALID_BLOCK_CACHE_LINE_SIZE};
+#endif
 
   // This contains the entry points for each block.
   // It is used by the assembly dispatcher to quickly

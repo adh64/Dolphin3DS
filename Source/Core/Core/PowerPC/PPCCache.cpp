@@ -114,10 +114,56 @@ void Cache::Init(Memory::MemoryManager& memory)
 {
   data.fill({});
   addrs.fill({});
+#ifndef PPCCACHE_NO_LOOKUP_TABLES
   lookup_table.resize(memory.GetRamSize() >> 5);
   lookup_table_ex.resize(memory.GetExRamSize() >> 5);
   lookup_table_vmem.resize(memory.GetFakeVMemSize() >> 5);
+#endif
   Reset();
+}
+
+#ifdef PPCCACHE_NO_LOOKUP_TABLES
+// Same key the lookup tables are indexed by: the block address within its memory region.
+static u32 LookupKey(Memory::MemoryManager& memory, u32 addr)
+{
+  if (addr & CACHE_VMEM_BIT)
+    return CACHE_VMEM_BIT | (addr & memory.GetFakeVMemMask() & ~31);
+  if (addr & CACHE_EXRAM_BIT)
+    return CACHE_EXRAM_BIT | (addr & memory.GetExRamMask() & ~31);
+  return addr & memory.GetRamMask() & ~31;
+}
+#endif
+
+u32 Cache::LookupWay(Memory::MemoryManager& memory, u32 addr) const
+{
+#ifdef PPCCACHE_NO_LOOKUP_TABLES
+  const u32 set = (addr >> 5) & 0x7f;
+  const u32 key = LookupKey(memory, addr);
+  for (u32 way = 0; way < CACHE_WAYS; way++)
+  {
+    if ((valid[set] & (1U << way)) && LookupKey(memory, addrs[set][way]) == key)
+      return way;
+  }
+  return 0xff;
+#else
+  if (addr & CACHE_VMEM_BIT)
+    return lookup_table_vmem[(addr & memory.GetFakeVMemMask()) >> 5];
+  if (addr & CACHE_EXRAM_BIT)
+    return lookup_table_ex[(addr & memory.GetExRamMask()) >> 5];
+  return lookup_table[(addr & memory.GetRamMask()) >> 5];
+#endif
+}
+
+void Cache::SetLookupWay(Memory::MemoryManager& memory, u32 addr, u8 way)
+{
+#ifndef PPCCACHE_NO_LOOKUP_TABLES
+  if (addr & CACHE_VMEM_BIT)
+    lookup_table_vmem[(addr & memory.GetFakeVMemMask()) >> 5] = way;
+  else if (addr & CACHE_EXRAM_BIT)
+    lookup_table_ex[(addr & memory.GetExRamMask()) >> 5] = way;
+  else
+    lookup_table[(addr & memory.GetRamMask()) >> 5] = way;
+#endif
 }
 
 void InstructionCache::Init(Memory::MemoryManager& memory)
@@ -164,12 +210,7 @@ void Cache::Invalidate(Memory::MemoryManager& memory, u32 addr)
 
   if (valid[set] & (1U << way))
   {
-    if (addrs[set][way] & CACHE_VMEM_BIT)
-      lookup_table_vmem[(addrs[set][way] & memory.GetFakeVMemMask()) >> 5] = 0xff;
-    else if (addrs[set][way] & CACHE_EXRAM_BIT)
-      lookup_table_ex[(addrs[set][way] & memory.GetExRamMask()) >> 5] = 0xff;
-    else
-      lookup_table[(addrs[set][way] & memory.GetRamMask()) >> 5] = 0xff;
+    SetLookupWay(memory, addrs[set][way], 0xff);
 
     valid[set] &= ~(1U << way);
     modified[set] &= ~(1U << way);
@@ -188,12 +229,7 @@ void Cache::Flush(Memory::MemoryManager& memory, u32 addr)
     if (modified[set] & (1U << way))
       memory.CopyToEmu((addr & ~0x1f), data[set][way].data(), 32);
 
-    if (addrs[set][way] & CACHE_VMEM_BIT)
-      lookup_table_vmem[(addrs[set][way] & memory.GetFakeVMemMask()) >> 5] = 0xff;
-    else if (addrs[set][way] & CACHE_EXRAM_BIT)
-      lookup_table_ex[(addrs[set][way] & memory.GetExRamMask()) >> 5] = 0xff;
-    else
-      lookup_table[(addrs[set][way] & memory.GetRamMask()) >> 5] = 0xff;
+    SetLookupWay(memory, addrs[set][way], 0xff);
 
     valid[set] &= ~(1U << way);
     modified[set] &= ~(1U << way);
@@ -209,20 +245,7 @@ std::pair<u32, u32> Cache::GetCache(Memory::MemoryManager& memory, u32 addr, boo
 {
   addr &= ~31;
   u32 set = (addr >> 5) & 0x7f;
-  u32 way;
-
-  if (addr & CACHE_VMEM_BIT)
-  {
-    way = lookup_table_vmem[(addr & memory.GetFakeVMemMask()) >> 5];
-  }
-  else if (addr & CACHE_EXRAM_BIT)
-  {
-    way = lookup_table_ex[(addr & memory.GetExRamMask()) >> 5];
-  }
-  else
-  {
-    way = lookup_table[(addr & memory.GetRamMask()) >> 5];
-  }
+  u32 way = LookupWay(memory, addr);
 
   // load to the cache
   if (!locked && way == 0xff)
@@ -239,23 +262,13 @@ std::pair<u32, u32> Cache::GetCache(Memory::MemoryManager& memory, u32 addr, boo
       if (modified[set] & (1 << way))
         memory.CopyToEmu(addrs[set][way], data[set][way].data(), 32);
 
-      if (addrs[set][way] & CACHE_VMEM_BIT)
-        lookup_table_vmem[(addrs[set][way] & memory.GetFakeVMemMask()) >> 5] = 0xff;
-      else if (addrs[set][way] & CACHE_EXRAM_BIT)
-        lookup_table_ex[(addrs[set][way] & memory.GetExRamMask()) >> 5] = 0xff;
-      else
-        lookup_table[(addrs[set][way] & memory.GetRamMask()) >> 5] = 0xff;
+      SetLookupWay(memory, addrs[set][way], 0xff);
     }
 
     // load
     memory.CopyFromEmu(data[set][way].data(), (addr & ~0x1f), 32);
 
-    if (addr & CACHE_VMEM_BIT)
-      lookup_table_vmem[(addr & memory.GetFakeVMemMask()) >> 5] = way;
-    else if (addr & CACHE_EXRAM_BIT)
-      lookup_table_ex[(addr & memory.GetExRamMask()) >> 5] = way;
-    else
-      lookup_table[(addr & memory.GetRamMask()) >> 5] = way;
+    SetLookupWay(memory, addr, static_cast<u8>(way));
 
     addrs[set][way] = addr;
     valid[set] |= (1 << way);
@@ -336,12 +349,7 @@ void Cache::DoState(Memory::MemoryManager& memory, PointerWrap& p)
       {
         if ((valid[set] & (1 << way)) != 0)
         {
-          if (addrs[set][way] & CACHE_VMEM_BIT)
-            lookup_table_vmem[(addrs[set][way] & memory.GetFakeVMemMask()) >> 5] = 0xff;
-          else if (addrs[set][way] & CACHE_EXRAM_BIT)
-            lookup_table_ex[(addrs[set][way] & memory.GetExRamMask()) >> 5] = 0xff;
-          else
-            lookup_table[(addrs[set][way] & memory.GetRamMask()) >> 5] = 0xff;
+          SetLookupWay(memory, addrs[set][way], 0xff);
         }
       }
     }
@@ -362,12 +370,7 @@ void Cache::DoState(Memory::MemoryManager& memory, PointerWrap& p)
       {
         if ((valid[set] & (1 << way)) != 0)
         {
-          if (addrs[set][way] & CACHE_VMEM_BIT)
-            lookup_table_vmem[(addrs[set][way] & memory.GetFakeVMemMask()) >> 5] = way;
-          else if (addrs[set][way] & CACHE_EXRAM_BIT)
-            lookup_table_ex[(addrs[set][way] & memory.GetExRamMask()) >> 5] = way;
-          else
-            lookup_table[(addrs[set][way] & memory.GetRamMask()) >> 5] = way;
+          SetLookupWay(memory, addrs[set][way], way);
         }
       }
     }
@@ -385,6 +388,18 @@ u32 InstructionCache::ReadInstruction(Memory::MemoryManager& memory,
   return Common::swap32(value);
 }
 
+void InstructionCache::ReadInstructionLine(Memory::MemoryManager& memory,
+                                           PowerPC::PowerPCState& ppc_state, u32 addr,
+                                           std::span<u32, 8> instructions)
+{
+  if (!HID0(ppc_state).ICE || m_disable_icache)  // instruction cache is disabled
+    memory.CopyFromEmu(instructions.data(), addr, instructions.size_bytes());
+  else
+    Read(memory, addr, instructions.data(), u32(instructions.size_bytes()), HID0(ppc_state).ILOCK);
+  for (u32& instruction : instructions)
+    instruction = Common::swap32(instruction);
+}
+
 void InstructionCache::Invalidate(Memory::MemoryManager& memory, JitInterface& jit_interface,
                                   u32 addr)
 {
@@ -399,12 +414,7 @@ void InstructionCache::Invalidate(Memory::MemoryManager& memory, JitInterface& j
   {
     if (valid[set] & (1U << way))
     {
-      if (addrs[set][way] & CACHE_VMEM_BIT)
-        lookup_table_vmem[(addrs[set][way] & memory.GetFakeVMemMask()) >> 5] = 0xff;
-      else if (addrs[set][way] & CACHE_EXRAM_BIT)
-        lookup_table_ex[(addrs[set][way] & memory.GetExRamMask()) >> 5] = 0xff;
-      else
-        lookup_table[(addrs[set][way] & memory.GetRamMask()) >> 5] = 0xff;
+      SetLookupWay(memory, addrs[set][way], 0xff);
     }
   }
   valid[set] = 0;

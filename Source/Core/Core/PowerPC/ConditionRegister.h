@@ -5,6 +5,9 @@
 
 #include <array>
 #include "Common/CommonTypes.h"
+#ifdef __3DS__
+#include "Core/PowerPC/BigEndianState.h"
+#endif
 
 namespace PowerPC
 {
@@ -42,7 +45,11 @@ struct ConditionRegister
   // convert flags into 64-bit CR values with a lookup table
   static const std::array<u64, 16> s_crTable;
 
+#ifdef __3DS__
+  BigEndianCRField fields[8];
+#else
   u64 fields[8];
+#endif
 
   // Convert between PPC and internal representation of CR.
   static constexpr u64 PPCToInternal(u8 value)

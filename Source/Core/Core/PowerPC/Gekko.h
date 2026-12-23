@@ -939,6 +939,10 @@ enum CPUEmuFeatureFlags : u32
   FEATURE_FLAG_MSR_DR = 1 << 0,
   FEATURE_FLAG_MSR_IR = 1 << 1,
   FEATURE_FLAG_PERFMON = 1 << 2,
+#ifdef __3DS__
+  // JitArm11's blocks are compiled for the FPU being on or off, and don't have to check it.
+  FEATURE_FLAG_MSR_FP = 1 << 3,
+#endif
   FEATURE_FLAG_END_OF_ENUMERATION,
 };
 

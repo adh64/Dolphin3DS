@@ -11,6 +11,9 @@
 #include "Common/Assert.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
+#ifdef __3DS__
+#include "Common/CTR/InputDebug.h"
+#endif
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/Debugger/Debugger_SymbolMap.h"
@@ -389,6 +392,21 @@ void BluetoothEmuDevice::Update()
       movie.PlayWiimote(i, &wiimote_states[i]);
       movie.CheckWiimoteStatus(i, wiimote_states[i]);
     }
+
+#ifdef __3DS__
+    {
+      namespace InputDebug = Common::CTR::InputDebug;
+      int link = 0;
+      if (next_call[0] == WiimoteDevice::NextUpdateInputCall::Activate)
+        link = 1;
+      else if (next_call[0] == WiimoteDevice::NextUpdateInputCall::Update)
+        link = 2;
+      InputDebug::s_wii_link.store(link, std::memory_order_relaxed);
+      InputDebug::s_wii_buttons.store(link ? wiimote_states[0].buttons.hex : 0,
+                                      std::memory_order_relaxed);
+      InputDebug::s_wii_updates.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
 
     for (size_t i = 0; i < m_wiimotes.size(); ++i)
       m_wiimotes[i]->UpdateInput(next_call[i], wiimote_states[i]);

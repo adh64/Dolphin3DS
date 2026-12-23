@@ -15,6 +15,9 @@
 #include "Common/BitField.h"
 #include "Common/CommonTypes.h"
 #include "Common/TypeUtils.h"
+#ifdef __3DS__
+#include "Core/PowerPC/BadAccessLog.h"
+#endif
 
 class PointerWrap;
 
@@ -226,6 +229,9 @@ public:
   // Used by interpreter to read instructions, uses iCache
   u32 Read_Opcode(u32 address);
   TryReadInstResult TryReadInstruction(u32 address);
+  // The same for all instructions in the cache line of the address. The result is the one of the
+  // line's first instruction.
+  TryReadInstResult TryReadInstructionLine(u32 address, std::span<u32, 8> instructions);
 
   template <std::unsigned_integral T>
   T Read(u32 address);
@@ -354,6 +360,9 @@ private:
   Memory::MemoryManager& m_memory;
   PowerPC::PowerPCManager& m_power_pc;
   PowerPC::PowerPCState& m_ppc_state;
+#ifdef __3DS__
+  PowerPC::BadAccessLog m_bad_accesses;
+#endif
 
   // STATE_TO_SAVE
   std::vector<u8> m_page_table;

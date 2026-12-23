@@ -15,10 +15,14 @@ typedef pollfd pollfd_t;
 #define FREE(x) HeapFree(GetProcessHeap(), 0, (x))
 
 #elif defined(__linux__) or defined(__APPLE__) or defined(__FreeBSD__) or defined(__NetBSD__) or   \
-    defined(__OpenBSD__) or defined(__HAIKU__)
+    defined(__OpenBSD__) or defined(__HAIKU__) or defined(__3DS__)
 #include <arpa/inet.h>
 #include <fcntl.h>
+#ifdef __3DS__
+#include "Common/CTR/SocketCompat.h"
+#else
 #include <net/if.h>
+#endif
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>

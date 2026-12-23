@@ -108,6 +108,9 @@ extern const Info<TriState> GFX_MTL_MANUALLY_UPLOAD_BUFFERS;
 extern const Info<TriState> GFX_MTL_USE_PRESENT_DRAWABLE;
 
 extern const Info<bool> GFX_SW_DUMP_OBJECTS;
+extern const Info<bool> GFX_SW_QUAD_SHADING;
+extern const Info<bool> GFX_SW_USE_GPU;
+extern const Info<bool> GFX_SW_GPU_VERTICES;
 extern const Info<bool> GFX_SW_DUMP_TEV_STAGES;
 extern const Info<bool> GFX_SW_DUMP_TEV_TEX_FETCHES;
 

@@ -19,7 +19,20 @@ namespace GPFifo
 constexpr u32 GATHER_PIPE_PHYSICAL_ADDRESS = 0x0C008000;
 
 constexpr u32 GATHER_PIPE_SIZE = 32;
+#ifdef __3DS__
+// Handing data over to the video thread takes as long for 32 bytes as it does for many more, so the
+// buffer may fill up to this size before that happens. Everything that could notice calls
+// FastCheckGatherPipe() first: accesses to hardware registers, the end of a timing slice, and idling.
+constexpr u32 GATHER_PIPE_BATCH_SIZE = GATHER_PIPE_SIZE * 16;
+constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 32;
+// This way, one bit of the write pointer tells whether there's a batch in the buffer.
+constexpr u32 GATHER_PIPE_ALIGNMENT = GATHER_PIPE_EXTRA_SIZE;
+static_assert(GATHER_PIPE_EXTRA_SIZE == 2 * GATHER_PIPE_BATCH_SIZE);
+#else
+constexpr u32 GATHER_PIPE_BATCH_SIZE = GATHER_PIPE_SIZE;
 constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 16;
+constexpr u32 GATHER_PIPE_ALIGNMENT = GATHER_PIPE_SIZE;
+#endif
 
 class GPFifoManager final
 {
@@ -57,7 +70,7 @@ private:
   void SetGatherPipeCount(size_t size);
 
   // More room for the fastmodes
-  alignas(GATHER_PIPE_SIZE) u8 m_gather_pipe[GATHER_PIPE_EXTRA_SIZE]{};
+  alignas(GATHER_PIPE_ALIGNMENT) u8 m_gather_pipe[GATHER_PIPE_EXTRA_SIZE]{};
 
   Core::System& m_system;
 };

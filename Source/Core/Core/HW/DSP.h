@@ -97,9 +97,19 @@ public:
 
   // Debugger Helper
   u8* GetARAMPtr() const;
+  // What ReadARAM() reads for a range of addresses, or nullptr if that isn't in one piece.
+  const u8* GetARAMRange(u32 address, u32 size) const;
   u32 GetARAMSize() const;
 
+  // Audio DMA moves a block at regular intervals. Several of them share a timed event, which is the
+  // one of the last block. This moves all of them.
   void UpdateAudioDMA();
+  // To be called after it. Returns how many ticks it takes from the block that it was called for
+  // until the next one that it has to be called for.
+  u32 PlanNextAudioDMAUpdate(u64 ticks, u32 ticks_per_block);
+  // Makes UpdateAudioDMA() be called for the next block, whatever was planned. Needed whenever
+  // something about the DMA changes.
+  void DiscardPlannedAudioDMAUpdate();
   void UpdateDSPSlice(int cycles);
 
 private:
@@ -109,6 +119,9 @@ private:
   static void GlobalCompleteARAM(Core::System& system, u64 userdata, s64 cyclesLate);
   void UpdateInterrupts();
   void Do_ARAM_DMA();
+  u32 GetAudioDMABlocksUntilEvent() const;
+  void MoveAudioDMABlocks(u32 count);
+  void CatchUpAudioDMA();
 
   // UARAMCount
   union UARAMCount
@@ -139,6 +152,10 @@ private:
     u16 remaining_blocks_count = 0;
     u32 SourceAddress = 0;
     UAudioDMAControl AudioDMAControl;
+
+    u32 planned_blocks = 1;    // number of blocks that the next update moves
+    u32 ticks_per_block = 0;   // time between them
+    u64 last_block_ticks = 0;  // number of ticks when the last moved block was due
   };
 
   // ARAM_DMA

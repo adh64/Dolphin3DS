@@ -3,6 +3,8 @@
 
 #include "VideoBackends/Software/TextureEncoder.h"
 
+#include <algorithm>
+
 #include "Common/Align.h"
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
@@ -1484,7 +1486,16 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
   // and each row is tightly packed with no padding, whereas our encoding abstract texture has
   // a width of 2560. When we copy the texture back later on, it'll use the tightly packed stride.
   ASSERT(memory_stride <= (dst->GetConfig().width * dst->GetTexelSize()));
-  static_cast<SW::SWStagingTexture*>(dst)->SetMapStride(memory_stride);
+  auto* const staging = static_cast<SW::SWStagingTexture*>(dst);
+  // Allocate only the rows this copy writes: num_blocks_y rows for texture copies, and the
+  // scaled line count for XFB copies (EncodeXFB writes height * y_scale lines).
+  const size_t xfb_lines =
+      static_cast<size_t>(static_cast<float>(src_rect.GetHeight()) * y_scale) + 1;
+  const size_t rows = params.copy_format == EFBCopyFormat::XFB ?
+                          std::max<size_t>(xfb_lines, num_blocks_y) :
+                          num_blocks_y;
+  staging->Reserve(static_cast<size_t>(memory_stride) * rows);
+  staging->SetMapStride(memory_stride);
 
   if (params.copy_format == EFBCopyFormat::XFB)
   {

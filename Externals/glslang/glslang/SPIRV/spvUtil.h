@@ -71,7 +71,8 @@ __inline bool anySet(spv::MemorySemanticsMask value, spv::MemorySemanticsMask ma
     return (value & mask) != spv::MemorySemanticsMask::MaskNone;
 }
 
-__inline void addMask(uint32_t& word, spv::TensorAddressingOperandsMask mask) { word |= (unsigned)mask; }
+// spv::Id is "unsigned int", which differs from uint32_t ("unsigned long") on newlib/ARM (3DS).
+__inline void addMask(unsigned int& word, spv::TensorAddressingOperandsMask mask) { word |= (unsigned)mask; }
 
 __inline void addMask(spv::CooperativeMatrixOperandsMask& word, spv::CooperativeMatrixOperandsMask mask)
 {

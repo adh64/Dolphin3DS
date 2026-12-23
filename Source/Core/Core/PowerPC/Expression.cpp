@@ -403,6 +403,17 @@ void Expression::SynchronizeBindings(Core::System& system, SynchronizeDirection 
         ppc_state.ps[bind->index].SetPS0(v->value);
       break;
     case VarBindingType::SPR:
+#ifdef __3DS__
+      if (bind->index == SPR_LR || bind->index == SPR_CTR)
+      {
+        auto& value = bind->index == SPR_LR ? LR(ppc_state) : CTR(ppc_state);
+        if (dir == SynchronizeDirection::From)
+          v->value = static_cast<double>(value);
+        else
+          value = static_cast<u32>(static_cast<s64>(v->value));
+        break;
+      }
+#endif
       if (dir == SynchronizeDirection::From)
       {
         v->value = static_cast<double>(ppc_state.spr[bind->index]);

@@ -84,12 +84,15 @@ static int GetAudioDMACallbackPeriod(u32 cpu_core_clock, u32 aid_sample_rate_div
 
 void SystemTimersManager::AudioDMACallback(Core::System& system, u64 userdata, s64 cycles_late)
 {
-  system.GetDSP().UpdateAudioDMA();  // Push audio to speakers.
+  auto& core_timing = system.GetCoreTiming();
+  auto& dsp = system.GetDSP();
   auto& system_timers = system.GetSystemTimers();
-  const int callback_period = GetAudioDMACallbackPeriod(
+  dsp.UpdateAudioDMA();  // Push audio to speakers.
+  const int block_period = GetAudioDMACallbackPeriod(
       system_timers.m_cpu_core_clock, system.GetAudioInterface().GetAIDSampleRateDivisor());
-  system.GetCoreTiming().ScheduleEvent(callback_period - cycles_late,
-                                       system_timers.m_event_type_audio_dma);
+  const u32 callback_period =
+      dsp.PlanNextAudioDMAUpdate(core_timing.GetTicks() - cycles_late, block_period);
+  core_timing.ScheduleEvent(callback_period - cycles_late, system_timers.m_event_type_audio_dma);
 }
 
 void SystemTimersManager::IPC_HLE_UpdateCallback(Core::System& system, u64 userdata,
@@ -120,9 +123,30 @@ void SystemTimersManager::VICallback(Core::System& system, u64 userdata, s64 cyc
 {
   auto& core_timing = system.GetCoreTiming();
   auto& vi = system.GetVideoInterface();
-  vi.Update(core_timing.GetTicks() - cycles_late);
-  core_timing.ScheduleEvent(vi.GetTicksPerHalfLine() - cycles_late,
+  const u64 ticks = core_timing.GetTicks() - cycles_late;
+  vi.Update(ticks);
+  core_timing.ScheduleEvent(vi.PlanNextUpdate(ticks) - cycles_late,
                             system.GetSystemTimers().m_event_type_vi);
+}
+
+void SystemTimersManager::Reschedule(CoreTiming::EventType* event_type, u64 ticks)
+{
+  // Nothing is scheduled before a game starts.
+  if (event_type == nullptr)
+    return;
+  auto& core_timing = m_system.GetCoreTiming();
+  core_timing.RemoveEvent(event_type);
+  core_timing.ScheduleEvent(ticks - core_timing.GetTicks(), event_type);
+}
+
+void SystemTimersManager::RescheduleVI(u64 ticks)
+{
+  Reschedule(m_event_type_vi, ticks);
+}
+
+void SystemTimersManager::RescheduleAudioDMA(u64 ticks)
+{
+  Reschedule(m_event_type_audio_dma, ticks);
 }
 
 void SystemTimersManager::DecrementerCallback(Core::System& system, u64 userdata, s64 cycles_late)
@@ -226,6 +250,10 @@ void SystemTimersManager::PreInit()
 
 void SystemTimersManager::ChangePPCClock(Mode mode)
 {
+  // These plan ahead with the length of a clock cycle.
+  m_system.GetVideoInterface().DiscardPlannedUpdate();
+  m_system.GetDSP().DiscardPlannedAudioDMAUpdate();
+
   const u32 previous_clock = m_cpu_core_clock;
   if (mode == Mode::Wii)
     m_cpu_core_clock = 729000000u;
@@ -292,6 +320,8 @@ void SystemTimersManager::Shutdown()
 {
   Common::Timer::RestoreResolution();
   m_localtime_rtc_offset = 0;
+  m_event_type_vi = nullptr;
+  m_event_type_audio_dma = nullptr;
 }
 
 }  // namespace SystemTimers

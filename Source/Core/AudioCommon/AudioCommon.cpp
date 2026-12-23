@@ -8,6 +8,7 @@
 
 #include "AudioCommon/CubebStream.h"
 #include "AudioCommon/Mixer.h"
+#include "AudioCommon/NDSPStream.h"
 #include "AudioCommon/NullSoundStream.h"
 #include "AudioCommon/OpenALStream.h"
 #include "AudioCommon/OpenSLESStream.h"
@@ -36,6 +37,8 @@ static std::unique_ptr<SoundStream> CreateSoundStreamForBackend(std::string_view
     return std::make_unique<OpenSLESStream>();
   else if (backend == BACKEND_WASAPI && WASAPIStream::IsValid())
     return std::make_unique<WASAPIStream>();
+  else if (backend == BACKEND_NDSP && NDSPStream::IsValid())
+    return std::make_unique<NDSPStream>();
   return {};
 }
 
@@ -90,6 +93,8 @@ std::string GetDefaultSoundBackend()
 {
 #if defined(ANDROID)
   return BACKEND_OPENSLES;
+#elif defined(__3DS__)
+  return BACKEND_NDSP;
 #else
   if (CubebStream::IsValid())
     return BACKEND_CUBEB;
@@ -115,6 +120,8 @@ std::vector<std::string> GetSoundBackends()
     backends.emplace_back(BACKEND_OPENSLES);
   if (WASAPIStream::IsValid())
     backends.emplace_back(BACKEND_WASAPI);
+  if (NDSPStream::IsValid())
+    backends.emplace_back(BACKEND_NDSP);
 
   return backends;
 }

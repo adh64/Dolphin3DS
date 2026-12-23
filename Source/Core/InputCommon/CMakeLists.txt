@@ -131,6 +131,11 @@ elseif(X11_FOUND)
     ControllerInterface/Xlib/XInput2.h
   )
   target_link_libraries(inputcommon PRIVATE PkgConfig::X11_INPUT)
+elseif(NINTENDO_3DS)
+  target_sources(inputcommon PRIVATE
+    ControllerInterface/CTR/CTR.cpp
+    ControllerInterface/CTR/CTR.h
+  )
 elseif(ANDROID)
   target_compile_definitions(inputcommon PRIVATE -DCIFACE_USE_ANDROID)
   target_sources(inputcommon PRIVATE
@@ -144,7 +149,7 @@ elseif(ANDROID)
   )
 endif()
 
-if(NOT ANDROID)
+if(TARGET LibUSB::LibUSB)
   target_link_libraries(inputcommon PUBLIC LibUSB::LibUSB)
 endif()
 

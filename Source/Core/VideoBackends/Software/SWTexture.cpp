@@ -64,14 +64,18 @@ SWTexture::SWTexture(const TextureConfig& tex_config) : AbstractTexture(tex_conf
 {
   m_data.resize(tex_config.layers);
   for (u32 layer = 0; layer < tex_config.layers; layer++)
-  {
     m_data[layer].resize(tex_config.levels);
-    for (u32 level = 0; level < tex_config.levels; level++)
-    {
-      m_data[layer][level].resize(std::max(tex_config.width >> level, 1u) *
-                                  std::max(tex_config.height >> level, 1u) * sizeof(Pixel));
-    }
+}
+
+std::vector<u8>& SWTexture::LevelData(u32 layer, u32 level) const
+{
+  std::vector<u8>& data = m_data[layer][level];
+  if (data.empty())
+  {
+    data.resize(std::max(m_config.width >> level, 1u) * std::max(m_config.height >> level, 1u) *
+                sizeof(Pixel));
   }
+  return data;
 }
 
 void SWTexture::CopyRectangleFromTexture(const AbstractTexture* src,
@@ -102,20 +106,33 @@ void SWTexture::Load(u32 level, u32 width, u32 height, u32 row_length, const u8*
 
 const u8* SWTexture::GetData(u32 layer, u32 level) const
 {
-  return m_data[layer][level].data();
+  return LevelData(layer, level).data();
 }
 
 u8* SWTexture::GetData(u32 layer, u32 level)
 {
-  return m_data[layer][level].data();
+  return LevelData(layer, level).data();
 }
 
 SWStagingTexture::SWStagingTexture(StagingTextureType type, const TextureConfig& config)
     : AbstractStagingTexture(type, config)
 {
-  m_data.resize(m_texel_size * config.width * config.height);
-  m_map_pointer = reinterpret_cast<char*>(m_data.data());
+  // Allocated on first use (Map, a copy, or Reserve), like SWTexture. m_map_pointer stays null
+  // until then, so AbstractStagingTexture's accessors call Map() first.
   m_map_stride = m_texel_size * config.width;
+}
+
+void SWStagingTexture::Reserve(size_t bytes)
+{
+  if (m_data.size() < bytes)
+    m_data.resize(bytes);
+  m_map_pointer = reinterpret_cast<char*>(m_data.data());
+}
+
+u8* SWStagingTexture::Data()
+{
+  Reserve(m_texel_size * m_config.width * m_config.height);
+  return m_data.data();
 }
 
 SWStagingTexture::~SWStagingTexture() = default;
@@ -127,7 +144,7 @@ void SWStagingTexture::CopyFromTexture(const AbstractTexture* src,
   CopyTextureData(src->GetConfig(),
                   static_cast<const SWTexture*>(src)->GetData(src_layer, src_level), src_rect.left,
                   src_rect.top, src_rect.GetWidth(), src_rect.GetHeight(), src_level, m_config,
-                  m_data.data(), dst_rect.left, dst_rect.top, 0);
+                  Data(), dst_rect.left, dst_rect.top, 0);
   m_needs_flush = true;
 }
 
@@ -135,7 +152,7 @@ void SWStagingTexture::CopyToTexture(const MathUtil::Rectangle<int>& src_rect, A
                                      const MathUtil::Rectangle<int>& dst_rect, u32 dst_layer,
                                      u32 dst_level)
 {
-  CopyTextureData(m_config, m_data.data(), src_rect.left, src_rect.top, src_rect.GetWidth(),
+  CopyTextureData(m_config, Data(), src_rect.left, src_rect.top, src_rect.GetWidth(),
                   src_rect.GetHeight(), 0, dst->GetConfig(),
                   static_cast<SWTexture*>(dst)->GetData(dst_layer, dst_level), dst_rect.left,
                   dst_rect.top, dst_level);
@@ -144,6 +161,7 @@ void SWStagingTexture::CopyToTexture(const MathUtil::Rectangle<int>& src_rect, A
 
 bool SWStagingTexture::Map()
 {
+  Data();
   return true;
 }
 

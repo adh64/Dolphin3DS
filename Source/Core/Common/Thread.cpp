@@ -156,9 +156,17 @@ void SleepCurrentThread(int ms)
   usleep(1000 * ms);
 }
 
+#if defined(__3DS__)
+extern "C" void Dolphin3DS_OnThreadNamed(const char* name);
+#endif
+
 void SetCurrentThreadName(const char* name)
 {
-#ifdef __APPLE__
+#if defined(__3DS__)
+  // Horizon threads have no names, but the frontend sets thread priorities from them
+  // (Dolphin3DS/ThreadHooks.cpp).
+  Dolphin3DS_OnThreadNamed(name);
+#elif defined(__APPLE__)
   pthread_setname_np(name);
 #elif defined __FreeBSD__ || defined __OpenBSD__
   pthread_set_name_np(pthread_self(), name);
@@ -184,7 +192,12 @@ std::tuple<void*, size_t> GetCurrentThreadStack()
 
   pthread_t self = pthread_self();
 
-#ifdef __APPLE__
+#if defined(__3DS__)
+  // libctru does not expose the stack bounds of pthreads; only the JIT stack guard needs this.
+  (void)self;
+  stack_addr = nullptr;
+  stack_size = 0;
+#elif defined(__APPLE__)
   stack_size = pthread_get_stacksize_np(self);
   stack_addr = reinterpret_cast<u8*>(pthread_get_stackaddr_np(self)) - stack_size;
 #elif defined __OpenBSD__

@@ -207,7 +207,9 @@ public:
   {
     return Unsupported(ioctlv);
   }
-  virtual void Update() {}
+  // Called about 1500 times per second while the device is open, if it overrides this.
+  virtual void Update() { m_has_updates = false; }
+  bool HasUpdates() const { return m_has_updates; }
   virtual void UpdateWantDeterminism(bool new_want_determinism) {}
   virtual DeviceType GetDeviceType() const { return m_device_type; }
   virtual bool IsOpened() const { return m_is_active; }
@@ -221,6 +223,8 @@ protected:
   bool m_is_active = false;
 
 private:
+  bool m_has_updates = true;
+
   std::optional<IPCReply> Unsupported(const Request& request);
 };
 

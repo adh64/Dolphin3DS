@@ -80,6 +80,7 @@ add_library(common
   FPURoundMode.h
   GekkoDisassembler.cpp
   GekkoDisassembler.h
+  HalfWordMath.h
   Hash.cpp
   Hash.h
   HookableEvent.h
@@ -228,7 +229,32 @@ elseif(HAIKU)
   target_link_libraries(common PRIVATE be GL)
 endif()
 
-if(ANDROID)
+if(NINTENDO_3DS)
+  # Unrolls the multiplications, which emulated motion controls use a lot.
+  set_source_files_properties(Matrix.cpp PROPERTIES COMPILE_OPTIONS -O3)
+  # Dolphin3DS: Horizon has no mmap/shm, so MemArena and MemoryUtil get their own backends.
+  get_target_property(_common_sources common SOURCES)
+  list(REMOVE_ITEM _common_sources MemoryUtil.cpp)
+  set_target_properties(common PROPERTIES SOURCES "${_common_sources}")
+  target_sources(common PRIVATE
+    CTR/CodeMemory.cpp
+    CTR/CodeMemory.h
+    CTR/Cores.cpp
+    CTR/Cores.h
+    CTR/CTRInclude.h
+    CTR/CpuProfile.cpp
+    CTR/CpuProfile.h
+    CTR/CTRMemory.cpp
+    CTR/CTRMemory.h
+    CTR/PosixCompat.cpp
+    CTR/SocketCompat.h
+    CTR/Supervisor.cpp
+    CTR/Supervisor.h
+    Logging/ConsoleListenerNix.cpp
+    MemArenaCTR.cpp
+    MemoryUtilCTR.cpp
+  )
+elseif(ANDROID)
   target_sources(common PRIVATE
     Logging/ConsoleListenerDroid.cpp
     MemArenaAndroid.cpp

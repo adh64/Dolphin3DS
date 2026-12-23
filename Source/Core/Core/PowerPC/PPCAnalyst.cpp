@@ -4,6 +4,8 @@
 #include "Core/PowerPC/PPCAnalyst.h"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -13,9 +15,11 @@
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
+#include "Common/SmallVector.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/HLE/HLE.h"
+#include "Core/PowerPC/BranchHistory.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
@@ -40,6 +44,17 @@ namespace PPCAnalyst
 {
 // 0 does not perform block merging
 constexpr u32 BRANCH_FOLLOWING_THRESHOLD = 2;
+// With a join threshold: how long a function may be to be followed, how long a block may get by
+// that, and how many instructions before a loop are worth a block.
+constexpr u32 SHORT_FUNCTION_INSTRUCTIONS = 24;
+constexpr u32 MAX_BLOCK_WITH_CALLS = 128;
+constexpr u32 MIN_BLOCK_BEFORE_LOOP = 8;
+// How many branches to other paths a block can have that end it where those join again.
+constexpr size_t MAX_JOINS = 64;
+// The most instructions in each part of a short skip.
+constexpr u32 MAX_SKIPPED_INSTRUCTIONS = 5;
+// The most instructions that hardly ever run in a short skip on the usual path.
+constexpr u32 MAX_RARE_INSTRUCTIONS = 2;
 
 constexpr u32 INVALID_BRANCH_TARGET = 0xFFFFFFFF;
 
@@ -238,11 +253,15 @@ static u32 GetSPRIndex(UGeckoInstruction inst)
   return (inst.SPRU << 5) | (inst.SPRL & 0x1F);
 }
 
+static bool InstructionCanEndBlock(UGeckoInstruction inst, const GekkoOPInfo* opinfo)
+{
+  return (opinfo->flags & FL_ENDBLOCK) &&
+         (!IsMtspr(inst) || GetSPRIndex(inst) == SPR_MMCR0 || GetSPRIndex(inst) == SPR_MMCR1);
+}
+
 static bool InstructionCanEndBlock(const CodeOp& op)
 {
-  return (op.opinfo->flags & FL_ENDBLOCK) &&
-         (!IsMtspr(op.inst) || GetSPRIndex(op.inst) == SPR_MMCR0 ||
-          GetSPRIndex(op.inst) == SPR_MMCR1);
+  return InstructionCanEndBlock(op.inst, op.opinfo);
 }
 
 bool PPCAnalyzer::CanSwapAdjacentOps(const CodeOp& a, const CodeOp& b) const
@@ -814,6 +833,30 @@ bool PPCAnalyzer::IsBusyWaitLoop(CodeBlock* block, CodeOp* code, size_t instruct
   return false;
 }
 
+void InstructionReader::Clear()
+{
+  for (Line& line : m_lines)
+    line.address = NO_LINE;
+}
+
+PowerPC::TryReadInstResult InstructionReader::Read(u32 address)
+{
+  const u32 line_address = address & ~(LINE_SIZE - 1);
+  Line& line = m_lines[(address / LINE_SIZE) % m_lines.size()];
+  if (line.address != line_address)
+  {
+    line.first =
+        Core::System::GetInstance().GetMMU().TryReadInstructionLine(address, line.instructions);
+    line.address = line_address;
+  }
+
+  PowerPC::TryReadInstResult result = line.first;
+  const u32 offset = address & (LINE_SIZE - 1);
+  result.physical_address += offset;
+  result.hex = line.instructions[offset / sizeof(u32)];
+  return result;
+}
+
 static bool CanCauseGatherPipeInterruptCheck(const CodeOp& op)
 {
   // eieio
@@ -824,8 +867,199 @@ static bool CanCauseGatherPipeInterruptCheck(const CodeOp& op)
          op.opinfo->type == OpType::StorePS;
 }
 
-u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
-                         std::size_t block_size) const
+PPCAnalyzer::ShortSkip PPCAnalyzer::FindShortSkip(const CodeOp& branch, u32 block_start) const
+{
+  const UGeckoInstruction inst = branch.inst;
+  if (!m_can_run_conditionally || inst.OPCD != 16 || inst.LK ||
+      (inst.BO & BO_DONT_DECREMENT_FLAG) == 0 || (inst.BO & BO_DONT_CHECK_CONDITION) != 0)
+  {
+    return {};
+  }
+
+  // Goes on from the address as long as the instructions can run conditionally.
+  UGeckoInstruction last;
+  const auto find_end = [&](u32 address, u32 end) {
+    for (; address != end; address += 4)
+    {
+      const auto result = m_reader.Read(address);
+      last = result.hex;
+      if (!result.valid || !m_can_run_conditionally(last) || address == block_start ||
+          HLE::GetHookByAddress(address) != 0)
+      {
+        break;
+      }
+    }
+    return address;
+  };
+
+  const u32 start = branch.address + 4;
+  const u32 target = branch.branchTo;
+  if (target <= start || target > start + (MAX_SKIPPED_INSTRUCTIONS + 1) * 4)
+    return {};
+  const u8 count = static_cast<u8>((target - start) / 4);
+  const u32 end = find_end(start, target);
+  if (end == target)
+    return count <= MAX_SKIPPED_INSTRUCTIONS ? ShortSkip{count, 0} : ShortSkip{};
+
+  // The jump over the else part has to be the last one.
+  if (end != target - 4 || end == block_start || last.OPCD != 18 || last.LK || last.AA ||
+      HLE::GetHookByAddress(end) != 0)
+  {
+    return {};
+  }
+  const u32 else_end = end + SignExt26(last.LI << 2);
+  if (else_end <= target || else_end > target + MAX_SKIPPED_INSTRUCTIONS * 4 ||
+      find_end(target, else_end) != else_end)
+  {
+    return {};
+  }
+  return {count, static_cast<u8>((else_end - target) / 4)};
+}
+
+// Most blocks aren't in short loops. This finds out quickly: somewhere, a loop has to jump back
+// over its start, or to it.
+bool PPCAnalyzer::CanBeInLoop(u32 start) const
+{
+  for (size_t i = 0; i < MAX_LOOP_INSTRUCTIONS; ++i)
+  {
+    const u32 address = start + u32(i * sizeof(UGeckoInstruction));
+    const auto result = m_reader.Read(address);
+    if (!result.valid)
+      break;
+    const UGeckoInstruction inst = result.hex;
+    if ((inst.OPCD != 16 && inst.OPCD != 18) || inst.LK)
+      continue;
+    const u32 offset = inst.OPCD == 18 ? SignExt26(inst.LI << 2) : SignExt16(inst.BD << 2);
+    const u32 target = offset + (inst.AA ? 0 : address);
+    if (target <= start && start - target < MAX_LOOP_INSTRUCTIONS * sizeof(UGeckoInstruction))
+      return true;
+  }
+  return false;
+}
+
+// Looks at the code that a block can get to, both sides of the branches included.
+PPCAnalyzer::LoopPath PPCAnalyzer::FindLoopPath(u32 start) const
+{
+  if (!m_finds_loops || !CanBeInLoop(start))
+    return {};
+
+  // Where an instruction goes on: the index of another one, or
+  constexpr u8 LEAVES = 0xFF;
+  constexpr u8 LOOPS = 0xFE;
+  static_assert(MAX_LOOP_INSTRUCTIONS < LOOPS);
+  struct Place
+  {
+    u32 address;
+    u8 next;
+    u8 target;  // of a branch
+    bool loops;
+  };
+  std::array<Place, MAX_LOOP_INSTRUCTIONS> places;
+  size_t count = 1;
+  places[0] = {start, LEAVES, LEAVES, false};
+
+  const auto find = [&](u32 address) {
+    if (address == start)
+      return LOOPS;
+    for (size_t i = 1; i < count; ++i)
+    {
+      if (places[i].address == address)
+        return static_cast<u8>(i);
+    }
+    if (count == places.size())
+      return LEAVES;
+    places[count] = {address, LEAVES, LEAVES, false};
+    return static_cast<u8>(count++);
+  };
+
+  // The shortest ways come first.
+  bool any_loop = false;
+  for (size_t i = 0; i < count; ++i)
+  {
+    const u32 address = places[i].address;
+    const auto result = m_reader.Read(address);
+    if (!result.valid)
+      continue;
+    const UGeckoInstruction inst = result.hex;
+    if (inst.OPCD == 18)
+    {
+      const u32 target = SignExt26(inst.LI << 2) + (inst.AA ? 0 : address);
+      if (!inst.LK)
+        places[i].target = find(target);
+      else if (IsShortFunction(target))
+        places[i].next = find(address + 4);
+    }
+    else if (inst.OPCD == 16)
+    {
+      const bool conditional =
+          (inst.BO & BO_DONT_DECREMENT_FLAG) == 0 || (inst.BO & BO_DONT_CHECK_CONDITION) == 0;
+      if (conditional)
+        places[i].next = find(address + 4);
+      if (!inst.LK)
+        places[i].target = find(SignExt16(inst.BD << 2) + (inst.AA ? 0 : address));
+    }
+    else if (!InstructionCanEndBlock(inst, PPCTables::GetOpInfo(inst, address)) ||
+             (inst.OPCD == 19 && inst.SUBOP10 == 16 &&
+              ((inst.BO & BO_DONT_DECREMENT_FLAG) == 0 ||
+               (inst.BO & BO_DONT_CHECK_CONDITION) == 0)))
+    {
+      places[i].next = find(address + 4);
+    }
+    any_loop |= places[i].next == LOOPS || places[i].target == LOOPS;
+  }
+
+  LoopPath path;
+  if (!any_loop)
+    return path;
+
+  const auto loops = [&](u8 place) {
+    return place == LOOPS || (place != LEAVES && places[place].loops);
+  };
+  for (bool changed = true; changed;)
+  {
+    changed = false;
+    for (size_t i = count; i-- > 0;)
+    {
+      if (!places[i].loops && (loops(places[i].next) || loops(places[i].target)))
+        places[i].loops = changed = true;
+    }
+  }
+  if (!places[0].loops)
+    return path;
+  for (size_t i = 0; i < count; ++i)
+  {
+    const Place& place = places[i];
+    if (!place.loops)
+      continue;
+    path.addresses.push_back(place.address);
+    if (!loops(place.next) && place.target != LOOPS)
+      path.followed.push_back(place.address);
+  }
+  return path;
+}
+
+// Whether the function just runs through and returns after a few instructions.
+bool PPCAnalyzer::IsShortFunction(u32 address) const
+{
+  for (u32 i = 0; i < SHORT_FUNCTION_INSTRUCTIONS; ++i, address += 4)
+  {
+    const auto result = m_reader.Read(address);
+    if (!result.valid)
+      return false;
+    const UGeckoInstruction inst = result.hex;
+    if (inst.hex == 0x4E800020)  // blr
+      return true;
+    // Another branch, something else that ends blocks, or a new return address.
+    if ((PPCTables::GetOpInfo(inst, address)->flags & FL_ENDBLOCK) != 0 &&
+        (!IsMtspr(inst) || GetSPRIndex(inst) == SPR_LR))
+    {
+      return false;
+    }
+  }
+  return false;
+}
+
+void PPCAnalyzer::BeginBlock(u32 address, CodeBlock* block) const
 {
   // Clear block stats
   *block->m_stats = {};
@@ -843,171 +1077,29 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
   block->m_num_instructions = 0;
   block->m_gqr_used = BitSet8(0);
   block->m_physical_addresses.clear();
+  m_reader.Clear();
+}
 
-  CodeOp* const code = buffer->data();
+void PPCAnalyzer::AddInstruction(CodeBlock* block, CodeOp* op, u32 address,
+                                 UGeckoInstruction inst) const
+{
+  *op = {};
+  op->opinfo = PPCTables::GetOpInfo(inst, address);
+  op->address = address;
+  op->inst = inst;
+  block->m_stats->numCycles += op->opinfo->num_cycles;
+  SetInstructionStats(block, op, op->opinfo);
+}
 
-  bool found_exit = false;
-  bool found_call = false;
-  size_t caller = 0;
-  u32 numFollows = 0;
-  u32 num_inst = 0;
-
-  const bool enable_follow = m_enable_branch_following;
-
-  auto& system = Core::System::GetInstance();
-  auto& mmu = system.GetMMU();
-  for (std::size_t i = 0; i < block_size; ++i)
-  {
-    auto result = mmu.TryReadInstruction(address);
-    if (!result.valid)
-    {
-      if (i == 0)
-        block->m_memory_exception = true;
-      break;
-    }
-
-    num_inst++;
-
-    const UGeckoInstruction inst = result.hex;
-    const GekkoOPInfo* opinfo = PPCTables::GetOpInfo(inst, address);
-    code[i] = {};
-    code[i].opinfo = opinfo;
-    code[i].address = address;
-    code[i].inst = inst;
-    code[i].skip = false;
-    block->m_stats->numCycles += opinfo->num_cycles;
-    block->m_physical_addresses.insert(result.physical_address,
-                                       result.physical_address + sizeof(UGeckoInstruction));
-
-    SetInstructionStats(block, &code[i], opinfo);
-
-    bool follow = false;
-
-    bool conditional_continue = false;
-
-    // TODO: Find the optimal value for BRANCH_FOLLOWING_THRESHOLD.
-    //       If it is small, the performance will be down.
-    //       If it is big, the size of generated code will be big and
-    //       cache clearning will happen many times.
-    if (enable_follow && HasOption(OPTION_BRANCH_FOLLOW))
-    {
-      if (inst.OPCD == 18 && block_size > 1)
-      {
-        // Always follow BX instructions.
-        follow = true;
-        if (inst.LK)
-        {
-          found_call = true;
-          caller = i;
-        }
-      }
-      else if (inst.OPCD == 16 && (inst.BO & BO_DONT_DECREMENT_FLAG) &&
-               (inst.BO & BO_DONT_CHECK_CONDITION) && block_size > 1)
-      {
-        // Always follow unconditional BCX instructions, but they are very rare.
-        follow = true;
-        if (inst.LK)
-        {
-          found_call = true;
-          caller = i;
-        }
-      }
-      else if (inst.OPCD == 19 && inst.SUBOP10 == 16 && !inst.LK && found_call)
-      {
-        code[i].branchTo = code[caller].address + 4;
-        if ((inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION) &&
-            numFollows < BRANCH_FOLLOWING_THRESHOLD)
-        {
-          // bclrx with unconditional branch = return
-          // Follow it if we can propagate the LR value of the last CALL instruction.
-          // Through it would be easy to track the upper level of call/return,
-          // we can't guarantee the LR value. The PPC ABI forces all functions to push
-          // the LR value on the stack as there are no spare registers. So we'd need
-          // to check all store instructions to not alias with the stack.
-          follow = true;
-          found_call = false;
-          code[i].skip = true;
-
-          // Skip the RET, so also don't generate the stack entry for the BLR optimization.
-          code[caller].skipLRStack = true;
-        }
-      }
-      else if (IsMtspr(inst) && GetSPRIndex(inst) == SPR_LR)
-      {
-        // LR has been overwritten, so we give up on following the return address.
-        found_call = false;
-      }
-    }
-
-    if (HasOption(OPTION_CONDITIONAL_CONTINUE))
-    {
-      if (inst.OPCD == 16 &&
-          ((inst.BO & BO_DONT_DECREMENT_FLAG) == 0 || (inst.BO & BO_DONT_CHECK_CONDITION) == 0))
-      {
-        // bcx with conditional branch
-        conditional_continue = true;
-      }
-      else if (inst.OPCD == 19 && inst.SUBOP10 == 16 &&
-               ((inst.BO & BO_DONT_DECREMENT_FLAG) == 0 ||
-                (inst.BO & BO_DONT_CHECK_CONDITION) == 0))
-      {
-        // bclrx with conditional branch
-        conditional_continue = true;
-      }
-      else if (inst.OPCD == 3 || (inst.OPCD == 31 && inst.SUBOP10 == 4))
-      {
-        // tw/twi tests and raises an exception
-        conditional_continue = true;
-      }
-      else if (inst.OPCD == 19 && inst.SUBOP10 == 528 && (inst.BO_2 & BO_DONT_CHECK_CONDITION) == 0)
-      {
-        // Rare bcctrx with conditional branch
-        // Seen in NES games
-        conditional_continue = true;
-      }
-    }
-
-    if (code[i].branchTo == block->m_address && IsBusyWaitLoop(block, code, i))
-      code[i].branchAction = BranchAction::IdleLoop;
-
-    if (follow && code[i].branchAction != BranchAction::IdleLoop &&
-        numFollows < BRANCH_FOLLOWING_THRESHOLD)
-    {
-      // Follow the unconditional branch.
-      code[i].branchAction = BranchAction::Follow;
-      numFollows++;
-      address = code[i].branchTo;
-    }
-    else
-    {
-      // Just pick the next instruction
-      address += 4;
-      if (!conditional_continue && InstructionCanEndBlock(code[i]))  // right now we stop early
-      {
-        found_exit = true;
-        break;
-      }
-      if (conditional_continue)
-      {
-        // If we skip any conditional branch, we can't guarantee to get the matching CALL/RET pair.
-        // So we stop inlining the RET here and let the BLR optimization handle this case.
-        found_call = false;
-      }
-    }
-  }
-
-  block->m_num_instructions = num_inst;
+// Everything about the block's instructions that depends on those before and after them.
+void PPCAnalyzer::FinishBlock(CodeBlock* block, CodeOp* code, u32 instructions) const
+{
+  block->m_num_instructions = instructions;
 
   if (block->m_num_instructions > 1)
     ReorderInstructions(block->m_num_instructions, code);
 
-  if ((!found_exit && num_inst > 0) || block_size == 1)
-  {
-    // We couldn't find an exit
-    block->m_broken = true;
-  }
-
-  auto& power_pc = system.GetPowerPC();
+  auto& power_pc = Core::System::GetInstance().GetPowerPC();
   auto& ppc_symbol_db = power_pc.GetSymbolDB();
   // Scan for flag dependencies; assume the next block (or any branch that can leave the block)
   // wants flags, to be safe.
@@ -1189,6 +1281,658 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
   block->m_gqr_used = gqrUsed;
   block->m_gqr_modified = gqrModified;
   block->m_gpr_inputs = gprWillBeRead;
+}
+
+namespace
+{
+// Collects the memory that a block's instructions are in. Consecutive ones are added at once.
+class PhysicalRun
+{
+public:
+  explicit PhysicalRun(CodeBlock* block) : m_block(block) {}
+  void Add(u32 address)
+  {
+    if (address != m_end)
+    {
+      Finish();
+      m_start = address;
+    }
+    m_end = address + sizeof(UGeckoInstruction);
+  }
+  void Finish()
+  {
+    if (m_start != m_end)
+      m_block->m_physical_addresses.insert(m_start, m_end);
+  }
+
+private:
+  CodeBlock* m_block;
+  u32 m_start = 0;
+  u32 m_end = 0;
+};
+
+// Where a block can end at the latest if this instruction is to be the first one that's not in it:
+// short skips stay in one piece.
+const CodeOp* FindStartOfPiece(const CodeOp* code, const CodeOp* start)
+{
+  for (const CodeOp* op = start; op != code;)
+  {
+    --op;
+    if (op + op->skipCount >= start)
+      start = op;
+  }
+  return start;
+}
+}  // namespace
+
+u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+                         std::size_t block_size) const
+{
+  BeginBlock(address, block);
+
+  CodeOp* const code = buffer->data();
+
+  bool found_exit = false;
+  bool found_call = false;
+  size_t caller = 0;
+  u32 numFollows = 0;
+  u32 num_inst = 0;
+
+  const bool enable_follow = m_enable_branch_following;
+  const u32 follow_limit =
+      m_join_threshold != 0 ? std::numeric_limits<u32>::max() : BRANCH_FOLLOWING_THRESHOLD;
+
+  // Targets of the block's forward branches, where the other path joins again.
+  Common::SmallVector<u32, MAX_JOINS> joins;
+  const LoopPath loop = m_join_threshold != 0 ? FindLoopPath(address) : LoopPath{};
+
+  PhysicalRun physical_run(block);
+
+  // The jump to the end of the else part, and the end, of the short skip that was found last.
+  size_t skip_else = 0;
+  size_t skip_end = 0;
+
+  for (std::size_t i = 0; i < block_size; ++i)
+  {
+    if (m_join_threshold != 0 && i >= std::max<size_t>(skip_end, 1))
+    {
+      if (std::ranges::contains(loop.addresses, address))
+      {
+        // Once around.
+        if (address == block->m_address)
+          break;
+      }
+      else if (i >= m_join_threshold && std::ranges::contains(joins, address))
+      {
+        break;
+      }
+    }
+
+    const auto result = m_reader.Read(address);
+    if (!result.valid)
+    {
+      if (i == 0)
+        block->m_memory_exception = true;
+      break;
+    }
+
+    num_inst++;
+
+    const UGeckoInstruction inst = result.hex;
+    AddInstruction(block, &code[i], address, inst);
+    physical_run.Add(result.physical_address);
+
+    if (i != 0 && i == skip_else)
+    {
+      code[i].branchAction = BranchAction::SkipElse;
+      code[i].skipCount = static_cast<u8>(skip_end - skip_else - 1);
+      address += 4;
+      continue;
+    }
+
+    bool follow = false;
+
+    bool conditional_continue = false;
+
+    // (If the target is in the block already, that's another loop.)
+    const bool follow_loop =
+        std::ranges::contains(loop.followed, address) &&
+        std::none_of(code, code + i + 1, [target = code[i].branchTo](const CodeOp& op) {
+          return op.address == target;
+        });
+
+    // TODO: Find the optimal value for BRANCH_FOLLOWING_THRESHOLD.
+    //       If it is small, the performance will be down.
+    //       If it is big, the size of generated code will be big and
+    //       cache clearning will happen many times.
+    if (enable_follow && HasOption(OPTION_BRANCH_FOLLOW))
+    {
+      if (inst.OPCD == 18 && block_size > 1)
+      {
+        // Always follow BX instructions.
+        follow = true;
+        if (m_join_threshold != 0)
+        {
+          follow = inst.LK ? i < MAX_BLOCK_WITH_CALLS && IsShortFunction(code[i].branchTo) :
+                             follow_loop || (i < m_join_threshold && code[i].branchTo > address);
+        }
+        if (inst.LK)
+        {
+          found_call = true;
+          caller = i;
+        }
+      }
+      else if (inst.OPCD == 16 && (inst.BO & BO_DONT_DECREMENT_FLAG) &&
+               (inst.BO & BO_DONT_CHECK_CONDITION) && block_size > 1)
+      {
+        // Always follow unconditional BCX instructions, but they are very rare.
+        follow = true;
+        if (inst.LK)
+        {
+          found_call = true;
+          caller = i;
+        }
+      }
+      else if (inst.OPCD == 19 && inst.SUBOP10 == 16 && !inst.LK && found_call)
+      {
+        code[i].branchTo = code[caller].address + 4;
+        if ((inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION) &&
+            numFollows < follow_limit)
+        {
+          // bclrx with unconditional branch = return
+          // Follow it if we can propagate the LR value of the last CALL instruction.
+          // Through it would be easy to track the upper level of call/return,
+          // we can't guarantee the LR value. The PPC ABI forces all functions to push
+          // the LR value on the stack as there are no spare registers. So we'd need
+          // to check all store instructions to not alias with the stack.
+          follow = true;
+          found_call = false;
+          code[i].skip = true;
+
+          // Skip the RET, so also don't generate the stack entry for the BLR optimization.
+          code[caller].skipLRStack = true;
+        }
+      }
+      else if (IsMtspr(inst) && GetSPRIndex(inst) == SPR_LR)
+      {
+        // LR has been overwritten, so we give up on following the return address.
+        found_call = false;
+      }
+    }
+
+    if (HasOption(OPTION_CONDITIONAL_CONTINUE))
+    {
+      if (inst.OPCD == 16 &&
+          ((inst.BO & BO_DONT_DECREMENT_FLAG) == 0 || (inst.BO & BO_DONT_CHECK_CONDITION) == 0))
+      {
+        // bcx with conditional branch
+        const ShortSkip skip = FindShortSkip(code[i], block->m_address);
+        if (skip.count != 0 && i + skip.count + skip.else_count < block_size)
+        {
+          code[i].branchAction = BranchAction::Skip;
+          code[i].skipCount = skip.count;
+          skip_else = skip.else_count != 0 ? i + skip.count : 0;
+          skip_end = i + 1 + skip.count + skip.else_count;
+          address += 4;
+          continue;
+        }
+        conditional_continue = true;
+        // (Leaving the block on two conditions at once isn't worth it.)
+        if (follow_loop &&
+            ((inst.BO & BO_DONT_DECREMENT_FLAG) != 0 || (inst.BO & BO_DONT_CHECK_CONDITION) != 0))
+        {
+          code[i].branchAction = BranchAction::FollowConditional;
+          address = code[i].branchTo;
+          found_call = false;
+          continue;
+        }
+      }
+      else if (inst.OPCD == 19 && inst.SUBOP10 == 16 &&
+               ((inst.BO & BO_DONT_DECREMENT_FLAG) == 0 ||
+                (inst.BO & BO_DONT_CHECK_CONDITION) == 0))
+      {
+        // bclrx with conditional branch
+        conditional_continue = true;
+      }
+      else if (inst.OPCD == 3 || (inst.OPCD == 31 && inst.SUBOP10 == 4))
+      {
+        // tw/twi tests and raises an exception
+        conditional_continue = true;
+      }
+      else if (inst.OPCD == 19 && inst.SUBOP10 == 528 && (inst.BO_2 & BO_DONT_CHECK_CONDITION) == 0)
+      {
+        // Rare bcctrx with conditional branch
+        // Seen in NES games
+        conditional_continue = true;
+      }
+    }
+
+    if (code[i].branchTo == block->m_address && IsBusyWaitLoop(block, code, i))
+      code[i].branchAction = BranchAction::IdleLoop;
+
+    if (m_join_threshold != 0 && !inst.LK && (inst.OPCD == 16 || inst.OPCD == 18))
+    {
+      const u32 target = code[i].branchTo;
+      if (target > address)
+      {
+        if (inst.OPCD == 16 && joins.size() < MAX_JOINS)
+          joins.push_back(target);
+      }
+      else if (target != block->m_address && i > MIN_BLOCK_BEFORE_LOOP)
+      {
+        // A loop. If its start is in the block, it gets a block of its own, and this one ends
+        // there.
+        const CodeOp* start =
+            std::find_if(code + MIN_BLOCK_BEFORE_LOOP, code + i,
+                         [target](const CodeOp& op) { return op.address == target; });
+        if (start != code + i)
+          start = FindStartOfPiece(code, start);
+        if (start != code && start != code + i)
+        {
+          for (const CodeOp* op = start; op <= code + i; ++op)
+            block->m_stats->numCycles -= op->opinfo->num_cycles;
+          num_inst = static_cast<u32>(start - code);
+          address = start->address;
+          break;
+        }
+      }
+    }
+
+    if (follow && code[i].branchAction != BranchAction::IdleLoop && numFollows < follow_limit)
+    {
+      // Follow the unconditional branch.
+      code[i].branchAction = BranchAction::Follow;
+      numFollows++;
+      address = code[i].branchTo;
+    }
+    else
+    {
+      // Just pick the next instruction
+      address += 4;
+      if (!conditional_continue && InstructionCanEndBlock(code[i]))  // right now we stop early
+      {
+        found_exit = true;
+        break;
+      }
+      if (conditional_continue)
+      {
+        // If we skip any conditional branch, we can't guarantee to get the matching CALL/RET pair.
+        // So we stop inlining the RET here and let the BLR optimization handle this case.
+        found_call = false;
+      }
+    }
+  }
+
+  physical_run.Finish();
+  FinishBlock(block, code, num_inst);
+
+  if ((!found_exit && num_inst > 0) || block_size == 1)
+  {
+    // We couldn't find an exit
+    block->m_broken = true;
+  }
+  return address;
+}
+
+// --- The usual path ---
+
+void ReturnTracker::Call(u32 return_address)
+{
+  if (m_count == m_addresses.size())
+    m_is_lost = true;
+  else
+    m_addresses[m_count++] = return_address;
+}
+
+std::optional<u32> ReturnTracker::Return()
+{
+  if (m_count == 0)
+    return std::nullopt;
+  return m_addresses[--m_count];
+}
+
+void ReturnTracker::Update(UGeckoInstruction inst, u32 written_gprs)
+{
+  const bool sets_lr =
+      inst.OPCD == 16 || inst.OPCD == 18 ? inst.LK != 0 : inst.OPCD == 19 && inst.LK_3 != 0;
+  if (sets_lr)
+  {
+    m_is_lost = true;
+    return;
+  }
+  if (IsMtspr(inst) && GetSPRIndex(inst) == SPR_LR)
+  {
+    // mtlr at the end of a function: the return address comes from the stack. If it's something
+    // else, this is about to be a jump.
+    if (((m_saved_addresses >> inst.RS) & 1) == 0)
+      m_is_lost = true;
+    return;
+  }
+  m_saved_addresses &= ~written_gprs;
+  const bool is_mflr = inst.OPCD == 31 && inst.SUBOP10 == 339 && GetSPRIndex(inst) == SPR_LR;
+  const bool is_from_stack =
+      inst.OPCD == 32 && (inst.RA == 1 || (inst.RA == 11 && inst.RD == 0));  // lwz
+  if (is_mflr || is_from_stack)
+    m_saved_addresses |= 1U << inst.RD;
+}
+
+namespace
+{
+bool DecrementsCounter(UGeckoInstruction inst)
+{
+  return (inst.BO & BO_DONT_DECREMENT_FLAG) == 0;
+}
+
+bool ChecksCondition(UGeckoInstruction inst)
+{
+  return (inst.BO & BO_DONT_CHECK_CONDITION) == 0;
+}
+
+// Of a bc or bclr.
+bool IsAlwaysTaken(UGeckoInstruction inst)
+{
+  return !DecrementsCounter(inst) && !ChecksCondition(inst);
+}
+
+bool IsReturn(UGeckoInstruction inst)
+{
+  return inst.OPCD == 19 && inst.SUBOP10 == 16 && !inst.LK_3;
+}
+
+bool IsTrap(UGeckoInstruction inst)
+{
+  return inst.OPCD == 3 || (inst.OPCD == 31 && inst.SUBOP10 == 4);  // twi, tw
+}
+
+u32 GetWrittenGPRs(UGeckoInstruction inst, const GekkoOPInfo* opinfo)
+{
+  u32 written = 0;
+  if ((opinfo->flags & FL_OUT_A) != 0)
+    written |= 1U << inst.RA;
+  if ((opinfo->flags & FL_OUT_D) != 0)
+    written |= 1U << inst.RD;
+  if (inst.OPCD == 46)  // lmw
+    written |= ~0U << inst.RD;
+  return written;
+}
+
+// Something else than a branch, on the way of the path.
+void UpdateReturns(ReturnTracker* returns, const PPCAnalyzer::PathRules& rules,
+                   UGeckoInstruction inst, const GekkoOPInfo* opinfo)
+{
+  if (!rules.trusts_returns && IsMtspr(inst) && GetSPRIndex(inst) == SPR_LR)
+    returns->SetLost();
+  returns->Update(inst, GetWrittenGPRs(inst, opinfo));
+}
+}  // namespace
+
+// Goes along the path without making a block of it. max_depth: how many calls inside of each other
+// may be followed.
+PPCAnalyzer::UsualPath PPCAnalyzer::FindUsualPath(u32 start, u32 max_instructions,
+                                                  const PathRules& rules,
+                                                  std::size_t max_depth) const
+{
+  UsualPath path;
+  Common::SmallVector<u32, MAX_USUAL_PATH> addresses;
+  ReturnTracker returns;
+  u32 address = start;
+  while (path.instructions < max_instructions)
+  {
+    if (std::ranges::contains(addresses, address))
+    {
+      if (address == start)
+        path.end = UsualPath::End::Loops;
+      return path;
+    }
+    addresses.push_back(address);
+    ++path.instructions;
+
+    const auto result = m_reader.Read(address);
+    if (!result.valid || HLE::GetHookByAddress(address) != 0)
+      return path;
+    const UGeckoInstruction inst = result.hex;
+    const GekkoOPInfo* const opinfo = PPCTables::GetOpInfo(inst, address);
+    const u32 next = address + 4;
+    if (inst.OPCD == 18)
+    {
+      const u32 target = EvaluateBranchTarget(inst, address);
+      if (!inst.LK)
+      {
+        address = target;
+        continue;
+      }
+      if (target == next)  // no call: this only gets the address, into LR
+        return path;
+      const std::optional<u32> function =
+          GetCallLength(target, address, max_instructions - path.instructions, rules, max_depth);
+      if (!function)
+        return path;
+      path.instructions += *function;
+    }
+    else if ((inst.OPCD == 16 && !inst.LK) || IsReturn(inst))
+    {
+      const std::optional<BranchHistory::Guess> guess = rules.history.Find(address);
+      if (IsAlwaysTaken(inst) || (guess && guess->next != next))
+      {
+        if (inst.OPCD == 16)
+        {
+          address = EvaluateBranchTarget(inst, address);
+          continue;
+        }
+        if (!returns.IsLost())
+          path.end = UsualPath::End::Returns;
+        return path;
+      }
+    }
+    else if (inst.OPCD == 16 || (InstructionCanEndBlock(inst, opinfo) && !IsTrap(inst)))
+    {
+      return path;
+    }
+    else
+    {
+      UpdateReturns(&returns, rules, inst, opinfo);
+    }
+    address = next;
+  }
+  return path;
+}
+
+// How many instructions a call adds to a block, if it's to be followed: either the function is
+// short, or hardly anything else calls it, so that the program needs no other copy of it.
+std::optional<u32> PPCAnalyzer::GetCallLength(u32 function, u32 caller, u32 max_instructions,
+                                              const PathRules& rules, std::size_t max_depth) const
+{
+  if (max_depth == 0)
+    return std::nullopt;
+  if (!rules.history.IsUsualCaller(function, caller))
+    max_instructions = std::min(max_instructions, MAX_COPIED_FUNCTION);
+  const UsualPath path = FindUsualPath(function, max_instructions, rules, max_depth - 1);
+  if (path.end != UsualPath::End::Returns)
+    return std::nullopt;
+  return path.instructions;
+}
+
+u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buffer,
+                                  const PathRules& rules) const
+{
+  BeginBlock(address, block);
+
+  CodeOp* const code = buffer->data();
+  u32 count = 0;
+  bool found_exit = false;
+  ReturnTracker returns;
+  PhysicalRun physical_run(block);
+  // The jump to the end of the else part, and the end, of the short skip that was found last.
+  u32 skip_else = 0;
+  u32 skip_end = 0;
+  // Which of the calls each instruction belongs to (0: none), and those that haven't returned yet.
+  Common::SmallVector<u8, MAX_USUAL_PATH + 2 * MAX_SKIPPED_INSTRUCTIONS + 1> call_of;
+  std::array<u8, ReturnTracker::MAX_DEPTH + 1> calls{};
+  u8 last_call = 0;
+
+  // Short loops can be found without a history.
+  const LoopPath loop = FindLoopPath(address);
+  const bool goes_around =
+      !loop.addresses.empty() ||
+      FindUsualPath(address, MAX_USUAL_PATH, rules, ReturnTracker::MAX_DEPTH).end ==
+          UsualPath::End::Loops;
+  // Where another path that isn't rare may join. That ends the block, unless it goes around.
+  Common::SmallVector<u32, MAX_JOINS> joins;
+
+  while (!found_exit && (count < MAX_USUAL_PATH || count < skip_end))
+  {
+    const u8 call = calls[returns.GetDepth()];
+    if (count != 0 && count >= skip_end)
+    {
+      if (address == block->m_address && call == 0)
+        break;
+      if (!goes_around && count >= m_join_threshold &&
+          (std::ranges::contains(joins, address) ||
+           (call == 0 && rules.other_starts.contains(address))))
+      {
+        break;
+      }
+      // Another loop gets a block of its own. This one ends there, if that's worth a block.
+      const CodeOp* start = std::find_if(code, code + count, [&](const CodeOp& op) {
+        return op.address == address && call_of[&op - code] == call;
+      });
+      if (start != code + count)
+      {
+        start = FindStartOfPiece(code, start);
+        if (start >= code + MIN_BLOCK_BEFORE_LOOP)
+        {
+          for (const CodeOp* op = start; op != code + count; ++op)
+            block->m_stats->numCycles -= op->opinfo->num_cycles;
+          count = static_cast<u32>(start - code);
+          address = start->address;
+        }
+        break;
+      }
+    }
+
+    const auto result = m_reader.Read(address);
+    if (!result.valid)
+    {
+      if (count == 0)
+        block->m_memory_exception = true;
+      break;
+    }
+    const u32 index = count++;
+    call_of.push_back(call);
+    CodeOp& op = code[index];
+    const UGeckoInstruction inst = result.hex;
+    AddInstruction(block, &op, address, inst);
+    physical_run.Add(result.physical_address);
+
+    const u32 next = address + 4;
+    if (index != 0 && index == skip_else)
+    {
+      op.branchAction = BranchAction::SkipElse;
+      op.skipCount = static_cast<u8>(skip_end - skip_else - 1);
+      address = next;
+      continue;
+    }
+
+    if (inst.OPCD == 18 || (inst.OPCD == 16 && IsAlwaysTaken(inst)))
+    {
+      // Code that wants to know its own address "calls" the next instruction. Nothing returns
+      // there.
+      const bool is_call = inst.LK && op.branchTo != next;
+      const bool is_followed =
+          is_call ? count < MAX_USUAL_PATH &&
+                        GetCallLength(op.branchTo, address, MAX_USUAL_PATH - count, rules,
+                                      ReturnTracker::MAX_DEPTH - returns.GetDepth()) :
+                    op.branchTo != block->m_address;
+      if (is_followed)
+      {
+        op.branchAction = BranchAction::Follow;
+        if (is_call)
+        {
+          returns.Call(next);
+          calls[returns.GetDepth()] = ++last_call;
+        }
+        else
+        {
+          returns.Update(inst, 0);
+        }
+        address = op.branchTo;
+        continue;
+      }
+      if (op.branchTo == block->m_address && IsBusyWaitLoop(block, code, index))
+        op.branchAction = BranchAction::IdleLoop;
+      found_exit = true;
+    }
+    else if (inst.OPCD == 16 && !inst.LK)
+    {
+      const std::optional<BranchHistory::Guess> guess = rules.history.Find(address);
+      const bool is_sure = guess && guess->is_sure;
+      const bool is_taken =
+          guess ? guess->next != next : std::ranges::contains(loop.followed, address);
+      const ShortSkip skip = FindShortSkip(op, block->m_address);
+      // Leaving out a few instructions that hardly ever run is worth an exit.
+      const u32 skipped = is_taken ? skip.count : skip.else_count;
+      if (skip.count != 0 && !(is_sure && skipped > MAX_RARE_INSTRUCTIONS))
+      {
+        op.branchAction = BranchAction::Skip;
+        op.skipCount = skip.count;
+        skip_else = skip.else_count != 0 ? index + skip.count : 0;
+        skip_end = index + 1 + skip.count + skip.else_count;
+      }
+      else if (op.branchTo == block->m_address)
+      {
+        // The JIT goes around from here. The block goes on where that ends.
+        if (IsBusyWaitLoop(block, code, index))
+          op.branchAction = BranchAction::IdleLoop;
+      }
+      else
+      {
+        if (!is_sure && op.branchTo > address && joins.size() < MAX_JOINS)
+          joins.push_back(op.branchTo);
+        // (Leaving the block on two conditions at once isn't worth it.)
+        if (is_taken && !(DecrementsCounter(inst) && ChecksCondition(inst)))
+        {
+          op.branchAction = BranchAction::FollowConditional;
+          address = op.branchTo;
+          continue;
+        }
+      }
+    }
+    else if (IsReturn(inst))
+    {
+      const bool is_always = IsAlwaysTaken(inst);
+      const std::optional<BranchHistory::Guess> guess = rules.history.Find(address);
+      const bool is_taken = is_always || (guess && guess->next != next);
+      if (is_taken && returns.GetDepth() != 0 && !returns.IsLost() &&
+          !(DecrementsCounter(inst) && ChecksCondition(inst)))
+      {
+        op.branchTo = *returns.Return();
+        op.branchAction = is_always ? BranchAction::Follow : BranchAction::FollowConditional;
+        op.skip = is_always;
+        address = op.branchTo;
+        continue;
+      }
+      if (is_always)
+      {
+        found_exit = true;
+      }
+      else if (is_taken && guess->is_sure)
+      {
+        // What comes next hardly ever runs.
+        address = next;
+        break;
+      }
+    }
+    else
+    {
+      UpdateReturns(&returns, rules, inst, op.opinfo);
+      found_exit = InstructionCanEndBlock(op) && !IsTrap(inst);
+    }
+    address = next;
+  }
+
+  physical_run.Finish();
+  FinishBlock(block, code, count);
+  block->m_broken = !found_exit && count != 0;
   return address;
 }
 

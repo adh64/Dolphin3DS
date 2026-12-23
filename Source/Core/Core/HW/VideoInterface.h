@@ -375,6 +375,15 @@ public:
   // Update and draw framebuffer
   void Update(u64 ticks);
 
+  // Update() only has something to do at a few half-lines of every field. To be called after it.
+  // Returns how many ticks it takes from the half-line that it was called for until the next one
+  // that it has to be called for.
+  u32 PlanNextUpdate(u64 ticks);
+
+  // Makes Update() be called for the next half-line, whatever was planned. Needed whenever something
+  // changes that decides at which half-lines it has something to do.
+  void DiscardPlannedUpdate();
+
   // UpdateInterrupts: check if we have to generate a new VI Interrupt
   void UpdateInterrupts();
 
@@ -414,6 +423,10 @@ private:
   void RefreshConfig();
   void UpdateRefreshRate();
 
+  u32 GetHalfLinesUntilNextEvent() const;
+  void SkipHalfLines(u32 count);
+  void CatchUp();
+
   // Registers listed in order:
   UVIVerticalTimingRegister m_vertical_timing_register;
   UVIDisplayControlRegister m_display_control_register;
@@ -447,6 +460,12 @@ private:
   u64 m_ticks_last_line_start = 0;  // number of ticks when the current full scanline started
   u32 m_half_line_count = 0;        // number of halflines that have occurred for this full frame
   u32 m_half_line_of_next_si_poll = 0;  // halfline when next SI poll results should be available
+
+  // Half-lines at which nothing happens don't get counted before the next one at which something
+  // does, or before somebody wants to know.
+  u32 m_half_lines_to_skip = 0;   // number of halflines that are left out before the next update
+  u64 m_ticks_last_half_line = 0;  // number of ticks when the last counted halfline started
+  u32 m_ticks_per_half_line = 0;  // how long halflines are until the next update
 
   // below indexes are 0-based
   u32 m_even_field_first_hl = 0;  // index first halfline of the even field

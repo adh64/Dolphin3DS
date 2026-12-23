@@ -12,6 +12,9 @@
 #include "Core/System.h"
 
 #include "VideoBackends/Software/NativeVertexFormat.h"
+#ifdef __3DS__
+#include "VideoBackends/Software/CTRGPU.h"
+#endif
 #include "VideoBackends/Software/Rasterizer.h"
 #include "VideoBackends/Software/Tev.h"
 #include "VideoBackends/Software/TransformUnit.h"
@@ -26,6 +29,7 @@
 #include "VideoCommon/VertexShaderManager.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/XFMemory.h"
+#include "VideoCommon/FrameSkip.h"
 
 SWVertexLoader::SWVertexLoader() = default;
 
@@ -40,6 +44,11 @@ DataReader SWVertexLoader::PrepareForAdditionalData(OpcodeDecoder::Primitive pri
 
 void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_vertex)
 {
+  // Frame skipping: no transform and no rasterization while the frame isn't shown.
+  if (FrameSkip::IsSkipping())
+    return;
+  const FrameSkip::PhaseScope phase(FrameSkip::Phase::Vertices);
+
   using OpcodeDecoder::Primitive;
   Primitive primitive_type = Primitive::GX_DRAW_QUADS;
   switch (m_current_primitive_type)
@@ -63,7 +72,15 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
     g_bounding_box->Flush();
 
   m_setup_unit.Init(primitive_type);
+#ifdef __3DS__
+  const bool gpu = SW::CTRGPU::IsActive();
+  if (gpu)
+    SW::CTRGPU::BeginBatch();
+  else
+    Rasterizer::SetTevKonstColors();
+#else
   Rasterizer::SetTevKonstColors();
+#endif
 
   for (u32 i = 0; i < m_index_generator.GetIndexLen(); i++)
   {
@@ -86,6 +103,10 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
 
     INCSTAT(g_stats.this_frame.num_vertices_loaded);
   }
+#ifdef __3DS__
+  if (gpu)
+    SW::CTRGPU::EndBatch();
+#endif
 
   INCSTAT(g_stats.this_frame.num_drawn_objects);
 }

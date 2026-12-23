@@ -1,0 +1,111 @@
+# Dolphin3DS: New Nintendo 3DS homebrew frontend (devkitARM + libctru).
+# Produces Dolphin3DS.cia (needs makerom on PATH; bannertool adds a HOME Menu banner).
+
+add_executable(dolphin-3ds
+  MbedtlsCTR.cpp
+  MemoryMode.cpp
+  MemoryMode.h
+  BottomScreen.cpp
+  BottomScreen.h
+  CpuBenchmark.cpp
+  CpuBenchmark.h
+  Fatal.cpp
+  Fatal.h
+  Frontend.h
+  GameList.cpp
+  GameList.h
+  HeapCensus.cpp
+  HeapCTR.cpp
+  Host.cpp
+  Main3DS.cpp
+  Present.cpp
+  Present.h
+  Settings.cpp
+  Settings.h
+  Storage.cpp
+  Storage.h
+  ThreadHooks.cpp
+  ThreadHooks.h
+  TraceReport.cpp
+  TraceReport.h
+)
+
+target_link_libraries(dolphin-3ds
+PRIVATE
+  core
+  uicommon
+  ctru
+)
+
+# newlib's pthread_create and libctru's threadCreate -> ThreadHooks.cpp (bigger stacks, other cores).
+# malloc and friends -> HeapCensus.cpp (lists the biggest allocations when memory runs out).
+target_link_options(dolphin-3ds PRIVATE
+  -Wl,--wrap=__syscall_thread_create,--wrap=threadCreate
+  -Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=aligned_alloc
+  -Wl,--gc-sections
+  -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/dolphin-3ds.map
+)
+
+set_target_properties(dolphin-3ds PROPERTIES OUTPUT_NAME Dolphin3DS)
+
+# Build code that isn't on the emulation hot path for size; the memory goes to emulated RAM.
+foreach(_target dolphin-3ds uicommon inputcommon discio imgui implot fmt pugixml minizip-ng
+                tinygltf mbedtls mbedx509 mbedcrypto sfml-network sfml-system enet glslang SPIRV
+                FatFs cpp-optparse spng_static)
+  if(TARGET ${_target})
+    get_target_property(_aliased ${_target} ALIASED_TARGET)
+    if(_aliased)
+      set(_target ${_aliased})
+    endif()
+    set_property(TARGET ${_target} APPEND PROPERTY COMPILE_OPTIONS -Os)
+  endif()
+endforeach()
+
+set(DOLPHIN3DS_TITLE "Dolphin3DS")
+set(DOLPHIN3DS_DESCRIPTION "GameCube/Wii emulator (Dolphin port)")
+set(DOLPHIN3DS_AUTHOR "Dolphin Emulator Project")
+set(DOLPHIN3DS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/icon.png")
+
+ctr_generate_smdh(${CMAKE_CURRENT_BINARY_DIR}/Dolphin3DS.smdh
+  NAME "${DOLPHIN3DS_TITLE}"
+  DESCRIPTION "${DOLPHIN3DS_DESCRIPTION}"
+  AUTHOR "${DOLPHIN3DS_AUTHOR}"
+  ICON "${DOLPHIN3DS_ICON}"
+)
+# The CIA's icon (makerom -icon).
+add_custom_target(dolphin-3ds-smdh ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/Dolphin3DS.smdh)
+
+# Dolphin's Data/Sys goes in the CIA's RomFS; Dolphin reads it from romfs:/Sys/, so nothing is
+# unpacked to the SD card. Staged at configure time: re-run CMake after changing Data/Sys.
+set(DOLPHIN3DS_ROMFS ${CMAKE_CURRENT_BINARY_DIR}/romfs)
+include(${CMAKE_CURRENT_SOURCE_DIR}/resources/StageRomfs.cmake)
+dolphin3ds_stage_romfs(${CMAKE_SOURCE_DIR}/Data/Sys ${DOLPHIN3DS_ROMFS})
+
+# The CIA installs as a real title whose exheader asks for the 178 MB mode. Dolphin3DS ships only
+# as a CIA: a .3dsx can't request that mode.
+find_program(MAKEROM_EXE makerom)
+find_program(BANNERTOOL_EXE bannertool)
+if(MAKEROM_EXE)
+  set(_res ${CMAKE_CURRENT_SOURCE_DIR}/resources)
+  set(_smdh ${CMAKE_CURRENT_BINARY_DIR}/Dolphin3DS.smdh)
+  set(_banner_args)
+  set(_banner_deps)
+  if(BANNERTOOL_EXE)
+    set(_bnr ${CMAKE_CURRENT_BINARY_DIR}/banner.bnr)
+    add_custom_command(OUTPUT ${_bnr}
+      COMMAND ${BANNERTOOL_EXE} makebanner -i ${_res}/banner.png -a ${_res}/banner.wav -o ${_bnr}
+      DEPENDS ${_res}/banner.png ${_res}/banner.wav)
+    set(_banner_args -banner ${_bnr})
+    set(_banner_deps ${_bnr})
+  else()
+    message(STATUS "bannertool not found: the CIA will have no HOME Menu banner")
+  endif()
+  add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/Dolphin3DS.cia
+    COMMAND ${MAKEROM_EXE} -f cia -o ${CMAKE_BINARY_DIR}/Dolphin3DS.cia -target t -exefslogo
+            -elf $<TARGET_FILE:dolphin-3ds> -rsf ${_res}/Dolphin3DS.rsf
+            -icon ${_smdh} ${_banner_args} -DAPP_ROMFS=${DOLPHIN3DS_ROMFS}
+    DEPENDS dolphin-3ds ${_smdh} ${_banner_deps} ${_res}/Dolphin3DS.rsf)
+  add_custom_target(dolphin-3ds-cia ALL DEPENDS ${CMAKE_BINARY_DIR}/Dolphin3DS.cia)
+else()
+  message(WARNING "makerom not found: only the ELF is built, and no CIA.")
+endif()

@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <utility>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 
@@ -28,6 +29,10 @@ public:
 
   // TODO: figure out correct timing for interrupts rather than defaulting to "immediately."
   void PushMail(u32 mail, bool interrupt = false, int cycles_into_future = 0);
+  // For a ucode that works beside the CPU thread (see DSPHLE::RunBesideCPU): between these two, its
+  // mails are only collected. The second one sends them.
+  void HoldMails();
+  void SendHeldMails();
   void SetHalted(bool halt);
   void DoState(PointerWrap& p);
   bool HasPending() const;
@@ -50,6 +55,14 @@ private:
   // If no pending mail exists, the last mail that was read is returned,
   // but with the top bit (0x80000000) cleared.
   u32 m_last_mail = 0;
+  struct HeldMail
+  {
+    u32 mail;
+    bool interrupt;
+    int cycles_into_future;
+  };
+  std::vector<HeldMail> m_held_mails;
+  bool m_is_holding_mails = false;
   // When halted, the DSP itself is not running, but the last mail can be read.
   bool m_halted = false;
 

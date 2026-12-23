@@ -233,7 +233,13 @@ public:
   virtual bool HandleFault(uintptr_t access_address, SContext* ctx) = 0;
   bool HandleStackFault();
 
+#ifdef __3DS__
+  // The analyzer's per-block buffer (92 bytes per instruction): 32000 took 2.9 MB of the 3DS
+  // heap. Blocks this long don't occur in practice; a longer one is just split.
+  static constexpr std::size_t code_buffer_size = 2000;
+#else
   static constexpr std::size_t code_buffer_size = 32000;
+#endif
 
   // This should probably be removed from public:
   JitOptions jo{};

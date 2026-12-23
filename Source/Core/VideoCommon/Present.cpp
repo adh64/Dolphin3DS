@@ -16,6 +16,7 @@
 #include "Present.h"
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/FrameDumper.h"
+#include "VideoCommon/FrameSkip.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/OnScreenUI.h"
 #include "VideoCommon/PostProcessing.h"
@@ -168,6 +169,12 @@ bool Presenter::FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_heigh
 void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks,
                        TimePoint presentation_time)
 {
+  // An XFB whose copy frame skipping left out still holds an older frame: keep showing the last.
+  if (FrameSkip::s_gpu_renderer.load(std::memory_order_relaxed) ||
+      FrameSkip::IsXFBStale(xfb_addr))
+    return;
+  const FrameSkip::PhaseScope phase(FrameSkip::Phase::Copies);
+
   bool is_duplicate = FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
 
   PresentInfo present_info{

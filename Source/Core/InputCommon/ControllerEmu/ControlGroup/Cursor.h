@@ -42,7 +42,12 @@ public:
 
   void SetRelativeInput(bool enabled);
 
+  // Whether the state may change while the controls stay the same.
+  bool ChangesOverTime() const;
+
 private:
+  bool IsInputRelative() const;
+
   Cursor::StateData UpdateState(Cursor::ReshapeData input);
 
   // This is used to reduce the cursor speed for relative input

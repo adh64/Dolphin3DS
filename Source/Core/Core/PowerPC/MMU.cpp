@@ -69,6 +69,9 @@ MMU::~MMU() = default;
 
 void MMU::Reset()
 {
+#ifdef __3DS__
+  m_bad_accesses = {};
+#endif
   ClearPageTable();
 }
 
@@ -237,6 +240,7 @@ T MMU::ReadFromHardware(u32 em_address)
 
   if (flag == XCheckTLBFlag::Read && (em_address & 0xF8000000) == 0x08000000)
   {
+    m_system.GetGPFifo().FastCheckGatherPipe();
     if (em_address < 0x0c000000)
     {
       return EFB_Read(em_address);
@@ -314,7 +318,11 @@ T MMU::ReadFromHardware(u32 em_address)
   // Don't show a panic alert for the specific access Game Boy Interface does.
   if (em_address != 0x10000000 || (m_ppc_state.pc >> 28) != 0)
   {
+#ifdef __3DS__
+    m_bad_accesses.Add(m_system, em_address, false);
+#else
     PanicAlertFmt("Unable to resolve read address {:x} PC {:x}", em_address, m_ppc_state.pc);
+#endif
     if (m_system.IsPauseOnPanicMode())
     {
       m_system.GetCPU().Break();
@@ -401,6 +409,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
 
   if (flag == XCheckTLBFlag::Write && (em_address & 0xF8000000) == 0x08000000)
   {
+    m_system.GetGPFifo().FastCheckGatherPipe();
     if (em_address < 0x0c000000)
     {
       EFB_Write(data, em_address);
@@ -515,7 +524,11 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
   // TODO: This interrupt is supposed to have associated cause and address registers.
   m_system.GetProcessorInterface().SetInterrupt(ProcessorInterface::INT_CAUSE_PI);
 
+#ifdef __3DS__
+  m_bad_accesses.Add(m_system, em_address, true);
+#else
   PanicAlertFmt("Unable to resolve write address {:x} PC {:x}", em_address, m_ppc_state.pc);
+#endif
   if (m_system.IsPauseOnPanicMode())
   {
     m_system.GetCPU().Break();
@@ -568,6 +581,33 @@ TryReadInstResult MMU::TryReadInstruction(u32 address)
     hex = m_ppc_state.iCache.ReadInstruction(m_memory, m_ppc_state, address);
   }
   return TryReadInstResult{true, from_bat, hex, address};
+}
+
+TryReadInstResult MMU::TryReadInstructionLine(u32 address, std::span<u32, 8> instructions)
+{
+  address = Common::AlignDown(address, instructions.size_bytes());
+  bool from_bat = true;
+  if (m_ppc_state.msr.IR)
+  {
+    const auto tlb_addr = TranslateAddress<XCheckTLBFlag::Opcode>(address);
+    if (!tlb_addr.Success())
+      return TryReadInstResult{false, false, 0, 0};
+    address = tlb_addr.address;
+    from_bat = tlb_addr.result == TranslateAddressResultEnum::BAT_TRANSLATED;
+  }
+
+  if (m_memory.GetFakeVMEM() && ((address & 0xFE000000) == 0x7E000000))
+  {
+    std::memcpy(instructions.data(), &m_memory.GetFakeVMEM()[address & m_memory.GetFakeVMemMask()],
+                instructions.size_bytes());
+    for (u32& instruction : instructions)
+      instruction = Common::swap32(instruction);
+  }
+  else
+  {
+    m_ppc_state.iCache.ReadInstructionLine(m_memory, m_ppc_state, address, instructions);
+  }
+  return TryReadInstResult{true, from_bat, instructions[0], address};
 }
 
 u32 MMU::HostRead_Instruction(const Core::CPUThreadGuard& guard, const u32 address)
@@ -1223,6 +1263,9 @@ void MMU::GenerateDSIException(u32 effective_address, bool write)
   // DSI exceptions are only supported in MMU mode.
   if (!m_system.IsMMUMode())
   {
+#ifdef __3DS__
+    m_bad_accesses.Add(m_system, effective_address, write);
+#else
     if (write)
     {
       PanicAlertFmtT(
@@ -1237,6 +1280,7 @@ void MMU::GenerateDSIException(u32 effective_address, bool write)
           "real hardware. Enable MMU in advanced settings to accurately emulate game crashes.",
           effective_address, m_ppc_state.pc);
     }
+#endif
     if (m_system.IsPauseOnPanicMode())
     {
       m_system.GetCPU().Break();

@@ -20,6 +20,7 @@ public:
 
   // Called from the Video thread.
   void PullEvents();
+  bool HasEvents() const { return !m_queue.Empty(); }
 
   // The following are called from the CPU thread.
   void WaitForEmptyQueue();

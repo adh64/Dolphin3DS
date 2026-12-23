@@ -48,6 +48,10 @@ bool ZCompare(u16 x, u16 y, u32 z);
 // sets the color and alpha
 void SetColor(u16 x, u16 y, u8* color);
 void SetDepth(u16 x, u16 y, u32 depth);
+// Writes regardless of the colour / depth update masks (GPU renderer read-back). The colour is
+// A, B, G, R.
+void SetRawColor(u16 x, u16 y, u8* color);
+void SetRawDepth(u16 x, u16 y, u32 depth);
 
 u8* GetPixelPointer(u16 x, u16 y, bool depth);
 

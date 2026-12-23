@@ -19,6 +19,8 @@ using MathUtil::GRAVITY_ACCELERATION;
 
 struct PositionalState
 {
+  bool operator==(const PositionalState&) const = default;
+
   // meters
   Common::Vec3 position{};
   // meters/second
@@ -29,6 +31,8 @@ struct PositionalState
 
 struct RotationalState
 {
+  bool operator==(const RotationalState&) const = default;
+
   // radians
   Common::Vec3 angle{};
   // radians/second
@@ -37,6 +41,8 @@ struct RotationalState
 
 struct IMUCursorState
 {
+  bool operator==(const IMUCursorState&) const = default;
+
   // Rotation of world around device.
   Common::Quaternion rotation = Common::Quaternion::Identity();
 
@@ -47,6 +53,7 @@ struct IMUCursorState
 struct MotionState : PositionalState, RotationalState
 {
   MotionState() = default;
+  bool operator==(const MotionState&) const = default;
 };
 
 // Note that 'gyroscope' is rotation of world around device.

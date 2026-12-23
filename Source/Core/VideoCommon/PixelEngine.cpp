@@ -3,6 +3,7 @@
 
 #include "VideoCommon/PixelEngine.h"
 
+#include <chrono>
 #include <mutex>
 
 #include "Common/BitField.h"
@@ -18,7 +19,9 @@
 #include "Core/System.h"
 
 #include "VideoCommon/BoundingBox.h"
+#include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/Fifo.h"
+#include "VideoCommon/FrameTrace.h"
 #include "VideoCommon/PerfQueryBase.h"
 #include "VideoCommon/VideoBackendBase.h"
 
@@ -51,6 +54,9 @@ void PixelEngineManager::DoState(PointerWrap& p)
 
   p.Do(m_signal_token_interrupt);
   p.Do(m_signal_finish_interrupt);
+
+  if (p.IsReadMode())
+    m_early_finish = m_passed_finish = NO_ADDRESS;
 }
 
 void PixelEngineManager::Init()
@@ -67,6 +73,9 @@ void PixelEngineManager::Init()
   m_token_interrupt_pending = false;
   m_finish_interrupt_pending = false;
   m_event_raised = false;
+
+  m_early_finish = NO_ADDRESS;
+  m_passed_finish = NO_ADDRESS;
 
   m_signal_token_interrupt = false;
   m_signal_finish_interrupt = false;
@@ -111,11 +120,14 @@ void PixelEngineManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
   };
   for (auto& pq_reg : pq_regs)
   {
-    mmio->Register(base | pq_reg.addr, MMIO::ComplexRead<u16>([pq_reg](Core::System&, u32) {
+    mmio->Register(base | pq_reg.addr, MMIO::ComplexRead<u16>([pq_reg](Core::System& system, u32) {
+                     system.GetFifo().CatchUp();
                      return g_video_backend->Video_GetQueryResult(pq_reg.pqtype) & 0xFFFF;
                    }),
                    MMIO::InvalidWrite<u16>());
-    mmio->Register(base | (pq_reg.addr + 2), MMIO::ComplexRead<u16>([pq_reg](Core::System&, u32) {
+    mmio->Register(base | (pq_reg.addr + 2),
+                   MMIO::ComplexRead<u16>([pq_reg](Core::System& system, u32) {
+                     system.GetFifo().CatchUp();
                      return g_video_backend->Video_GetQueryResult(pq_reg.pqtype) >> 16;
                    }),
                    MMIO::InvalidWrite<u16>());
@@ -144,13 +156,25 @@ void PixelEngineManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                  }));
 
   // Token register, readonly.
-  mmio->Register(base | PE_TOKEN_REG, MMIO::DirectRead<u16>(&m_token), MMIO::InvalidWrite<u16>());
+  mmio->Register(base | PE_TOKEN_REG, MMIO::ComplexRead<u16>([](Core::System& system, u32) {
+                   auto& pe = system.GetPixelEngine();
+                   if (pe.GetEarlyFinish() != NO_ADDRESS)
+                   {
+                     // The game expects the last token before the finish that it knows of.
+                     system.GetFifo().CatchUp();
+                     std::lock_guard lk(pe.m_token_finish_mutex);
+                     pe.m_token = pe.m_token_pending;
+                   }
+                   return pe.m_token;
+                 }),
+                 MMIO::InvalidWrite<u16>());
 
   // BBOX registers, readonly and need to update a flag.
   for (int i = 0; i < 4; ++i)
   {
     mmio->Register(base | (PE_BBOX_LEFT + 2 * i),
                    MMIO::ComplexRead<u16>([i](Core::System& system, u32) {
+                     system.GetFifo().CatchUp();
                      g_bounding_box->Disable(system.GetPixelShaderManager());
                      return g_video_backend->Video_GetBoundingBox(i);
                    }),
@@ -182,6 +206,8 @@ void PixelEngineManager::SetTokenFinish_OnMainThread(u64 userdata, s64 cycles_la
   std::unique_lock lk(m_token_finish_mutex);
   m_event_raised = false;
 
+  if (m_token != m_token_pending || m_token_interrupt_pending)
+    FrameTrace::Add(FrameTrace::Event::Token, m_token_pending, m_token_interrupt_pending);
   m_token = m_token_pending;
 
   if (m_token_interrupt_pending)
@@ -193,6 +219,7 @@ void PixelEngineManager::SetTokenFinish_OnMainThread(u64 userdata, s64 cycles_la
 
   if (m_finish_interrupt_pending)
   {
+    FrameTrace::Add(FrameTrace::Event::Finish);
     m_finish_interrupt_pending = false;
     m_signal_finish_interrupt = true;
     UpdateInterrupts();
@@ -222,6 +249,7 @@ void PixelEngineManager::RaiseEvent(int cycles_into_future)
     cycles = std::max(500, cycles_into_future);
   }
   m_system.GetCoreTiming().ScheduleEvent(cycles, m_event_type_set_token_finish, 0, from);
+  m_system.GetFifo().OnEventRaised();
 }
 
 // SetToken
@@ -229,6 +257,7 @@ void PixelEngineManager::RaiseEvent(int cycles_into_future)
 void PixelEngineManager::SetToken(const u16 token, const bool interrupt, int cycles_into_future)
 {
   DEBUG_LOG_FMT(PIXELENGINE, "VIDEO Backend raises INT_CAUSE_PE_TOKEN (btw, token: {:04x})", token);
+  FrameTrace::Add(FrameTrace::Event::GpuToken, token, interrupt);
 
   std::lock_guard lk(m_token_finish_mutex);
 
@@ -240,15 +269,82 @@ void PixelEngineManager::SetToken(const u16 token, const bool interrupt, int cyc
 
 // SetFinish
 // THIS IS EXECUTED FROM VIDEO THREAD (BPStructs.cpp) when a new frame has been drawn
-void PixelEngineManager::SetFinish(int cycles_into_future)
+void PixelEngineManager::SetFinish(int cycles_into_future, u32 fifo_address)
 {
   DEBUG_LOG_FMT(PIXELENGINE, "VIDEO Set Finish");
+  FrameTrace::Add(FrameTrace::Event::GpuFinish, fifo_address);
+
+  if (fifo_address != NO_ADDRESS && fifo_address == GetEarlyFinish())
+    m_system.GetFifo().OnLateFrameDone();
 
   std::lock_guard lk(m_token_finish_mutex);
+
+  m_finish_count.fetch_add(1, std::memory_order_release);
+  m_passed_finish = fifo_address;
+  if (fifo_address != NO_ADDRESS && fifo_address == m_early_finish.load(std::memory_order_relaxed))
+  {
+    // The game knows.
+    m_early_finish.store(NO_ADDRESS, std::memory_order_release);
+    m_early_finish_passed.Set();
+    return;
+  }
 
   m_finish_interrupt_pending |= true;
 
   RaiseEvent(cycles_into_future);
+}
+
+bool PixelEngineManager::SetFinishEarly(u32 fifo_address, u32 bytes_before_end)
+{
+  const auto& fifo = m_system.GetCommandProcessor().GetFifo();
+  bool raise_event;
+  {
+    std::lock_guard lk(m_token_finish_mutex);
+
+    // In this order: OnCommandsRead comes after a change of the distance.
+    if (m_passed_finish == fifo_address ||
+        fifo.CPReadWriteDistance.load(std::memory_order_acquire) < bytes_before_end)
+    {
+      return false;
+    }
+
+    m_early_finish.store(fifo_address, std::memory_order_release);
+    m_finish_interrupt_pending = true;
+    raise_event = !m_event_raised;
+    m_event_raised = true;
+  }
+  if (raise_event)
+  {
+    m_system.GetCoreTiming().ScheduleEvent(0, m_event_type_set_token_finish, 0,
+                                           CoreTiming::FromThread::CPU);
+  }
+  return true;
+}
+
+bool PixelEngineManager::WaitForEarlyFinish(std::chrono::milliseconds time)
+{
+  if (GetEarlyFinish() == NO_ADDRESS)
+    return true;
+  m_early_finish_passed.WaitFor(time);
+  return GetEarlyFinish() == NO_ADDRESS;
+}
+
+void PixelEngineManager::ForgetEarlyFinish()
+{
+  if (GetEarlyFinish() == NO_ADDRESS)
+    return;
+  std::lock_guard lk(m_token_finish_mutex);
+  m_early_finish.store(NO_ADDRESS, std::memory_order_release);
+}
+
+// THIS IS EXECUTED FROM VIDEO THREAD
+void PixelEngineManager::OnCommandsRead()
+{
+  // Only this thread changes it.
+  if (m_passed_finish == NO_ADDRESS)
+    return;
+  std::lock_guard lk(m_token_finish_mutex);
+  m_passed_finish = NO_ADDRESS;
 }
 
 }  // namespace PixelEngine

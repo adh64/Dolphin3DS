@@ -84,6 +84,47 @@ dolphin_check_std_version("LLVM_libc++" _LIBCPP_VERSION ${libc++_min_version})
 # unique name here.
 set(DISTRIBUTOR "None" CACHE STRING "Name of the distributor.")
 
+# Nintendo 3DS (devkitARM/libctru) homebrew port: 32-bit ARM11, interpreter only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Nintendo3DS")
+  set(NINTENDO_3DS 1)
+  message(STATUS "Building for Nintendo 3DS (Dolphin3DS port)")
+  add_definitions(-DNINTENDO_3DS=1)
+  # newlib only declares vasprintf, strcasestr, etc. for GNU/MISC visibility.
+  add_definitions(-D_GNU_SOURCE)
+  set(ENABLE_GENERIC ON CACHE BOOL "" FORCE)
+  set(ENABLE_QT OFF CACHE BOOL "" FORCE)
+  set(ENABLE_NOGUI OFF CACHE BOOL "" FORCE)
+  set(ENABLE_CLI_TOOL OFF CACHE BOOL "" FORCE)
+  set(ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+  set(ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
+  set(ENABLE_X11 OFF CACHE BOOL "" FORCE)
+  set(ENABLE_EGL OFF CACHE BOOL "" FORCE)
+  set(ENABLE_CUBEB OFF CACHE BOOL "" FORCE)
+  set(ENABLE_LLVM OFF CACHE BOOL "" FORCE)
+  set(ENABLE_SDL OFF CACHE BOOL "" FORCE)
+  set(ENABLE_AUTOUPDATE OFF CACHE BOOL "" FORCE)
+  set(ENABLE_ANALYTICS OFF CACHE BOOL "" FORCE)
+  set(ENCODE_FRAMEDUMPS OFF CACHE BOOL "" FORCE)
+  set(USE_UPNP OFF CACHE BOOL "" FORCE)
+  set(USE_DISCORD_PRESENCE OFF CACHE BOOL "" FORCE)
+  set(USE_MGBA OFF CACHE BOOL "" FORCE)
+  set(USE_RETRO_ACHIEVEMENTS OFF CACHE BOOL "" FORCE)
+  # devkitPro's mbedtls portlib is built without X.509 CRL parsing and PK writing, which IOS
+  # emulation needs; use Dolphin's bundled copy.
+  set(USE_SYSTEM_MBEDTLS OFF CACHE STRING "" FORCE)
+  # Applies to mbedtls itself and to every Dolphin file that includes its headers.
+  add_compile_definitions(
+    MBEDTLS_USER_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/Source/Core/Common/CTR/mbedtls_config_3ds.h")
+  # Every MiB of code is a MiB less for emulated memory: -O2 instead of CMake's -O3 (as devkitPro
+  # recommends), and per-object data sections so that --gc-sections also drops unused data.
+  # (Source/Core/Dolphin3DS/CMakeLists.txt builds code off the emulation hot path with -Os.)
+  foreach(lang C CXX)
+    set(CMAKE_${lang}_FLAGS_RELEASE "-O2 -DNDEBUG")
+    set(CMAKE_${lang}_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "" FORCE)
+  endforeach()
+  add_compile_options(-fdata-sections)
+endif()
+
 set(DOLPHIN_DEFAULT_UPDATE_TRACK "" CACHE STRING "Name of the default update track. If empty, disables auto-update.")
 
 if(UNIX AND NOT APPLE AND NOT ANDROID)
@@ -645,8 +686,8 @@ if(ENABLE_VULKAN)
   endif()
 endif()
 
-if(NOT (WIN32 AND _M_ARM_64))
-  # OpenGL is available on all platforms except windows-arm64
+if(NOT (WIN32 AND _M_ARM_64) AND NOT NINTENDO_3DS)
+  # OpenGL is available on all platforms except windows-arm64 and the Nintendo 3DS
   add_definitions(-DHAS_OPENGL)
 endif()
 
@@ -697,7 +738,7 @@ if(ENABLE_CUBEB)
   add_definitions(-DHAVE_CUBEB)
 endif()
 
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT NINTENDO_3DS)
   dolphin_find_optional_system_library(LibUSB Externals/libusb)
   add_definitions(-D__LIBUSB__)
 endif()
@@ -718,7 +759,17 @@ dolphin_find_optional_system_library(MBEDTLS Externals/mbedtls 2.28)
 
 dolphin_find_optional_system_library(CURL Externals/curl)
 
-if(NOT ANDROID)
+if(NINTENDO_3DS AND TARGET CURL::libcurl)
+  # devkitPro's libcurl portlib is built against mbedtls. Make CMake place the (bundled) mbedtls
+  # libraries after libcurl on the link line so its TLS backend resolves against them.
+  get_target_property(_curl_target CURL::libcurl ALIASED_TARGET)
+  if(NOT _curl_target)
+    set(_curl_target CURL::libcurl)
+  endif()
+  set_property(TARGET ${_curl_target} APPEND PROPERTY INTERFACE_LINK_LIBRARIES MbedTLS::mbedtls)
+endif()
+
+if(NOT ANDROID AND NOT NINTENDO_3DS)
   dolphin_find_optional_system_library(HIDAPI Externals/hidapi)
 endif()
 

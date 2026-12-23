@@ -1,0 +1,1710 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Core/PowerPC/JitArm11/JitArm11.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <ostream>
+#include <utility>
+#include <vector>
+
+#include "Common/Align.h"
+#include "Common/Assert.h"
+#include "Common/CommonTypes.h"
+#include "Common/Logging/Log.h"
+#include "Common/MsgHandler.h"
+#include "Common/ScopeGuard.h"
+#include "Common/SmallVector.h"
+#include "Common/Swap.h"
+#include "Common/Timer.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/ConfigManager.h"
+#include "Core/Core.h"
+#include "Core/CoreTiming.h"
+#include "Core/HLE/HLE.h"
+#include "Core/HW/CPU.h"
+#include "Core/HW/GPFifo.h"
+#include "Core/HW/Memmap.h"
+#include "Core/Host.h"
+#include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/Interpreter/Interpreter.h"
+#include "Core/PowerPC/JitArm11/JitArm11Memory.h"
+#include "Core/PowerPC/JitArm11/JitArm11Offsets.h"
+#include "Core/PowerPC/PPCAnalyst.h"
+#include "Core/PowerPC/PowerPC.h"
+#include "Core/System.h"
+
+using namespace Arm11Gen;
+using namespace JitArm11Offsets;
+namespace CpuProfile = Common::CTR::CpuProfile;
+
+static_assert(sizeof(CPUEmuFeatureFlags) == 4);
+
+namespace
+{
+// Linkable branches, without their distances.
+constexpr u32 BRANCH = 0xEA000000;
+constexpr u32 BRANCH_IF_SLICE_LASTS = 0xCA000000;  // BGT
+constexpr u32 BRANCH_WITH_LINK = 0xEB000000;
+
+constexpr u32 CALL_ENTRY_SIZE = 8;
+constexpr u32 LR_BIT = 1U << 14;
+constexpr u32 PUSH_CALL_ENTRY_SIZE = 4;  // of the instruction in front of each block
+// How far behind a linkable branch its destination is as long as the block for it doesn't exist.
+constexpr u32 UNLINKED_CALL_OFFSET = 20;
+constexpr u32 UNLINKED_RETURN_POINT_OFFSET = 4;
+
+// The feature flags of nearly all of a game's code.
+constexpr u32 USUAL_FEATURE_FLAGS = FEATURE_FLAG_MSR_DR | FEATURE_FLAG_MSR_IR | FEATURE_FLAG_MSR_FP;
+
+// Called from generated code.
+void CheckExceptionsHelper(PowerPC::PowerPCManager* power_pc)
+{
+  power_pc->CheckExceptions();
+}
+
+void IdleHelper(CoreTiming::CoreTimingManager* core_timing)
+{
+  core_timing->Idle();
+}
+
+void HLEHelper(Core::System* system, u32 address, u32 hook_index)
+{
+  system->GetPPCState().pc = address;
+  HLE::Execute(Core::CPUThreadGuard{*system}, address, hook_index);
+}
+
+u32 CheckBreakpointHelper(PowerPC::PowerPCManager* power_pc, u32 address)
+{
+  power_pc->GetPPCState().pc = address;
+  return power_pc->CheckAndHandleBreakPoints() ? 1 : 0;
+}
+
+void SummaryOverflowHelper(JitArm11* jit)
+{
+  jit->OnSummaryOverflow();
+}
+
+void SpeculationFailedHelper(JitArm11* jit, const JitArm11::SpeculationExit* exit)
+{
+  jit->OnSpeculationFailed(*exit);
+}
+
+const u8* RepairFormatsHelper(JitArm11* jit, u32 address)
+{
+  return jit->RepairFormats(address);
+}
+
+// Interpreter functions that only compute: they neither look at the time nor end the timing slice.
+bool IsPureComputation(const GekkoOPInfo* info)
+{
+  switch (info->type)
+  {
+  case OpType::Integer:
+  case OpType::CR:
+  case OpType::PS:
+  case OpType::SingleFP:
+  case OpType::DoubleFP:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// mtspr, mtsr and mtsrin may change the address translation, which generated code relies on.
+bool MayChangeTranslation(UGeckoInstruction inst)
+{
+  if (inst.OPCD != 31)
+    return false;
+  if (inst.SUBOP10 == 210 || inst.SUBOP10 == 242)  // mtsr, mtsrin
+    return true;
+  if (inst.SUBOP10 != 467)  // mtspr
+    return false;
+  const u32 spr = GetSPR(inst);
+  return (spr >= SPR_IBAT0U && spr <= SPR_DBAT3L) || (spr >= SPR_IBAT4U && spr <= SPR_DBAT7L) ||
+         spr == SPR_SDR || spr == SPR_HID0 || spr == SPR_HID2 || spr == SPR_HID4 ||
+         spr == SPR_MMCR0 || spr == SPR_MMCR1;
+}
+}  // namespace
+
+void JitArm11CodeBlock::PoisonMemory()
+{
+  // Nothing: blocks are only entered through the block cache, which forgets them first.
+}
+
+JitArm11BlockCache::JitArm11BlockCache(JitArm11& jit) : JitBaseBlockCache(jit), m_arm11(jit)
+{
+}
+
+void JitArm11BlockCache::DestroyBlock(JitBlock& block)
+{
+  m_arm11.ForgetInDispatchTable(block);
+  m_destroying = &block;
+  JitBaseBlockCache::DestroyBlock(block);
+  m_destroying = nullptr;
+  if (block.near_begin != block.near_end)
+    JitArm11::GetHeader(block.near_begin)->block = nullptr;
+}
+
+void JitArm11BlockCache::WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest)
+{
+  // A block being destroyed can only be entered at its entry, which WriteDestroyBlock redirects,
+  // so its own exits can stay as they are.
+  if (m_destroying && source.exitPtrs >= m_destroying->near_begin &&
+      source.exitPtrs < m_destroying->near_end)
+  {
+    return;
+  }
+  m_arm11.LinkExit(source, dest);
+}
+
+void JitArm11BlockCache::WriteDestroyBlock(const JitBlock& block)
+{
+  m_arm11.DestroyBlockEntry(block);
+}
+
+JitArm11::JitArm11(Core::System& system)
+    : JitBase(system), m_context(m_ppc_state.jit_context), m_block_cache(*this)
+{
+}
+
+JitArm11::~JitArm11()
+{
+  FreeDispatchTable();
+  ForgetRegion();
+}
+
+bool JitArm11::Init()
+{
+  if (!CheckValidity())
+    return false;
+
+  RefreshConfig();
+
+  size_t size = 0;
+  u8* const code_region = JitArm11Memory::GetCodeRegion(&size);
+  if (!code_region)
+    return false;
+  if (!JitArm11Memory::IsEndiannessKept(code_region))
+  {
+    ERROR_LOG_FMT(DYNA_REC, "JitArm11: the system doesn't keep the CPU in big-endian mode");
+    return false;
+  }
+
+  if (!m_dispatch_table)
+  {
+    m_dispatch_table = static_cast<DispatchSet*>(
+        JitArm11Memory::AllocateTable(DISPATCH_SETS * sizeof(DispatchSet)));
+    if (!m_dispatch_table)
+      return false;
+  }
+  m_context.dispatch_table = m_dispatch_table;
+  m_context.host_page_table = m_host_page_table.data();
+  m_context.jit = this;
+  m_context.interpreter = &m_system.GetInterpreter();
+  m_context.mmu = &m_mmu;
+  m_context.power_pc = &m_system.GetPowerPC();
+  m_context.core_timing = &m_system.GetCoreTiming();
+  m_context.gpfifo = &m_system.GetGPFifo();
+  m_context.system = &m_system;
+  m_context.steady_hosts = {};
+  m_context.mark = {};
+  m_context.slice_end = nullptr;
+  CpuProfile::s_mark = &m_context.mark;
+  m_context.one = 1.0f;
+  m_context.integer_high_word = 0xFFF80000;
+  for (u32 scale = 0; scale < 64; ++scale)
+  {
+    // The scale is a signed 6-bit number.
+    m_context.dequantize[scale] =
+        std::ldexp(1.0f, scale < 32 ? -static_cast<int>(scale) : 64 - static_cast<int>(scale));
+  }
+  m_bat_snapshot_valid = false;
+  m_ram_areas = {};
+  m_may_trap = false;
+  m_steady = 0;
+  m_steady_unchecked = 0;
+  m_steady_losses = {};
+  m_so_possible = false;
+  m_clear_requested = false;
+  m_is_compatible = Config::Get(Config::MAIN_JIT_COMPATIBLE);
+  m_follows_convention = !m_is_compatible && Config::Get(Config::MAIN_JIT_CALLING_CONVENTION);
+  m_live_after_return = LIVE_ALL;
+  if (m_follows_convention)
+    m_live_after_return &= ~GetUndefinedAfterReturn();
+  m_more_after_return.clear();
+  m_access_targets.clear();
+  m_format_notes.clear();
+  m_format_repairs = 0;
+  m_gqr_failures.clear();
+  m_slice_ends.clear();
+  m_block_samples.clear();
+  m_compiled_blocks = 0;
+  m_compiled_hot_blocks = 0;
+  m_slow_dispatches = 0;
+  m_logged_blocks.clear();
+  m_hot_blocks.clear();
+  m_hot_candidates = {};
+  m_watches_left.clear();
+  m_branch_history.Clear();
+
+  // The dispatcher and its entry and exit go at the start of the region; blocks use the rest,
+  // which is all that ClearCache clears.
+  m_full_region = code_region;
+  m_full_region_size = size;
+  UseRegion(code_region, size);
+  m_catches_aborts = !m_is_compatible && TestAccessExits();
+  UseRegion(code_region, size);
+  GenerateAsmRoutines();
+  u8* const blocks = reinterpret_cast<u8*>((reinterpret_cast<uintptr_t>(GetCodePtr()) + 63) & ~63U);
+  UseRegion(blocks, size - static_cast<size_t>(blocks - code_region));
+  u8* const hot_blocks = code_region + size - size / 4;
+  m_usual_code = {.begin = blocks, .end = hot_blocks};
+  m_hot_code = {.begin = hot_blocks, .end = code_region + size};
+  m_usual_code.Reset();
+  m_hot_code.Reset();
+  ClearDispatchTable();
+  m_pending_patches.clear();
+  m_skip_patches = false;
+
+  jo.enableBlocklink = !SConfig::GetInstance().bJITNoBlockLinking;
+
+  // Longer blocks: continue after conditional branches (the taken side exits the block) and
+  // follow short unconditional branches and calls into their targets. But not so long that the
+  // same code gets compiled many times, as part of different blocks.
+  analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
+  analyzer.SetJoinThreshold(24);
+  analyzer.SetLoops(!m_is_compatible);
+
+  if (!m_block_cache.Init())
+    return false;
+
+  code_block.m_stats = &js.st;
+  code_block.m_gpa = &js.gpa;
+  code_block.m_fpa = &js.fpa;
+
+  NOTICE_LOG_FMT(DYNA_REC, "JitArm11 ready: {} KiB of code space, memory accesses {} checks{}",
+                 size / 1024, m_catches_aborts ? "without" : "with",
+                 m_is_compatible      ? ", compatible mode" :
+                 m_follows_convention ? "" :
+                                        ", stores everything at returns");
+  return true;
+}
+
+void JitArm11::Shutdown()
+{
+  LogProfile();
+  CpuProfile::s_mark = &CpuProfile::s_first_mark;
+  m_block_cache.Shutdown();
+  FreeDispatchTable();
+  ForgetRegion();
+}
+
+void JitArm11::GenerateAsmRoutines()
+{
+  static_assert(sizeof(DispatchEntry) == 8 && sizeof(DispatchSet) == 16);
+
+  // A return that doesn't go to where the last call came from. That's normal for functions that
+  // were called before C++ was here. The entries of other calls are of no use either then.
+  const u8* const no_call = GetCodePtr();
+  LDR(R0, PPC_REG, PPCSTATE_OFF(lr));
+  m_dispatch_return = GetCodePtr();
+  BIC(R0, R0, Operand2::Imm(3));
+  LDR(R1, PPC_REG, CTX_OFF(return_stack));
+  REV(R1, R1);
+  MOV(SP, Op(R1));
+  const FixupBranch look_up = B();
+
+  // enter_code(void* ppc_reg, const u8* entry)
+  m_enter_code = GetCodePtr();
+  PUSH(SAVED_REGS);
+  VPUSH(8, 8);
+  MOV(PPC_REG, Op(R0));
+  VLDR_S(ONE_REG, PPC_REG, CTX_OFF(one));
+  LDR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  // For returns without a call: an odd return address never fits (and if it does, it's no harm).
+  // Returns read this in big-endian mode.
+  MOV(R2, Operand2::Imm(0x01000000));
+  SUB(R3, PC, Operand2::Imm(static_cast<u32>(GetCodePtr() + 8 - no_call)));
+  REV(R3, R3);
+  PUSH((1U << 2) | (1U << 3));
+  STR(SP, PPC_REG, CTX_OFF(return_stack));
+  CMP(R1, Operand2::Imm(0));
+  SETEND(true);
+  BX(R1, CC_NE);
+
+  // Goes on at pc.
+  m_dispatcher = GetCodePtr();
+  LDR(R0, PPC_REG, PPCSTATE_OFF(pc));
+  REV(R0, R0);
+  // Goes on at R0.
+  SetJumpTarget(look_up);
+  m_dispatch_r0 = GetCodePtr();
+  CMP(DOWNCOUNT_REG, Operand2::Imm(0));
+  // Goes on at R0, if the flags say that the timing slice does. Called with BL.
+  m_dispatch_indirect = GetCodePtr();
+  const FixupBranch slice_over = B(CC_LE);
+  static_assert(FEATURE_FLAG_END_OF_ENUMERATION <= 0x100);
+  LDR(R3, PPC_REG, CTX_OFF(dispatch_table));
+  LDRB(R1, PPC_REG, PPCSTATE_OFF(feature_flags));
+  LSL(R2, R0, 30 - DISPATCH_BITS);
+  constexpr Reg SET_REG = R12;  // (no block leaves something in here)
+  ADD(SET_REG, R3, Operand2::Reg(R2, ST_LSR, 28 - DISPATCH_BITS));
+  LDRD(R2, SET_REG);
+  EOR(R1, R1, Op(R0));
+  CMP(R2, Op(R1));
+  BX(R3, CC_EQ);
+  LDRD(R2, SET_REG, sizeof(DispatchEntry));
+  CMP(R2, Op(R1));
+  BX(R3, CC_EQ);
+
+  // Not in the table, or the end of the slice: C++ goes on at R0. Changes of the CPU state are
+  // noticed there, too.
+  m_exit_to_r0 = GetCodePtr();
+  SETEND(false);
+  const u8* const store_pc = GetCodePtr();
+  STR(R0, PPC_REG, PPCSTATE_OFF(pc));
+  STR(R0, PPC_REG, PPCSTATE_OFF(npc));
+  m_dispatcher_exit = GetCodePtr();
+  SETEND(false);
+  LDR(SP, PPC_REG, CTX_OFF(return_stack));
+  STR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  ADD(SP, SP, Operand2::Imm(CALL_ENTRY_SIZE));
+  VPOP(8, 8);
+  POP(RESTORED_REGS);
+
+  SetJumpTarget(slice_over);
+  SETEND(false);
+  STR(LR, PPC_REG, CTX_OFF(slice_end));
+  B(store_pc);
+
+  // A call to R0. R1 = the tag of its return address, whose code is where the BL came from.
+  m_dispatch_call = GetCodePtr();
+  PUSH((1U << 1) | LR_BIT);
+  B(m_dispatch_indirect);
+
+  // Something a block was compiled for turned out not to be so. Called with BL, after which there
+  // is a SpeculationExit, with the guest registers in PowerPCState.
+  m_speculation_failed = GetCodePtr();
+  constexpr Reg EXIT_REG = R6;
+  MOV(EXIT_REG, Op(LR));
+  LDR(R0, PPC_REG, CTX_OFF(jit));
+  MOV(R1, Op(EXIT_REG));
+  SETEND(false);
+  QuickCall(reinterpret_cast<const void*>(&SpeculationFailedHelper));
+  LDR(R1, EXIT_REG, offsetof(SpeculationExit, cycles_and_speculation));
+  LDR(R0, EXIT_REG, offsetof(SpeculationExit, resume_pc));
+  SUB(DOWNCOUNT_REG, DOWNCOUNT_REG, Operand2::Reg(R1, ST_LSR, 8));
+  B(store_pc);
+
+  // There's at least one batch in the gather pipe. Called with BL.
+  m_send_gather_pipe = GetCodePtr();
+  PUSH((1U << 0) | (1U << 14));
+  LDR(R0, PPC_REG, CTX_OFF(gpfifo));
+  EmitTimedCall(reinterpret_cast<const void*>(&GPFifo::UpdateGatherPipe));
+  POP((1U << 0) | (1U << 15));
+
+  // Goes on at npc.
+  m_dispatch_npc = GetCodePtr();
+  LDR(R0, PPC_REG, PPCSTATE_OFF(npc));
+  REV(R0, R0);
+  B(m_dispatch_r0);
+
+  // The FPRs don't have the formats that the block is compiled for. Called with BL, after which
+  // there's its address, with nothing in the registers yet.
+  m_repair_formats = GetCodePtr();
+  constexpr Reg BLOCK_REG = R6;
+  LDR(R0, PPC_REG, CTX_OFF(jit));
+  SETEND(false);
+  LDR(BLOCK_REG, LR, 0);
+  MOV(R1, Op(BLOCK_REG));
+  QuickCall(reinterpret_cast<const void*>(&RepairFormatsHelper));
+  SETEND(true);
+  CMP(R0, Operand2::Imm(0));
+  BX(R0, CC_NE);
+  MOV(R0, Op(BLOCK_REG));
+  B(m_exit_to_r0);
+
+  JitArm11Memory::FlushCode(m_enter_code, GetCodePtr());
+}
+
+// Everything generated code assumes about the state of the machine.
+void JitArm11::PrepareToRun()
+{
+  if (BatsChanged())
+    RebuildHostPageTable();
+  UpdateSteadyGuests();
+  if (!m_so_possible && (m_ppc_state.xer_so_ov & 2) != 0)
+    OnSummaryOverflow();
+  if (const bool dce = HID0(m_ppc_state).DCE; dce != m_dce_snapshot)
+  {
+    m_dce_snapshot = dce;
+    m_clear_requested = true;
+  }
+  if (m_clear_requested)
+    ClearCache();
+}
+
+void JitArm11::Run()
+{
+  auto& core_timing = m_system.GetCoreTiming();
+  const CPU::State* const state_ptr = m_system.GetCPU().GetStatePtr();
+  const CpuProfile::Scope outside(CpuProfile::Activity::Compile);
+  const AbortCatcher catcher(*this);
+  while (*state_ptr == CPU::State::Running)
+  {
+    // Start a new timing slice. Exceptions may change the PC.
+    {
+      const CpuProfile::Scope events(CpuProfile::Activity::Events);
+      core_timing.Advance();
+    }
+    PrepareToRun();
+    RunCode(nullptr);
+    // Generated code came back before the end of the slice: the next block isn't in the dispatch
+    // table, or something PrepareToRun looks at has changed.
+    while (m_ppc_state.downcount > 0 && *state_ptr == CPU::State::Running)
+    {
+      PrepareToRun();
+      RunBlock();
+    }
+    CountSliceEnd();
+    if (CpuProfile::s_counters_due.load(std::memory_order_relaxed))
+      CpuProfile::UpdateCounters();
+    if (s_profile_requested.load(std::memory_order_relaxed))
+      LogProfile();
+  }
+}
+
+void JitArm11::RunCode(const u8* entry)
+{
+  const CpuProfile::Scope game(CpuProfile::Activity::Game);
+  EnterCode(entry);
+}
+
+void JitArm11::RunBlock()
+{
+  if (const u8* const entry = m_block_cache.Dispatch())
+  {
+    ++m_slow_dispatches;
+    RememberInDispatchTable(m_ppc_state.pc, entry);
+    RunCode(entry);
+  }
+  else
+  {
+    Jit(m_ppc_state.pc);
+  }
+}
+
+void JitArm11::SingleStep()
+{
+  const AbortCatcher catcher(*this);
+  m_system.GetCoreTiming().Advance();
+  PrepareToRun();
+  RunBlock();
+}
+
+void JitArm11::RememberInDispatchTable(u32 address, const u8* entry)
+{
+  auto& entries = GetDispatchSet(address).entries;
+  const u32 tag = address ^ static_cast<u32>(m_ppc_state.feature_flags);
+  if (entries[0].tag != tag)
+    entries[1] = entries[0];
+  entries[0].tag = tag;
+  entries[0].entry = entry;
+}
+
+void JitArm11::ForgetInDispatchTable(const JitBlock& block)
+{
+  for (DispatchEntry& entry : GetDispatchSet(block.effectiveAddress).entries)
+  {
+    if (entry.entry == block.normalEntry)
+      entry.entry = m_exit_to_r0;
+  }
+}
+
+void JitArm11::ClearDispatchTable()
+{
+  // Whatever the tag, the dispatcher ends up in C++.
+  for (u32 i = 0; i < DISPATCH_SETS; ++i)
+  {
+    for (DispatchEntry& entry : m_dispatch_table[i].entries)
+      entry.entry = m_exit_to_r0;
+  }
+}
+
+void JitArm11::FreeDispatchTable()
+{
+  JitArm11Memory::FreeTable(std::exchange(m_dispatch_table, nullptr));
+}
+
+JitArm11::Target JitArm11::FindRamArea(u32 address) const
+{
+  for (u32 i = 0; i < RAM_AREAS; ++i)
+  {
+    if (m_ram_areas[i].usable && address - m_ram_areas[i].address < m_ram_areas[i].size)
+      return static_cast<Target>(i);
+  }
+  return Target::Anywhere;
+}
+
+bool JitArm11::BatsChanged() const
+{
+  if (!m_bat_snapshot_valid || m_dcache_snapshot != m_ppc_state.m_enable_dcache)
+    return true;
+  for (u32 i = 0; i < 8; ++i)
+  {
+    if (m_ppc_state.spr[SPR_DBAT0U + i] != m_bat_snapshot[i] ||
+        m_ppc_state.spr[SPR_DBAT4U + i] != m_bat_snapshot[8 + i])
+    {
+      return true;
+    }
+  }
+  return m_ppc_state.spr[SPR_HID4] != m_hid4_snapshot || m_ppc_state.spr[SPR_SDR] != m_sdr_snapshot;
+}
+
+void JitArm11::RebuildHostPageTable()
+{
+  auto& memory = m_system.GetMemory();
+  const PowerPC::BatTable& dbat = m_mmu.GetDBATTable();
+  u8* const ram = memory.GetRAM();
+  u8* const exram = memory.GetEXRAM();
+  u8* const l1_cache = memory.GetL1Cache();
+  const u32 ram_size = memory.GetRamSizeReal();
+  const u32 exram_size = exram ? memory.GetExRamSizeReal() : 0;
+  const u32 l1_cache_size = l1_cache ? memory.GetL1CacheSize() : 0;
+  const bool usable = !m_ppc_state.m_enable_dcache;
+
+  for (u32 page = 0; page < PowerPC::BAT_PAGE_COUNT; ++page)
+  {
+    const u32 entry = dbat[page];
+    u32 value = 0;
+    if (usable && (entry & PowerPC::BAT_PHYSICAL_BIT) != 0)
+    {
+      const u32 physical = entry & PowerPC::BAT_RESULT_MASK;
+      const u8* host = nullptr;
+      if (ram && physical < ram_size)
+        host = ram + physical;
+      else if ((physical >> 28) == 0x1 && (physical & 0x0FFFFFFF) < exram_size)
+        host = exram + (physical & 0x0FFFFFFF);
+      else if ((physical >> 28) == 0xE && (physical & 0x0FFFFFFF) < l1_cache_size)
+        host = l1_cache + (physical & 0x0FFFFFFF);
+      // Fake VMEM stays on the slow path.
+      if (host)
+        value = reinterpret_cast<u32>(host) - (page << PowerPC::BAT_INDEX_SHIFT);
+    }
+    m_host_page_table[page] = value;
+  }
+
+  const std::array<RamArea, RAM_AREAS> old_areas = std::exchange(m_ram_areas, {});
+  const auto set_area = [this](Target target, u32 address, u32 size, u32 real_size,
+                               const u8* host) {
+    if (!host)
+      return;
+    RamArea& area = m_ram_areas[static_cast<u32>(target)];
+    area = {address, size, reinterpret_cast<u32>(host) - address, true};
+    for (u32 offset = 0; offset < real_size; offset += PowerPC::BAT_PAGE_SIZE)
+    {
+      if (m_host_page_table[(address + offset) >> PowerPC::BAT_INDEX_SHIFT] != area.host_offset)
+        area.usable = false;
+    }
+    // Programs with a page table use virtual memory at addresses that may lead to something else in
+    // the app's memory.
+    area.traps = area.usable && m_catches_aborts && m_ppc_state.spr[SPR_SDR] == 0 &&
+                 HasOnlyItsOwnMemory(target, area);
+  };
+  set_area(Target::MEM1, 0x80000000, memory.GetRamSize(), ram_size, ram);
+  set_area(Target::MEM2, 0x90000000, memory.GetExRamSize(), exram_size, exram);
+  if (m_ram_areas != old_areas)
+    m_clear_requested = true;
+
+  for (u32 i = 0; i < 8; ++i)
+  {
+    m_bat_snapshot[i] = m_ppc_state.spr[SPR_DBAT0U + i];
+    m_bat_snapshot[8 + i] = m_ppc_state.spr[SPR_DBAT4U + i];
+  }
+  m_hid4_snapshot = m_ppc_state.spr[SPR_HID4];
+  m_sdr_snapshot = m_ppc_state.spr[SPR_SDR];
+  m_dcache_snapshot = m_ppc_state.m_enable_dcache;
+  m_bat_snapshot_valid = true;
+}
+
+// --- Compiling ---
+
+// Makes sure that there's this much free space for the next block, by erasing the oldest ones.
+bool JitArm11::MakeRoom(CodeRing* ring, size_t size)
+{
+  if (size > ring->GetSize())
+    return false;
+  if (ring->GetFreeSpace() >= size)
+    return true;
+
+  const bool is_hot = ring == &m_hot_code;
+  if (!ring->was_full)
+  {
+    NOTICE_LOG_FMT(DYNA_REC, "JitArm11: {} KiB of {}code; from now on, the oldest makes room",
+                   ring->GetSize() / 1024, is_hot ? "hot " : "");
+    ring->was_full = true;
+  }
+
+  // Not possible anymore once the blocks are gone.
+  AssignSliceEnds();
+
+  // Erase some more than necessary, as making the changes visible takes about as long for many
+  // blocks as for one.
+  constexpr size_t EXTRA_ROOM = 0x10000;
+  m_making_room = true;
+  while (ring->GetFreeSpace() < size ||
+         (ring->oldest_block != ring->end && ring->GetFreeSpace() < size + EXTRA_ROOM))
+  {
+    if (ring->oldest_block == ring->end)
+    {
+      ring->last_block_end = ring->next_block;
+      ring->next_block = ring->oldest_block = ring->begin;
+    }
+    else if (ring->oldest_block == ring->last_block_end)
+    {
+      ring->oldest_block = ring->end;
+    }
+    else
+    {
+      const BlockHeader& header = *GetHeader(ring->oldest_block);
+      if (header.block)
+      {
+        // It has to prove once more that it's hot.
+        if (is_hot)
+          m_hot_blocks.erase(header.block->effectiveAddress);
+        m_block_cache.EraseSingleBlock(*header.block);
+      }
+      ring->oldest_block = header.next;
+    }
+  }
+  m_making_room = false;
+  return true;
+}
+
+void JitArm11::Jit(u32 address)
+{
+  if (SConfig::GetInstance().bJITNoBlockCache)
+    ClearCache();
+  if (HasToWatch(address))
+  {
+    WatchPath();
+    return;
+  }
+
+  const CpuProfile::Scope compiling(CpuProfile::Activity::Compile, COMPILING);
+  ++m_compiled_blocks;
+  const u64 start_time = Common::Timer::NowUs();
+  Common::ScopeGuard count_time([start_time] {
+    s_compile_time.fetch_add(Common::Timer::NowUs() - start_time, std::memory_order_relaxed);
+  });
+
+  m_is_hot = IsHot(address);
+  if (m_is_hot)
+    ++m_compiled_hot_blocks;
+  CodeRing* const ring = m_is_hot ? &m_hot_code : &m_usual_code;
+
+  // Nearly all blocks fit into the first of these, and any into the second.
+  constexpr size_t NORMAL_ROOM = 0x8000;
+  constexpr size_t LARGE_ROOM = 0x80000;
+  if (CompileBlock(address, ring, NORMAL_ROOM) || CompileBlock(address, ring, LARGE_ROOM))
+    return;
+
+  WARN_LOG_FMT(DYNA_REC, "JitArm11: flushing the code cache");
+  ClearCache();
+  if (CompileBlock(address, ring, ring->GetSize()))
+    return;
+
+  PanicAlertFmtT("JIT failed to find code space after a cache clear. This should never happen. "
+                 "Please report this incident on the bug tracker. Dolphin will now exit.");
+  std::exit(-1);
+}
+
+// Returns false if there wasn't enough room for the block's code.
+bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
+{
+  const bool allows_skips = !m_is_compatible && !IsDebuggingEnabled() && !IsBranchWatchEnabled() &&
+                            !bJITOff && !bJITIntegerOff && !bJITBranchOff;
+  analyzer.SetShortSkips(allows_skips ? &CanRunConditionally : nullptr);
+  const u32 next_pc =
+      m_is_hot && !IsDebuggingEnabled() ?
+          analyzer.AnalyzeUsualPath(address, &code_block, &m_code_buffer,
+                                    {m_branch_history, m_hot_blocks, m_follows_convention}) :
+          analyzer.Analyze(address, &code_block, &m_code_buffer, m_code_buffer.size());
+  if (code_block.m_memory_exception)
+  {
+    // The address of the instruction could not be translated.
+    m_ppc_state.npc = next_pc;
+    m_ppc_state.Exceptions |= EXCEPTION_ISI;
+    m_system.GetPowerPC().CheckExceptions();
+    WARN_LOG_FMT(POWERPC, "ISI exception at {:#010x}", next_pc);
+    return true;
+  }
+  if (!CheckCalls())
+    ClearCache();
+
+  if (!MakeRoom(ring, room))
+    return false;
+  u8* const begin = ring->next_block;
+  SetCodePtr(begin + sizeof(BlockHeader), ring->oldest_block);
+  m_may_trap = room <= MAX_ROOM_WITH_ACCESS_EXITS;
+
+  JitBlock* const b = m_block_cache.AllocateBlock(address);
+  b->near_begin = b->near_end = begin;
+  b->far_begin = b->far_end = nullptr;
+  u8* const code_begin = GetWritableCodePtr();
+  if (!DoJit(address, b, next_pc))
+  {
+    m_block_cache.EraseSingleBlock(*b);
+    return false;
+  }
+  b->near_end = GetWritableCodePtr();
+
+  const size_t size =
+      Common::AlignUp(static_cast<size_t>(b->near_end - begin), sizeof(BlockHeader));
+  ring->next_block = std::min(begin + size, ring->oldest_block);
+  *GetHeader(begin) = {.block = b, .next = ring->next_block};
+
+  // Linking patches the new block's exits (flushed with the block) and other blocks' exits
+  // to it. Those are flushed by CommitPatches, like the exits to blocks that made room for this
+  // one.
+  m_new_block_begin = code_begin;
+  m_new_block_end = b->near_end;
+  m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
+  m_new_block_begin = m_new_block_end = nullptr;
+  JitArm11Memory::FlushCode(code_begin, b->near_end);
+  CommitPatches();
+  return true;
+}
+
+bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
+{
+  js.blockStart = address;
+  js.compilerPC = address;
+  js.op = m_code_buffer.data();
+  js.downcountAmount = 0;
+  js.numLoadStoreInst = 0;
+  js.numFloatingPointInst = 0;
+  js.curBlock = b;
+  m_far_code.clear();
+  m_access_exits.clear();
+  m_exit_formats.clear();
+  m_block_ended = false;
+
+  AnalyzeBlock(next_pc);
+  ReserveEntry();
+  b->normalEntry = b->checked_entry = GetWritableCodePtr();
+  InitRegCache();
+  EmitLoopEntry();
+
+  auto& cpu = m_system.GetCPU();
+  auto& breakpoints = m_system.GetPowerPC().GetBreakPoints();
+  for (u32 i = 0; i < code_block.m_num_instructions && !m_block_ended; ++i)
+  {
+    PPCAnalyst::CodeOp& op = m_code_buffer[i];
+    js.op = &op;
+    js.compilerPC = op.address;
+    m_resume = {op.address, js.downcountAmount};
+    js.instructionsLeft = (code_block.m_num_instructions - 1) - i;
+    js.downcountAmount += op.opinfo->num_cycles;
+    if (op.opinfo->flags & FL_LOADSTORE)
+      ++js.numLoadStoreInst;
+    if (op.opinfo->flags & FL_USE_FPU)
+      ++js.numFloatingPointInst;
+    BeginOp(i);
+
+    if (m_info->conditional)
+    {
+      CompileConditional(op);
+      continue;
+    }
+
+    if (m_info->hooked && HandleFunctionHooking(op.address))
+      break;
+    if (op.skip || m_info->merged)
+      continue;
+
+    if (IsDebuggingEnabled() && !cpu.IsStepping() && breakpoints.IsAddressBreakPoint(op.address))
+      WriteCheckBreakpoint(op.address);
+
+    if ((op.opinfo->flags & FL_USE_FPU) != 0 && !IsFPUOn())
+    {
+      EmitFPUUnavailable(op.address, js.downcountAmount);
+      m_block_ended = true;
+      break;
+    }
+
+    // Instructions that may raise a DSI or program exception go through the interpreter, followed
+    // by an exception check.
+    const bool check_exceptions = (jo.memcheck && (op.opinfo->flags & FL_LOADSTORE) != 0) ||
+                                  (!op.canEndBlock && ShouldHandleFPExceptionForInstruction(&op));
+    if (check_exceptions || !CompileNative(op))
+      FallBackToInterpreter(op, check_exceptions);
+    if (m_block_ended)
+      break;
+
+    if (m_steady_written != 0)
+      EmitSteadyGuestUpdates(op.address + 4, js.downcountAmount);
+    if (MayChangeTranslation(op.inst))
+    {
+      EmitPendingCompares(m_compares, m_regs);
+      EmitSlowExit(m_regs, op.address + 4, js.downcountAmount);
+      m_block_ended = true;
+    }
+  }
+
+  m_regs.call = m_call_at_end;
+  if (!m_block_ended && m_loops_at_end && m_in_loop)
+    EmitLoopBack(js.downcountAmount, m_live_at_end);
+  else if (!m_block_ended)
+    EmitExit(m_regs, next_pc, js.downcountAmount, m_live_at_end);
+
+  b->far_begin = GetWritableCodePtr();
+  EmitFarCode();
+  EmitEntry(b);
+  if (m_is_hot && !HasWriteFailed())
+    ScheduleMainPath(*b);
+  EmitAccessExitTable(b->checked_entry);
+
+  if (HasWriteFailed())
+  {
+    WARN_LOG_FMT(DYNA_REC, "JitArm11 ran out of space in the code region");
+    return false;
+  }
+  return true;
+}
+
+void JitArm11::ScheduleMainPath(const JitBlock& b)
+{
+  const auto get_index = [&b](const u8* code) {
+    return static_cast<u32>(code - b.checked_entry) / static_cast<u32>(sizeof(u32));
+  };
+  // The exits for data aborts rely on what has happened before the access and what hasn't.
+  m_fixed_instructions.clear();
+  for (const AccessExit& access_exit : m_access_exits)
+    m_fixed_instructions.push_back(get_index(access_exit.access));
+
+  m_scheduler.Run({reinterpret_cast<u32*>(b.checked_entry), get_index(GetCodePtr())},
+                  get_index(b.far_begin), m_fixed_instructions);
+}
+
+// --- Block linking ---
+
+// Without a target, it's a NOP.
+void JitArm11::PatchBranch(u8* location, u32 opcode, const void* target)
+{
+  u32 instruction = NOP_INSTRUCTION;
+  if (target)
+  {
+    // Always in range: the code region is only a few MiB.
+    ASSERT(IsInBranchRange(location, target));
+    const s32 distance = static_cast<s32>(reinterpret_cast<uintptr_t>(target) -
+                                          (reinterpret_cast<uintptr_t>(location) + 8));
+    instruction = opcode | ((static_cast<u32>(distance) >> 2) & 0x00FFFFFF);
+  }
+  std::memcpy(location, &instruction, sizeof(instruction));
+  if (location < m_new_block_begin || location >= m_new_block_end)
+    m_pending_patches.push_back(location);
+}
+
+void JitArm11::CommitPatches()
+{
+  if (m_pending_patches.empty())
+    return;
+  // Many patches (a big invalidation): one flush of the whole region is cheaper.
+  if (m_pending_patches.size() > 64)
+    JitArm11Memory::FlushCode(m_full_region, m_full_region + m_full_region_size);
+  else
+    JitArm11Memory::FlushCodeLines(m_pending_patches.data(), m_pending_patches.size());
+  m_pending_patches.clear();
+}
+
+void JitArm11::LinkExit(const JitBlock::LinkData& source, const JitBlock* dest)
+{
+  if (m_skip_patches)
+    return;
+  u8* const location = source.exitPtrs;
+  if (source.call)
+  {
+    PatchBranch(location, BRANCH_WITH_LINK,
+                dest ? dest->normalEntry - PUSH_CALL_ENTRY_SIZE : location + UNLINKED_CALL_OFFSET);
+  }
+  else if (source.return_point)
+  {
+    PatchBranch(location, BRANCH,
+                dest ? dest->normalEntry : location + UNLINKED_RETURN_POINT_OFFSET);
+  }
+  else
+  {
+    const u8* entry = nullptr;
+    if (dest)
+    {
+      // There's no need to check formats that are known here.
+      const u32 unknown = dest->checked_fprs & ~source.known_fprs;
+      const u32 wrong = dest->checked_fprs & (dest->double_fprs ^ source.double_fprs);
+      entry = (unknown | wrong) == 0 ? dest->checked_entry : dest->normalEntry;
+    }
+    PatchBranch(location, BRANCH_IF_SLICE_LASTS, entry);
+  }
+}
+
+void JitArm11::DestroyBlockEntry(const JitBlock& block)
+{
+  // Before MakeRoom's changes are made visible, no generated code runs.
+  if (m_skip_patches || m_making_room || block.near_begin == block.near_end)
+    return;
+  // Exits still linked to this block (unlinking is flushed lazily) now go on through the
+  // dispatcher. That must be visible right away: the guest code may have changed.
+  const auto redirect = [this, &block](u8* entry) {
+    const s32 distance = static_cast<s32>(reinterpret_cast<uintptr_t>(m_dispatch_r0) -
+                                          (reinterpret_cast<uintptr_t>(entry + 4) + 8));
+    const std::array<u32, REDIRECT_WORDS> words = {
+        0xE59F0000,  // ldr r0, [pc, #0] (the word after the branch)
+        0xEA000000 | ((static_cast<u32>(distance) >> 2) & 0x00FFFFFF),  // b dispatch_r0
+        Common::swap32(block.effectiveAddress),
+    };
+    std::memcpy(entry, words.data(), sizeof(words));
+  };
+  // The check between the two is longer than this. And every block has at least an exit, which is,
+  // too.
+  u8* const end = block.checked_entry + REDIRECT_WORDS * sizeof(u32);
+  ASSERT(end <= block.near_end);
+  redirect(block.checked_entry);
+  if (block.normalEntry != block.checked_entry)
+    redirect(block.normalEntry);
+  CommitPatches();
+  JitArm11Memory::FlushCode(block.normalEntry, end);
+}
+
+// --- Leaving a block ---
+
+// The way out through the dispatcher or to C++: R0 = address, then on to target.
+void JitArm11::EmitJumpWithAddress(u32 address, const u8* target)
+{
+  LDR(R0, PC, 0);  // the word after the branch
+  B(target);
+  Write32(Common::swap32(address));
+}
+
+// On to an address if the timing slice does, by the flags of EmitSubtractCycles.
+void JitArm11::EmitDispatch(u32 address)
+{
+  LDR(R0, PC, 0);  // the word after the branch
+  BL(m_dispatch_indirect);
+  Write32(Common::swap32(address));
+}
+
+// Changes the flags (GT: the timing slice goes on), R1 and R2.
+void JitArm11::EmitSubtractCycles(u32 cycles)
+{
+  if ((m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0)
+  {
+    // Only while a program uses the performance monitor.
+    constexpr u32 KEPT_REGS = 0x000F | BASE_REG_MASK;
+    PUSH(KEPT_REGS);
+    MOVI2R(R0, cycles);
+    MOVI2R(R1, js.numLoadStoreInst);
+    MOVI2R(R2, js.numFloatingPointInst);
+    ADDI2R(R3, PPC_REG, static_cast<u32>(-PPC_BIAS), R3);
+    EmitCall(reinterpret_cast<const void*>(&PowerPC::UpdatePerformanceMonitor));
+    POP(KEPT_REGS);
+  }
+  Operand2 amount;
+  if (!Operand2::TryImm(cycles, &amount))
+  {
+    MOVI2R(R1, cycles);
+    amount = Op(R1);
+  }
+  SUBS(DOWNCOUNT_REG, DOWNCOUNT_REG, amount);
+}
+
+// PowerPCState gets what it doesn't have yet, and what's in the gather pipe is sent if there's
+// a batch.
+void JitArm11::EmitExitStores(const RegState& regs, const LiveSet& live)
+{
+  EmitStores(regs, live);
+  if (regs.pipe_dirty)
+    STR(BASE_REGS[regs.pipe_base], PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
+  if (regs.pipe_unchecked == 0)
+    return;
+  TST(EmitReadGatherPipePointer(regs.pipe_base, R1), Operand2::Imm(GPFifo::GATHER_PIPE_BATCH_SIZE));
+  BL(m_send_gather_pipe, CC_NE);
+}
+
+void JitArm11::EmitExit(const RegState& regs, u32 destination, u32 cycles, const LiveSet& live)
+{
+  EmitExitStores(regs, live);
+  EmitEntriesForCalls(regs);
+  EmitSubtractCycles(cycles);
+  if (jo.enableBlocklink)
+  {
+    JitBlock::LinkData link{};
+    link.exitPtrs = GetWritableCodePtr();
+    link.exitAddress = destination;
+    NoteExitFormats(regs, live.fprs, &link);
+    js.curBlock->linkData.push_back(link);
+    Write32(NOP_INSTRUCTION);  // "BGT <block>" once the destination block exists
+  }
+  // Not linked, or the slice is over.
+  EmitDispatch(destination);
+}
+
+void JitArm11::EmitIdleExit(const RegState& regs, u32 destination, u32 cycles)
+{
+  EmitExitStores(regs, LIVE_ALL);
+  EmitSubtractCycles(cycles);
+  LDR(R0, PPC_REG, CTX_OFF(core_timing));
+  EmitTimedCall(reinterpret_cast<const void*>(&IdleHelper));
+  EmitJumpWithAddress(destination, m_exit_to_r0);
+}
+
+void JitArm11::EmitIndirectExit(const RegState& regs, u32 cycles)
+{
+  EmitExitStores(regs, LIVE_ALL);
+  EmitEntriesForCalls(regs);
+  EmitSubtractCycles(cycles);
+  BL(m_dispatch_indirect);
+}
+
+// --- Calls and returns ---
+//
+// A call leaves an entry on the host's stack: the tag of its return address, and where the code
+// after it is, which is LR after a BL. The function's return takes that entry. If it's for the
+// address it returns to, it goes there without looking anything up, and the CPU, which keeps such
+// a stack, too, knows in advance where to.
+//
+// If the entry is for something else, the return drops all of them and goes through the dispatcher.
+// The same goes for the end of a slice, and whenever C++ takes over: so the entries never outlive
+// the code they point at. (The code of a destroyed block stays until the next one is compiled, and
+// where it goes on then leads to blocks or to the entries of destroyed ones, which redirect it.)
+
+// The code after a call is only the right one for returns with the same feature flags. So calls and
+// returns have those in the lowest bits of the tag, which addresses don't use.
+u32 JitArm11::GetReturnTagBits(bool is_call) const
+{
+  const u32 unusual_flags = m_ppc_state.feature_flags ^ USUAL_FEATURE_FLAGS;
+  if (unusual_flags == 0)
+    return 0;
+  // Interrupt handlers run with the FPU off.
+  if (unusual_flags == FEATURE_FLAG_MSR_FP)
+    return 1;
+  // Hardly ever used: these returns always go through the dispatcher.
+  return is_call ? 2 : 3;
+}
+
+// LR and reg = the return address, then reg = its tag. Keeps the flags.
+void JitArm11::EmitReturnAddress(const RegState& regs, u32 return_address, const LiveSet& live,
+                                 Reg reg)
+{
+  MOVI2R(reg, return_address);
+  if ((regs.dirty & live.regs & LiveGuest(GUEST_LR)) != 0)
+    STR(reg, PPC_REG, GuestOffset(GUEST_LR));
+  if (const u32 bits = GetReturnTagBits(true); bits != 0)
+    ORR(reg, reg, Operand2::Imm(bits));
+}
+
+// Right after a call's BL, or after the call that comes next: the code goes on at return_address.
+void JitArm11::EmitReturnPoint(u32 return_address)
+{
+  if (jo.enableBlocklink)
+  {
+    JitBlock::LinkData link{};
+    link.exitPtrs = GetWritableCodePtr();
+    link.exitAddress = return_address;
+    link.return_point = true;
+    js.curBlock->linkData.push_back(link);
+  }
+  B(GetCodePtr() + UNLINKED_RETURN_POINT_OFFSET);
+  EmitJumpWithAddress(return_address, m_dispatch_r0);
+}
+
+// The calls that the block has followed have no entries. When it's left in one of the functions,
+// that returns somewhere else, and finds an entry if this has put one there.
+void JitArm11::EmitEntriesForCalls(const RegState& regs)
+{
+  if (regs.call == NO_CALL)
+    return;
+  FollowedCall& innermost = m_followed_calls[regs.call];
+  if (innermost.entries_code)
+  {
+    BL(innermost.entries_code);
+    return;
+  }
+
+  // The first exit has the code for those that come after it.
+  constexpr Reg TAG_REG = R2;
+  constexpr Reg BACK_REG = R3;
+  BL(GetCodePtr() + 2 * sizeof(u32));
+  const FixupBranch done = B();
+  innermost.entries_code = GetCodePtr();
+  MOV(BACK_REG, Op(LR));
+  // The outermost call comes first.
+  Common::SmallVector<u32, PPCAnalyst::ReturnTracker::MAX_DEPTH> return_addresses;
+  for (s16 call = regs.call; call != NO_CALL; call = m_followed_calls[call].caller)
+    return_addresses.push_back(m_followed_calls[call].return_address);
+  for (size_t i = return_addresses.size(); i-- > 0;)
+  {
+    MOVI2R(TAG_REG, return_addresses[i] | GetReturnTagBits(true));
+    BL(GetCodePtr() + UNLINKED_CALL_OFFSET);
+    EmitReturnPoint(return_addresses[i]);
+    PUSH((1U << TAG_REG) | LR_BIT);
+  }
+  BX(BACK_REG);
+  SetJumpTarget(done);
+}
+
+void JitArm11::EmitCallExit(const RegState& regs, u32 destination, u32 return_address, u32 cycles,
+                            const LiveSet& live)
+{
+  EmitExitStores(regs, {live.regs & ~LiveGuest(GUEST_LR), live.fprs});
+  EmitEntriesForCalls(regs);
+  EmitSubtractCycles(cycles);
+  EmitReturnAddress(regs, return_address, live, R0);
+  const FixupBranch slice_over = B(CC_LE);
+  if (jo.enableBlocklink)
+  {
+    JitBlock::LinkData link{};
+    link.exitPtrs = GetWritableCodePtr();
+    link.exitAddress = destination;
+    link.call = true;
+    js.curBlock->linkData.push_back(link);
+  }
+  const u8* const unlinked_call = GetCodePtr() + UNLINKED_CALL_OFFSET;
+  BL(unlinked_call);
+  EmitReturnPoint(return_address);
+  ASSERT(GetCodePtr() == unlinked_call || HasWriteFailed());
+  PUSH(CALL_ENTRY_REGS);
+  SetJumpTarget(slice_over);
+  EmitDispatch(destination);
+}
+
+void JitArm11::EmitIndirectCallExit(const RegState& regs, u32 return_address, u32 cycles)
+{
+  EmitExitStores(regs, {LIVE_ALL.regs & ~LiveGuest(GUEST_LR), LIVE_ALL.fprs});
+  EmitEntriesForCalls(regs);
+  EmitSubtractCycles(cycles);
+  EmitReturnAddress(regs, return_address, LIVE_ALL, R1);
+  BL(m_dispatch_call);
+  EmitReturnPoint(return_address);
+}
+
+void JitArm11::EmitReturnExit(const RegState& regs, u32 cycles, const LiveSet& live)
+{
+  const Reg address = ReadStateGuest(regs, GUEST_LR, R0);
+  EmitExitStores(regs, live);
+  EmitSubtractCycles(cycles);
+  POP((1U << 2) | LR_BIT);
+  Reg tag = address;
+  if (const u32 bits = GetReturnTagBits(false); bits != 0)
+  {
+    tag = R1;
+    ORR(tag, address, Operand2::Imm(bits));
+  }
+  // If the slice is over, the flags say "not equal". With exactly 0 cycles left they'd say "equal",
+  // so the tag counts then too: the code goes on, and its next exit ends the slice.
+  CMP(R2, Op(tag), CC_GE);
+  // (The CPU's return stack is only for returns without a condition.)
+  const FixupBranch elsewhere = B(CC_NE);
+  BX(LR);
+  AddFarCode(elsewhere, [this, address, regs, live] {
+    // Or somewhere else, where nobody knows what's needed.
+    EmitStores(regs, LIVE_ALL & ~live);
+    if (address != R0)
+      MOV(R0, Op(address));
+    BL(m_dispatch_return);
+  });
+}
+
+void JitArm11::EmitNpcExit(const RegState& regs, u32 cycles)
+{
+  EmitExitStores(regs, LIVE_ALL);
+  EmitSubtractCycles(cycles);
+  B(m_dispatch_npc);
+}
+
+void JitArm11::EmitExceptionExit(const RegState& regs, u32 pc, u32 cycles)
+{
+  EmitExitStores(regs, LIVE_ALL);
+  MOVI2R(R0, Common::swap32(pc));
+  STR(R0, PPC_REG, PPCSTATE_OFF(pc));
+  STR(R0, PPC_REG, PPCSTATE_OFF(npc));
+  EmitSubtractCycles(cycles);
+  LDR(R0, PPC_REG, CTX_OFF(power_pc));
+  EmitTimedCall(reinterpret_cast<const void*>(&CheckExceptionsHelper));
+  B(m_dispatcher);
+}
+
+void JitArm11::EmitSlowExit(const RegState& regs, u32 resume_pc, u32 cycles)
+{
+  EmitExitStores(regs, LIVE_ALL);
+  EmitSubtractCycles(cycles);
+  EmitJumpWithAddress(resume_pc, m_exit_to_r0);
+}
+
+// --- Calls ---
+
+void JitArm11::EmitCall(const void* function)
+{
+  SETEND(false);
+  QuickCall(function);
+  SETEND(true);
+}
+
+void JitArm11::EmitTimedCall(const void* function)
+{
+  SETEND(false);
+  STR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  QuickCall(function);
+  LDR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  SETEND(true);
+}
+
+void JitArm11::EmitPCForMessages(u32 pc)
+{
+  MOVI2R(R12, Common::swap32(pc));
+  STR(R12, PPC_REG, PPCSTATE_OFF(pc));
+}
+
+void JitArm11::BeginCall(const KeptRegs& kept)
+{
+  if (kept.pipe_dirty)
+    STR(BASE_REGS[kept.pipe_base], PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
+  if (kept.bases)
+    PUSH(BASE_REG_MASK);
+  if (kept.fpr_count != 0)
+    VPUSH(kept.first_fpr, kept.fpr_count);
+}
+
+void JitArm11::EndCall(const KeptRegs& kept)
+{
+  if (kept.fpr_count != 0)
+    VPOP(kept.first_fpr, kept.fpr_count);
+  if (kept.bases)
+    POP(BASE_REG_MASK);
+  if (kept.pipe_base >= 0)
+    LDR(BASE_REGS[kept.pipe_base], PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
+}
+
+void JitArm11::StorePC(u32 pc, u32 npc)
+{
+  const u32 pc_value = Common::swap32(pc);
+  MOVI2R(R0, pc_value);
+  STR(R0, PPC_REG, PPCSTATE_OFF(pc));
+  ADDI2R(R0, R0, Common::swap32(npc) - pc_value, R1);
+  STR(R0, PPC_REG, PPCSTATE_OFF(npc));
+}
+
+bool JitArm11::IsFPUOn() const
+{
+  return (m_ppc_state.feature_flags & FEATURE_FLAG_MSR_FP) != 0;
+}
+
+void JitArm11::EmitFPUUnavailable(u32 pc, u32 cycles)
+{
+  EmitPendingCompares(m_compares, m_regs);
+  LDR(R0, PPC_REG, PPCSTATE_OFF(Exceptions));
+  ORR(R0, R0, Operand2::Imm(Common::swap32(EXCEPTION_FPU_UNAVAILABLE)));
+  STR(R0, PPC_REG, PPCSTATE_OFF(Exceptions));
+  EmitExceptionExit(m_regs, pc, cycles);
+}
+
+void JitArm11::WriteCheckBreakpoint(u32 address)
+{
+  FlushRegs();
+  ForgetBases();
+  const KeptRegs kept = GetKeptRegs();
+  BeginCall(kept);
+  LDR(R0, PPC_REG, CTX_OFF(power_pc));
+  MOVI2R(R1, address);
+  EmitTimedCall(reinterpret_cast<const void*>(&CheckBreakpointHelper));
+  EndCall(kept);
+  CMP(R0, Operand2::Imm(0));
+  AddFarCode(B(CC_NE), [this, regs = m_regs, cycles = js.downcountAmount] {
+    EmitExitStores(regs, LIVE_ALL);
+    EmitSubtractCycles(cycles);
+    B(m_dispatcher_exit);  // pc is set
+  });
+}
+
+void JitArm11::WriteHLECall(u32 address, u32 hook_index)
+{
+  FlushRegs();
+  ForgetBases();
+  LDR(R0, PPC_REG, CTX_OFF(system));
+  MOVI2R(R1, address);
+  MOVI2R(R2, hook_index);
+  EmitTimedCall(reinterpret_cast<const void*>(&HLEHelper));
+  ForgetRegs(LIVE_ALL);
+  m_gqr_checked = 0;
+}
+
+bool JitArm11::HandleFunctionHooking(u32 address)
+{
+  const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
+  if (!result)
+    return false;
+
+  WriteHLECall(address, result.hook_index);
+
+  if (result.type != HLE::HookType::Replace)
+  {
+    EmitSteadyGuestUpdates(address, js.downcountAmount);
+    return false;
+  }
+
+  // To C++, which looks at the steady guest registers again.
+  EmitExitStores(m_regs, LIVE_ALL);
+  EmitSubtractCycles(js.downcountAmount + js.st.numCycles);
+  LDR(R0, PPC_REG, PPCSTATE_OFF(npc));
+  REV(R0, R0);
+  B(m_exit_to_r0);
+  m_steady_written = 0;
+  m_block_ended = true;
+  return true;
+}
+
+void JitArm11::EmitInterpreterCall(UGeckoInstruction inst, const GekkoOPInfo* info)
+{
+  const bool needs_downcount = !IsPureComputation(info);
+  LDR(R0, PPC_REG, CTX_OFF(interpreter));
+  MOVI2R(R1, inst.hex);
+  SETEND(false);
+  STR(R1, PPC_REG, CTX_OFF(mark.detail));
+  MOV(R2, Operand2::Imm(static_cast<u32>(CpuProfile::Activity::Interpreter)));
+  STR(R2, PPC_REG, CTX_OFF(mark.activity));
+  if (needs_downcount)
+    STR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  QuickCall(reinterpret_cast<const void*>(Interpreter::GetInterpreterOp(inst)));
+  MOV(R2, Operand2::Imm(static_cast<u32>(CpuProfile::Activity::Game)));
+  STR(R2, PPC_REG, CTX_OFF(mark.activity));
+  if (needs_downcount)
+    LDR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  SETEND(true);
+}
+
+void JitArm11::FallBackToInterpreter(const PPCAnalyst::CodeOp& op, bool check_exceptions)
+{
+  const Effects effects = m_info->effects;
+  const u32 pc = op.address;
+  const u32 cycles = js.downcountAmount;
+
+  // The interpreter works on PowerPCState. It needs the registers the instruction uses, or all of
+  // them if the program may go on somewhere else.
+  FlushRegs(op.canEndBlock || check_exceptions ? LIVE_ALL : effects.in | effects.out);
+  ForgetUnusedBases();
+  ForgetUnusedFPRs();
+  if (op.canEndBlock)
+    StorePC(pc, pc + 4);
+  const KeptRegs kept = GetKeptRegs();
+  BeginCall(kept);
+  EmitInterpreterCall(op.inst, op.opinfo);
+  EndCall(kept);
+  ForgetRegs(effects.out);
+  m_gqr_checked &= ~WrittenGQRs(op.inst);
+  if (!op.canEndBlock)
+    EmitSingleGuard(static_cast<u32>(effects.out.fprs), pc + 4, cycles);
+
+  if (!m_so_possible && MaySetSummaryOverflow(op.inst))
+  {
+    LDRB(R0, PPC_REG, PPCSTATE_OFF(xer_so_ov));
+    TST(R0, Operand2::Imm(2));
+    const SlowBranch overflow = BranchToSlow(CC_NE);
+    AddFarCode(overflow.branch, [this, regs = overflow.regs, compares = m_compares, pc, cycles] {
+      EmitPendingCompares(compares, regs);
+      EmitExitStores(regs, LIVE_ALL);  // before the call, which doesn't keep all registers
+      LDR(R0, PPC_REG, CTX_OFF(jit));
+      EmitCall(reinterpret_cast<const void*>(&SummaryOverflowHelper));
+      EmitSubtractCycles(cycles);
+      EmitJumpWithAddress(pc + 4, m_exit_to_r0);
+    });
+  }
+
+  if (check_exceptions)
+  {
+    LDR(R0, PPC_REG, PPCSTATE_OFF(Exceptions));
+    TST(R0, Operand2::Imm(Common::swap32(EXCEPTION_DSI | EXCEPTION_PROGRAM)));
+    const SlowBranch exception = BranchToSlow(CC_NE);
+    AddFarCode(exception.branch, [this, regs = exception.regs, compares = m_compares, pc, cycles] {
+      EmitPendingCompares(compares, regs);
+      EmitExceptionExit(regs, pc, cycles);
+    });
+  }
+
+  if (!op.canEndBlock)
+    return;
+  if (js.instructionsLeft == 0 || op.branchAction != PPCAnalyst::BranchAction::Normal)
+  {
+    EmitNpcExit(m_regs, cycles);
+    m_block_ended = true;
+    return;
+  }
+  // The analyzer went on past this conditional trap or branch. The interpreter left the next
+  // address in npc: anything but pc + 4 ends the block.
+  LDR(R0, PPC_REG, PPCSTATE_OFF(npc));
+  MOVI2R(R1, Common::swap32(pc + 4));
+  CMP(R0, Op(R1));
+  const SlowBranch leaves = BranchToSlow(CC_NE);
+  AddFarCode(leaves.branch, [this, regs = leaves.regs, cycles] { EmitNpcExit(regs, cycles); });
+}
+
+// --- Choosing the function that compiles an instruction ---
+
+bool JitArm11::CompileNative(const PPCAnalyst::CodeOp& op)
+{
+  if (bJITOff)
+    return false;
+
+  const UGeckoInstruction inst = op.inst;
+  switch (inst.OPCD)
+  {
+  case 7:   // mulli
+  case 8:   // subfic
+  case 10:  // cmpli
+  case 11:  // cmpi
+  case 12:  // addic
+  case 13:  // addic.
+  case 14:  // addi
+  case 15:  // addis
+  case 20:  // rlwimi
+  case 21:  // rlwinm
+  case 23:  // rlwnm
+  case 24:  // ori
+  case 25:  // oris
+  case 26:  // xori
+  case 27:  // xoris
+  case 28:  // andi.
+  case 29:  // andis.
+    return !bJITIntegerOff && CompileInteger(inst);
+
+  case 16:  // bc
+  case 18:  // b
+    return !bJITBranchOff && !IsBranchWatchEnabled() && CompileBranch(inst);
+
+  case 19:
+    switch (inst.SUBOP10)
+    {
+    case 16:   // bclr
+    case 528:  // bcctr
+      return !bJITBranchOff && !IsBranchWatchEnabled() && CompileBranch(inst);
+    case 150:  // isync: nothing to do
+      return !bJITSystemRegistersOff;
+    case 0:    // mcrf
+    case 257:  // crand
+    case 129:  // crandc
+    case 449:  // cror
+    case 417:  // crorc
+    case 193:  // crxor
+    case 225:  // crnand
+    case 33:   // crnor
+    case 289:  // creqv
+      return !bJITSystemRegistersOff && CompileConditionLogic(inst);
+    default:
+      return false;
+    }
+
+  case 31:
+    switch (inst.SUBOP10)
+    {
+    case 339:  // mfspr
+    case 467:  // mtspr
+      return !bJITSystemRegistersOff && CompileSystemRegister(inst);
+    case 83:  // mfmsr
+      return !bJITSystemRegistersOff && CompileMfmsr(inst);
+    case 146:  // mtmsr
+      return !bJITSystemRegistersOff && CompileMtmsr(inst);
+    case 598:  // sync
+    case 854:  // eieio
+    case 278:  // dcbt
+    case 246:  // dcbtst
+      // No-ops in the interpreter too.
+      return !bJITSystemRegistersOff;
+    case 1014:  // dcbz
+      return !bJITLoadStoreOff && CompileDcbz(inst);
+    case 54:  // dcbst: nothing to do without an emulated data cache
+      return !bJITLoadStoreOff && CanUseFastMemory();
+    case 470:  // dcbi: the same, but not for user mode
+      return !bJITLoadStoreOff && CanUseFastMemory() && IsSupervisorMode();
+    case 86:  // dcbf
+      return !bJITLoadStoreOff && CompileDcbf(inst);
+    case 534:  // lwbrx
+    case 790:  // lhbrx
+    case 662:  // stwbrx
+    case 918:  // sthbrx
+    case 23:   // lwzx
+    case 55:   // lwzux
+    case 87:   // lbzx
+    case 119:  // lbzux
+    case 279:  // lhzx
+    case 311:  // lhzux
+    case 343:  // lhax
+    case 375:  // lhaux
+    case 151:  // stwx
+    case 183:  // stwux
+    case 215:  // stbx
+    case 247:  // stbux
+    case 407:  // sthx
+    case 439:  // sthux
+      return !bJITLoadStoreOff && CompileLoadStore(inst);
+    case 535:  // lfsx
+    case 567:  // lfsux
+    case 599:  // lfdx
+    case 631:  // lfdux
+    case 663:  // stfsx
+    case 695:  // stfsux
+    case 727:  // stfdx
+    case 759:  // stfdux
+    case 983:  // stfiwx
+      return CompileFloatLoadStore(inst);
+    default:
+      return !bJITIntegerOff && CompileInteger(inst);
+    }
+
+  case 4:
+    switch (inst.SUBOP6)
+    {
+    case 6:   // psq_lx
+    case 7:   // psq_stx
+    case 38:  // psq_lux
+    case 39:  // psq_stux
+      return CompilePairedLoadStore(inst);
+    default:
+      return CompilePaired(inst);
+    }
+
+  case 32:  // lwz
+  case 33:  // lwzu
+  case 34:  // lbz
+  case 35:  // lbzu
+  case 36:  // stw
+  case 37:  // stwu
+  case 38:  // stb
+  case 39:  // stbu
+  case 40:  // lhz
+  case 41:  // lhzu
+  case 42:  // lha
+  case 43:  // lhau
+  case 44:  // sth
+  case 45:  // sthu
+    return !bJITLoadStoreOff && CompileLoadStore(inst);
+
+  case 46:  // lmw
+  case 47:  // stmw
+    return !bJITLoadStoreOff && CompileLoadStoreMultiple(inst);
+
+  case 48:  // lfs
+  case 49:  // lfsu
+  case 50:  // lfd
+  case 51:  // lfdu
+  case 52:  // stfs
+  case 53:  // stfsu
+  case 54:  // stfd
+  case 55:  // stfdu
+    return CompileFloatLoadStore(inst);
+
+  case 56:  // psq_l
+  case 57:  // psq_lu
+  case 60:  // psq_st
+  case 61:  // psq_stu
+    return CompilePairedLoadStore(inst);
+
+  case 59:
+  case 63:
+    return CompileFloat(inst);
+
+  default:
+    return false;
+  }
+}
+
+// --- Far code ---
+
+void JitArm11::AddFarCode(const FixupBranch& branch, std::function<void()> emit)
+{
+  m_far_code.push_back({branch, std::move(emit)});
+}
+
+void JitArm11::EmitFarCode()
+{
+  // Far code may add more far code; index instead of iterating.
+  for (size_t i = 0; i < m_far_code.size(); ++i)
+  {
+    SetJumpTarget(m_far_code[i].branch);
+    const std::function<void()> emit = std::move(m_far_code[i].emit);
+    emit();
+  }
+  m_far_code.clear();
+}
+
+void JitArm11::AddInterpreterFallback(const SlowBranch& slow, UGeckoInstruction inst,
+                                      int moved_base, s32 base_offset)
+{
+  const u8* const done = MarkReturnPoint();
+  AddFarCode(slow.branch, [this, before = slow.regs, after = m_regs, inst, moved_base, base_offset,
+                           info = js.op->opinfo, changed = m_info->effects.out.regs,
+                           kept = GetKeptRegs(), done] {
+    EmitStores(before, {LIVE_ALL_REGS, 0});
+    if (moved_base >= 0)
+      MoveBase(moved_base, base_offset);
+    BeginCall(kept);
+    EmitInterpreterCall(inst, info);
+    EndCall(kept);
+    EmitReload(after, before, changed);
+    B(done);
+  });
+}
+
+// --- Housekeeping ---
+
+void JitArm11::OnSummaryOverflow()
+{
+  WARN_LOG_FMT(DYNA_REC, "JitArm11: the program uses XER[SO]");
+  m_so_possible = true;
+  m_clear_requested = true;
+}
+
+void JitArm11::EraseSingleBlock(const JitBlock& block)
+{
+  m_block_cache.EraseSingleBlock(block);
+}
+
+std::vector<JitBase::MemoryStats> JitArm11::GetMemoryStats() const
+{
+  return {{"free", {m_usual_code.GetFreeSpace(), 0.0}},
+          {"free (hot)", {m_hot_code.GetFreeSpace(), 0.0}}};
+}
+
+std::size_t JitArm11::DisassembleNearCode(const JitBlock& block, std::ostream& stream) const
+{
+  stream << "N/A\n";
+  return 0;
+}
+
+std::size_t JitArm11::DisassembleFarCode(const JitBlock& block, std::ostream& stream) const
+{
+  stream << "N/A\n";
+  return 0;
+}
+
+void JitArm11::ClearCache()
+{
+  AssignSliceEnds();
+
+  // All code goes away, so nothing needs unlinking.
+  m_skip_patches = true;
+  m_block_cache.Clear();
+  m_skip_patches = false;
+  m_pending_patches.clear();
+  ClearCodeSpace();
+  m_usual_code.Reset();
+  m_hot_code.Reset();
+  ClearDispatchTable();
+  m_steady_unchecked = 0;
+  m_clear_requested = false;
+  RefreshConfig();
+  Host_JitCacheInvalidation();
+}

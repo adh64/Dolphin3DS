@@ -18,6 +18,15 @@
 #define ENET_BUILDING_LIB 1
 #include "enet/enet.h"
 
+#ifdef __3DS__
+/* Nintendo 3DS (libctru soc:U): no sendmsg/recvmsg, no SO_*TIMEO, no SOMAXCONN. */
+#undef HAS_MSGHDR_FLAGS
+#define ENET_NO_MSGHDR 1
+#ifndef SOMAXCONN
+#define SOMAXCONN 8
+#endif
+#endif
+
 #ifdef __APPLE__
 #ifdef HAS_POLL
 #undef HAS_POLL
@@ -328,19 +337,23 @@ enet_socket_set_option (ENetSocket socket, ENetSocketOption option, int value)
 
         case ENET_SOCKOPT_RCVTIMEO:
         {
+#ifdef SO_RCVTIMEO
             struct timeval timeVal;
             timeVal.tv_sec = value / 1000;
             timeVal.tv_usec = (value % 1000) * 1000;
             result = setsockopt (socket, SOL_SOCKET, SO_RCVTIMEO, (char *) & timeVal, sizeof (struct timeval));
+#endif
             break;
         }
 
         case ENET_SOCKOPT_SNDTIMEO:
         {
+#ifdef SO_SNDTIMEO
             struct timeval timeVal;
             timeVal.tv_sec = value / 1000;
             timeVal.tv_usec = (value % 1000) * 1000;
             result = setsockopt (socket, SOL_SOCKET, SO_SNDTIMEO, (char *) & timeVal, sizeof (struct timeval));
+#endif
             break;
         }
 
@@ -436,6 +449,79 @@ enet_socket_destroy (ENetSocket socket)
       close (socket);
 }
 
+#ifdef ENET_NO_MSGHDR
+int
+enet_socket_send (ENetSocket socket,
+                  const ENetAddress * address,
+                  const ENetBuffer * buffers,
+                  size_t bufferCount)
+{
+    /* Gather the scattered buffers into one datagram, then sendto(). */
+    enet_uint8 packet [ENET_PROTOCOL_MAXIMUM_MTU];
+    size_t length = 0, i;
+    struct sockaddr_in sin;
+    int sentLength;
+
+    for (i = 0; i < bufferCount; ++ i)
+    {
+        if (length + buffers [i].dataLength > sizeof (packet))
+          return -1;
+        memcpy (packet + length, buffers [i].data, buffers [i].dataLength);
+        length += buffers [i].dataLength;
+    }
+
+    if (address != NULL)
+    {
+        memset (& sin, 0, sizeof (struct sockaddr_in));
+        sin.sin_family = AF_INET;
+        sin.sin_port = ENET_HOST_TO_NET_16 (address -> port);
+        sin.sin_addr.s_addr = address -> host;
+    }
+
+    sentLength = sendto (socket, packet, length, 0,
+                         address != NULL ? (struct sockaddr *) & sin : NULL,
+                         address != NULL ? sizeof (struct sockaddr_in) : 0);
+    if (sentLength == -1)
+    {
+       if (errno == EWOULDBLOCK)
+         return 0;
+       return -1;
+    }
+    return sentLength;
+}
+
+int
+enet_socket_receive (ENetSocket socket,
+                     ENetAddress * address,
+                     ENetBuffer * buffers,
+                     size_t bufferCount)
+{
+    /* ENet only ever receives into a single buffer. */
+    struct sockaddr_in sin;
+    socklen_t sinLength = sizeof (struct sockaddr_in);
+    int recvLength;
+
+    if (bufferCount != 1)
+      return -1;
+
+    recvLength = recvfrom (socket, buffers [0].data, buffers [0].dataLength, 0,
+                           address != NULL ? (struct sockaddr *) & sin : NULL,
+                           address != NULL ? & sinLength : NULL);
+    if (recvLength == -1)
+    {
+       if (errno == EWOULDBLOCK)
+         return 0;
+       return -1;
+    }
+
+    if (address != NULL)
+    {
+        address -> host = (enet_uint32) sin.sin_addr.s_addr;
+        address -> port = ENET_NET_TO_HOST_16 (sin.sin_port);
+    }
+    return recvLength;
+}
+#else
 int
 enet_socket_send (ENetSocket socket,
                   const ENetAddress * address,
@@ -520,6 +606,8 @@ enet_socket_receive (ENetSocket socket,
 
     return recvLength;
 }
+
+#endif /* ENET_NO_MSGHDR */
 
 int
 enet_socketset_select (ENetSocket maxSocket, ENetSocketSet * readSet, ENetSocketSet * writeSet, enet_uint32 timeout)

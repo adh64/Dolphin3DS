@@ -84,6 +84,9 @@ Socket::Status TcpListener::listen(unsigned short port, IpAddress address)
     }
 
     // Listen to the bound port
+    #ifndef SOMAXCONN
+#define SOMAXCONN 8 // Nintendo 3DS (libctru) does not define it
+#endif
     if (::listen(getNativeHandle(), SOMAXCONN) == -1)
     {
         // Oops, socket is deaf

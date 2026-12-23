@@ -25,6 +25,8 @@
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/CPMemory.h"
 #include "VideoCommon/DataReader.h"
+#include "VideoCommon/DirectDraw.h"
+#include "VideoCommon/FrameSkip.h"
 #include "VideoCommon/NativeVertexFormat.h"
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/VertexLoaderBase.h"
@@ -415,6 +417,22 @@ int RunVertices(int vtx_attr_group, OpcodeDecoder::Primitive primitive, int coun
     {
       CheckCPConfiguration(vtx_attr_group);
       g_needs_cp_xf_consistency_check = false;
+    }
+
+    // Nothing of a skipped frame is drawn.
+    if (FrameSkip::IsSkipping())
+      return size;
+
+    if (DirectDraw::s_draw)
+    {
+      // (The vertices come right after the start of the command.)
+      DirectDraw::s_draw(*loader, g_main_cp_state.vtx_desc,
+                         g_main_cp_state.vtx_attr[vtx_attr_group],
+                         {.begin = src - DirectDraw::DRAW_HEADER_SIZE,
+                          .end = src + size,
+                          .num_draws = 1,
+                          .num_vertices = static_cast<u32>(count)});
+      return size;
     }
 
     // If the native vertex format changed, force a flush.

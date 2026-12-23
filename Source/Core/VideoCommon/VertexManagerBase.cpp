@@ -3,6 +3,7 @@
 
 #include "VideoCommon/VertexManagerBase.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <memory>
@@ -20,9 +21,11 @@
 #include "Core/System.h"
 
 #include "VideoCommon/AbstractGfx.h"
+#include "VideoCommon/BPFunctions.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/BoundingBox.h"
 #include "VideoCommon/DataReader.h"
+#include "VideoCommon/DirectDraw.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/GeometryShaderManager.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModActionData.h"
@@ -108,7 +111,13 @@ static bool IsNormalProjection(const Projection::Raw& projection, const Viewport
 }
 
 VertexManagerBase::VertexManagerBase()
+#ifdef __3DS__
+    // The worst case (65535 vertices of the largest format) needs 16 MiB, a sixth of the 3DS'
+    // heap. Start small; PrepareForAdditionalData() grows the buffer when a draw needs more.
+    : m_cpu_vertex_buffer(INITIAL_CPU_VERTEX_BUFFER_SIZE), m_cpu_index_buffer(MAXIBUFFERSIZE)
+#else
     : m_cpu_vertex_buffer(MAXVBUFFERSIZE), m_cpu_index_buffer(MAXIBUFFERSIZE)
+#endif
 {
 }
 
@@ -181,6 +190,14 @@ DataReader VertexManagerBase::PrepareForAdditionalData(OpcodeDecoder::Primitive 
   // need to alloc new buffer
   if (m_is_flushed) [[unlikely]]
   {
+#ifdef __3DS__
+    // The buffer is empty here, so it can be reallocated.
+    if (needed_vertex_bytes > m_cpu_vertex_buffer.size())
+    {
+      m_cpu_vertex_buffer.resize(
+          std::min(MathUtil::NextPowerOf2(needed_vertex_bytes), MAXVBUFFERSIZE));
+    }
+#endif
     if (cullall)
     {
       // This buffer isn't getting sent to the GPU. Just allocate it on the cpu.
@@ -447,6 +464,27 @@ void VertexManagerBase::Flush()
     // This is more or less the start of the Frame
     GetVideoEvents().before_frame_event.Trigger();
   }
+
+#ifdef __3DS__
+  // The software backend is the only one here. Its renderers (the 3DS GPU and the rasterizer) read
+  // textures from emulated RAM and have no shaders. So the texture cache (which keeps a decoded
+  // copy of every texture), shader constants and pipelines would only cost time and memory.
+  if (const u32 num_indices = m_index_generator.GetIndexLen(); num_indices != 0)
+  {
+    // VertexShaderManager::SetConstants() does this otherwise.
+    if (DirectDraw::s_dirty & (DirectDraw::DIRTY_SCISSOR | DirectDraw::DIRTY_VIEWPORT))
+    {
+      DirectDraw::s_dirty &= ~(DirectDraw::DIRTY_SCISSOR | DirectDraw::DIRTY_VIEWPORT);
+      BPFunctions::SetScissorAndViewport(g_framebuffer_manager.get(), bpmem.scissorTL,
+                                         bpmem.scissorBR, bpmem.scissorOffset, xfmem.viewport);
+    }
+    CalculateNormals(VertexLoaderManager::GetCurrentVertexFormat());
+    DrawCurrentBatch(0, num_indices, 0);
+    OnDraw();
+    g_framebuffer_manager->FlagPeekCacheAsOutOfDate();
+  }
+  return;
+#endif
 
   if (xfmem.numTexGen.numTexGens != bpmem.genMode.numtexgens ||
       xfmem.numChan.numColorChans != bpmem.genMode.numcolchans)

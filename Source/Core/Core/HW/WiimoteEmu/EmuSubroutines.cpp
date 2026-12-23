@@ -17,6 +17,7 @@
 #include "Core/HW/Wiimote.h"
 #include "Core/HW/WiimoteCommon/DataReport.h"
 #include "Core/HW/WiimoteCommon/WiimoteHid.h"
+#include "Core/HW/WiimoteEmu/DesiredWiimoteState.h"
 
 namespace WiimoteEmu
 {
@@ -580,6 +581,9 @@ void Wiimote::DoState(PointerWrap& p)
 
   // We'll consider the IMU state part of the user's physical controller state and not sync it.
   // (m_imu_cursor_state)
+
+  if (p.IsReadMode())
+    m_state_at_rest.reset();
 
   p.DoMarker("Wiimote");
 }

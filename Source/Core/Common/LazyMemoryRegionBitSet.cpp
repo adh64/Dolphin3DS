@@ -3,6 +3,7 @@
 
 #include "Common/LazyMemoryRegionBitSet.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "Common/Align.h"
@@ -16,6 +17,16 @@ LazyMemoryRegionBitSet::LazyMemoryRegionBitSet(size_t bits) : m_bits(bits), m_va
 
 bool LazyMemoryRegionBitSet::Create(size_t bits)
 {
+#ifdef __3DS__
+  // Anything over 1 MiB of bits goes sparse; smaller sets (the block cache's valid_block, whose
+  // raw memory the JITs read) stay one flat allocation.
+  if (Common::AlignUp(bits, 32) / 8 > 1024 * 1024)
+  {
+    m_chunk_count = Common::DivideRoundingUp(bits, SPARSE_CHUNK_BITS);
+    m_chunks = std::make_unique<std::unique_ptr<u32[]>[]>(m_chunk_count);
+    return true;
+  }
+#endif
   m_pointer = reinterpret_cast<u32*>(m_region.Create(Common::AlignUp(bits, 32) / 8));
   if (!m_pointer)
   {
@@ -28,8 +39,49 @@ bool LazyMemoryRegionBitSet::Create(size_t bits)
 
 void LazyMemoryRegionBitSet::Clear()
 {
+#ifdef __3DS__
+  if (m_chunks)
+  {
+    for (size_t i = 0; i < m_chunk_count; ++i)
+      m_chunks[i].reset();
+    return;
+  }
+  if (!m_pointer)
+    return;
+#endif
   m_region.Clear();
 }
+
+#ifdef __3DS__
+u32* LazyMemoryRegionBitSet::SparseChunk(size_t bit, bool create)
+{
+  std::unique_ptr<u32[]>& chunk = m_chunks[bit / SPARSE_CHUNK_BITS];
+  if (!chunk && create)
+    chunk = std::make_unique<u32[]>(SPARSE_CHUNK_BITS / 32);  // value-initialised: all zero
+  return chunk.get();
+}
+
+void LazyMemoryRegionBitSet::SparseSetRange(size_t bits_start, size_t bits_end, bool value)
+{
+  size_t bit = bits_start;
+  while (bit < bits_end)
+  {
+    const size_t chunk_end = std::min(Common::AlignDown(bit, SPARSE_CHUNK_BITS) + SPARSE_CHUNK_BITS,
+                                      bits_end);
+    u32* const chunk = SparseChunk(bit, value);
+    if (chunk)
+    {
+      for (; bit < chunk_end; ++bit)
+      {
+        const u32 mask = 1U << (bit % 32);
+        u32& word = chunk[(bit % SPARSE_CHUNK_BITS) / 32];
+        word = value ? (word | mask) : (word & ~mask);
+      }
+    }
+    bit = chunk_end;
+  }
+}
+#endif
 
 void LazyMemoryRegionBitSet::CheckBitIndicesWriteable(size_t bits_start, size_t bits_end)
 {
@@ -43,6 +95,14 @@ void LazyMemoryRegionBitSet::SetBits(size_t bits_start, size_t bits_end)
 {
   if (bits_start >= bits_end)
     return;
+#ifdef __3DS__
+  if (m_chunks)
+  {
+    CheckBitIndexReadable(bits_end - 1);
+    SparseSetRange(bits_start, bits_end, true);
+    return;
+  }
+#endif
 
   CheckBitIndicesWriteable(bits_start, bits_end);
 
@@ -70,6 +130,14 @@ void LazyMemoryRegionBitSet::ClearBits(size_t bits_start, size_t bits_end)
 {
   if (bits_start >= bits_end)
     return;
+#ifdef __3DS__
+  if (m_chunks)
+  {
+    CheckBitIndexReadable(bits_end - 1);
+    SparseSetRange(bits_start, bits_end, false);
+    return;
+  }
+#endif
 
   CheckBitIndicesWriteable(bits_start, bits_end);
 

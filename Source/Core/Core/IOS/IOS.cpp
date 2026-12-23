@@ -337,6 +337,7 @@ EmulationKernel::~EmulationKernel()
 {
   m_system.GetCoreTiming().RemoveAllEvents(s_event_enqueue);
 
+  m_updated_devices.clear();
   m_device_map.clear();
   m_socket_manager.reset();
 }
@@ -544,6 +545,10 @@ void EmulationKernel::AddDevice(std::unique_ptr<Device> device)
 {
   ASSERT(device->GetDeviceType() == Device::DeviceType::Static);
   m_device_map.insert_or_assign(device->GetDeviceName(), std::move(device));
+
+  m_updated_devices.clear();
+  for (const auto& entry : m_device_map)
+    m_updated_devices.push_back(entry.second.get());
 }
 
 void EmulationKernel::AddStaticDevices()
@@ -756,7 +761,12 @@ std::optional<IPCReply> EmulationKernel::HandleIPCCommand(const Request& request
   }
 
   const u64 wall_time_after = Common::Timer::NowUs();
+#ifdef __3DS__
+  // Disc reads from the 3DS' SD card routinely take 10-50 ms. Only report real stalls.
+  constexpr u64 BLOCKING_IPC_COMMAND_THRESHOLD_US = 250'000;
+#else
   constexpr u64 BLOCKING_IPC_COMMAND_THRESHOLD_US = 2000;
+#endif
   if (wall_time_after - wall_time_before > BLOCKING_IPC_COMMAND_THRESHOLD_US)
   {
     WARN_LOG_FMT(IOS, "Previous request to device {} blocked emulation for {} microseconds.",
@@ -846,12 +856,12 @@ void EmulationKernel::UpdateIPC()
 void EmulationKernel::UpdateDevices()
 {
   // Check if a hardware device must be updated
-  for (const auto& entry : m_device_map)
+  for (auto it = m_updated_devices.begin(); it != m_updated_devices.end();)
   {
-    if (entry.second->IsOpened())
-    {
-      entry.second->Update();
-    }
+    Device& device = **it;
+    if (device.IsOpened())
+      device.Update();
+    it = device.HasUpdates() ? it + 1 : m_updated_devices.erase(it);
   }
 }
 

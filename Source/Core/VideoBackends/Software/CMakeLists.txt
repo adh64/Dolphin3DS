@@ -33,6 +33,34 @@ add_library(videosoftware
   VideoBackend.h
 )
 
+if(NINTENDO_3DS)
+  # No OpenGL on the 3DS: frames go to the Dolphin3DS frontend instead.
+  get_target_property(_sw_sources videosoftware SOURCES)
+  list(REMOVE_ITEM _sw_sources SWOGLWindow.cpp)
+  set_target_properties(videosoftware PROPERTIES SOURCES "${_sw_sources}")
+  target_sources(videosoftware PRIVATE SWCTRPresent.h SWCTRWindow.cpp)
+  # 3DS GPU renderer. make-shaders.sh assembles its vertex shaders (*.v.pica) into
+  # CTRGPUShader.inc.
+  target_sources(videosoftware PRIVATE
+    CTRGPU.cpp
+    CTRGPU.h
+    CTRGPUCopies.cpp
+    CTRGPUDraw.cpp
+    CTRGPUInternal.h
+    CTRGPUReport.cpp
+    CTRGPUState.cpp
+    CTRGPUTev.cpp
+    CTRGPUTev.h
+    CTRGPUTextures.cpp
+    CTRGPUWatchdog.cpp
+    CTRVertex.cpp
+    CTRVertex.h
+    CTRVertexCopy.cpp
+    CTRVertexCopy.h
+  )
+  target_link_libraries(videosoftware PRIVATE citro3d ctru)
+endif()
+
 target_link_libraries(videosoftware
 PUBLIC
   common

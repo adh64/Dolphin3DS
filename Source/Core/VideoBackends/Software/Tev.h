@@ -213,8 +213,15 @@ class Tev
 
   void Indirect(unsigned int stageNum, s32 s, s32 t);
 
+  // Depth test, blending and the EFB write for one pixel. `color` is changed by blending.
+  void WritePixel(s32 x, s32 y, s32 z, u8* color);
+
 public:
   s32 Position[3]{};
+  // Quad shading: more pixels of the same 2x2 quad ({x, y, z} each) that take this pixel's
+  // color. Each still gets its own depth test and blend. See Rasterizer::SetQuadShading.
+  s32 ExtraPixels[3][3]{};
+  int ExtraPixelCount = 0;
   u8 Color[2][4]{};  // must be RGBA for correct swap table ordering
   TextureCoordinateType Uv[8]{};
   s32 IndirectLod[4]{};

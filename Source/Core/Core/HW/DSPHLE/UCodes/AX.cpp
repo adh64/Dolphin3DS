@@ -3,6 +3,7 @@
 
 #include "Core/HW/DSPHLE/UCodes/AX.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <iterator>
@@ -460,6 +461,7 @@ void AXUCode::ProcessPBList(u32 pb_addr)
   // Samples per millisecond. In theory DSP sampling rate can be changed from
   // 32KHz to 48KHz, but AX always process at 32KHz.
   constexpr u32 spms = 32;
+  constexpr u32 ms_per_frame = 5;
 
   AXPB pb;
 
@@ -472,19 +474,33 @@ void AXUCode::ProcessPBList(u32 pb_addr)
 
     ReadPB(memory, pb_addr, pb);
 
-    PBUpdateData updates = LoadPBUpdates(memory, pb);
-
-    for (int curr_ms = 0; curr_ms < 5; ++curr_ms)
+    const bool has_updates =
+        std::ranges::any_of(pb.updates.num_updates, [](u16 count) { return count != 0; });
+    if (!has_updates && IsFarFromEnd(pb, ms_per_frame * spms))
     {
-      ApplyUpdatesForMs(curr_ms, pb, pb.updates.num_updates, updates);
-
-      ProcessVoice(static_cast<HLEAccelerator*>(m_accelerator.get()), pb, buffers, spms,
-                   ConvertMixerControl(pb.mixer_control),
+      // Nothing can change in the middle of the frame.
+      ProcessVoice(static_cast<HLEAccelerator*>(m_accelerator.get()), pb, buffers,
+                   ms_per_frame * spms, ConvertMixerControl(pb.mixer_control),
                    m_coeffs_checksum ? m_coeffs.data() : nullptr, false);
+    }
+    else
+    {
+      PBUpdateData updates{};
+      if (has_updates)
+        updates = LoadPBUpdates(memory, pb);
 
-      // Forward the buffers
-      for (auto& ptr : buffers.ptrs)
-        ptr += spms;
+      for (u32 curr_ms = 0; curr_ms < ms_per_frame; ++curr_ms)
+      {
+        ApplyUpdatesForMs(curr_ms, pb, pb.updates.num_updates, updates);
+
+        ProcessVoice(static_cast<HLEAccelerator*>(m_accelerator.get()), pb, buffers, spms,
+                     ConvertMixerControl(pb.mixer_control),
+                     m_coeffs_checksum ? m_coeffs.data() : nullptr, false);
+
+        // Forward the buffers
+        for (auto& ptr : buffers.ptrs)
+          ptr += spms;
+      }
     }
 
     WritePB(memory, pb_addr, pb);
@@ -730,10 +746,11 @@ void AXUCode::HandleMail(u32 mail)
 
   case MailState::WaitingForCmdListAddress:
     CopyCmdList(mail, m_cmdlist_size);
-    HandleCommandList();
     m_cmdlist_size = 0;
-    SignalWorkEnd();
     m_mail_state = MailState::WaitingForNextTask;
+    // Games expect the DSP to need some time for this (see SignalWorkEnd()). A frame has 3 ms on
+    // the Wii, and 5 ms on the GameCube.
+    m_dsphle->RunBesideCPU([this] { HandleCommandList(); }, [this] { SignalWorkEnd(); }, 1000);
     break;
 
   case MailState::WaitingForNextTask:

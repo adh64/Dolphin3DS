@@ -44,6 +44,7 @@ This file mainly deals with the [Drive I/F], however [AIDFR] controls
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Core/CoreTiming.h"
+#include "Core/HW/DSP.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/HW/SystemTimers.h"
@@ -156,6 +157,8 @@ void AudioInterfaceManager::Update(u64 userdata, s64 cycles_late)
 
 void AudioInterfaceManager::SetAIDSampleRate(SampleRate sample_rate)
 {
+  m_system.GetDSP().DiscardPlannedAudioDMAUpdate();
+
   if (sample_rate == SampleRate::AI32KHz)
   {
     m_control.AIDFR = AID_32KHz;

@@ -194,11 +194,47 @@ bool VolumeWii::Read(u64 offset, u64 length, u8* buffer, const Partition& partit
     read_buffer = std::make_unique<u8[]>(BLOCK_TOTAL_SIZE);
   }
 
+#ifdef __3DS__
+  // On the 3DS each SD card request costs far more than the bytes it moves, so a read that
+  // spans several encrypted blocks fetches up to BATCH_BLOCKS of them with one request and then
+  // decrypts them one at a time.
+  constexpr u64 BATCH_BLOCKS = 8;
+  std::unique_ptr<u8[]> batch_buffer;
+#endif
+
   while (length > 0)
   {
     // Calculate offsets
     u64 block_offset_on_disc = partition_data_offset + offset / BLOCK_DATA_SIZE * BLOCK_TOTAL_SIZE;
     u64 data_offset_in_block = offset % BLOCK_DATA_SIZE;
+
+#ifdef __3DS__
+    const u64 blocks_left = (data_offset_in_block + length + BLOCK_DATA_SIZE - 1) / BLOCK_DATA_SIZE;
+    if (m_has_encryption && blocks_left >= 2 && m_last_decrypted_block != block_offset_on_disc)
+    {
+      const u64 count = std::min(blocks_left, BATCH_BLOCKS);
+      if (!batch_buffer)
+        batch_buffer = std::make_unique<u8[]>(BATCH_BLOCKS * BLOCK_TOTAL_SIZE);
+      if (!m_reader->Read(block_offset_on_disc, count * BLOCK_TOTAL_SIZE, batch_buffer.get()))
+        return false;
+
+      for (u64 i = 0; i < count; ++i)
+      {
+        DecryptBlockData(batch_buffer.get() + i * BLOCK_TOTAL_SIZE, m_last_decrypted_block_data,
+                         aes_context);
+        m_last_decrypted_block = block_offset_on_disc + i * BLOCK_TOTAL_SIZE;
+
+        const u64 offset_in_block = i == 0 ? data_offset_in_block : 0;
+        const u64 copy_size = std::min(length, BLOCK_DATA_SIZE - offset_in_block);
+        memcpy(buffer, &m_last_decrypted_block_data[offset_in_block],
+               static_cast<size_t>(copy_size));
+        length -= copy_size;
+        buffer += copy_size;
+        offset += copy_size;
+      }
+      continue;
+    }
+#endif
 
     if (m_last_decrypted_block != block_offset_on_disc)
     {

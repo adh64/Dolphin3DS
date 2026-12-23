@@ -4,6 +4,7 @@
 #include "Common/IOFile.h"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #ifdef _WIN32
@@ -86,6 +87,15 @@ bool IOFile::Open(const std::string& filename, const char openmode[],
     m_file = std::fopen(filename.c_str(), openmode);
 
   m_good = m_file != nullptr;
+#endif
+
+#ifdef __3DS__
+  // newlib's stdio buffer is 1 KiB here, and a buffered fread of more than that reads most of it
+  // directly and the last part through the buffer: two SD card requests and an extra copy for
+  // each disc read. Read-only files (disc images above all) are read unbuffered instead, so each
+  // fread is one request of the size asked for.
+  if (m_good && openmode[0] == 'r' && std::strchr(openmode, '+') == nullptr)
+    std::setvbuf(m_file, nullptr, _IONBF, 0);
 #endif
 
   return m_good;

@@ -33,6 +33,8 @@
 #include "VideoBackends/Null/VideoBackend.h"
 #ifdef HAS_OPENGL
 #include "VideoBackends/OGL/VideoBackend.h"
+#endif
+#if defined(HAS_OPENGL) || defined(__3DS__)
 #include "VideoBackends/Software/VideoBackend.h"
 #endif
 #ifdef HAS_VULKAN
@@ -223,7 +225,11 @@ const std::vector<std::unique_ptr<VideoBackendBase>>& VideoBackendBase::GetAvail
 #ifdef __APPLE__
     backends.emplace(backends.begin(), std::make_unique<Metal::VideoBackend>());
 #endif
-#ifdef HAS_OPENGL
+#if defined(__3DS__)
+    // Dolphin3DS: the only backend that draws anything. The renderer for the 3DS's GPU is a part of
+    // it (CTRGPU.cpp), see docs/How-It-Works.md.
+    backends.emplace(backends.begin(), std::make_unique<SW::VideoSoftware>());
+#elif defined(HAS_OPENGL)
     backends.push_back(std::make_unique<SW::VideoSoftware>());
 #endif
     backends.push_back(std::make_unique<Null::VideoBackend>());

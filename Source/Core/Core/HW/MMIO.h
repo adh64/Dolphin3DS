@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstddef>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -171,12 +173,43 @@ private:
   // Each array contains NUM_MMIOS / sizeof (AccessType) because larger
   // access types mean less possible addresses (assuming aligned only
   // accesses).
+#ifdef __3DS__
+  // On the 3DS the six flat arrays took 9 MB of heap (458,752 handlers of 20 bytes), though only
+  // a few hundred addresses have handlers. Handlers are kept in pages of 32 instead, and a page
+  // is allocated the first time one of its handlers is registered or accessed. Handlers that are
+  // never registered still start empty and turn into the "invalid MMIO" handler on first use.
+  template <typename Handler, std::size_t Count>
+  class PagedHandlers
+  {
+  public:
+    Handler& operator[](std::size_t index)
+    {
+      std::unique_ptr<Page>& page = m_pages[index / PAGE_SIZE];
+      if (!page)
+        page = std::make_unique<Page>();
+      return (*page)[index % PAGE_SIZE];
+    }
+
+  private:
+    static constexpr std::size_t PAGE_SIZE = 32;
+    using Page = std::array<Handler, PAGE_SIZE>;
+    std::array<std::unique_ptr<Page>, (Count + PAGE_SIZE - 1) / PAGE_SIZE> m_pages{};
+  };
+
+  template <typename Unit>
+  struct HandlerArray
+  {
+    using Read = PagedHandlers<ReadHandler<Unit>, NUM_MMIOS / sizeof(Unit)>;
+    using Write = PagedHandlers<WriteHandler<Unit>, NUM_MMIOS / sizeof(Unit)>;
+  };
+#else
   template <typename Unit>
   struct HandlerArray
   {
     using Read = std::array<ReadHandler<Unit>, NUM_MMIOS / sizeof(Unit)>;
     using Write = std::array<WriteHandler<Unit>, NUM_MMIOS / sizeof(Unit)>;
   };
+#endif
 
   HandlerArray<u8>::Read m_read_handlers8;
   HandlerArray<u16>::Read m_read_handlers16;

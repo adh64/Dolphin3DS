@@ -170,7 +170,13 @@ NetKDRequestDevice::NetKDRequestDevice(EmulationKernel& ios, const std::string& 
   m_handle_mail = !ios.GetIOSC().IsUsingDefaultId() && !m_send_list.IsDisabled();
   m_scheduler_work_queue.Reset("WiiConnect24 Scheduler Worker");
 
+#ifndef __3DS__
   m_scheduler_timer_thread = std::thread([this] { SchedulerTimer(); });
+#else
+  // The 3DS build has no network access, and Nintendo's WiiConnect24 servers are gone, so the
+  // background timer would only wake up every minute to fail a download (the channels' weather
+  // and news tasks) and print errors. Requests a game makes itself still get answered.
+#endif
 }
 
 NetKDRequestDevice::~NetKDRequestDevice()

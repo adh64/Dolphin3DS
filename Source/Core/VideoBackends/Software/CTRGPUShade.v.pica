@@ -1,0 +1,216 @@
+; Dolphin3DS GPU renderer: vertex shader for the game's own vertices that also does most of what the
+; GameCube's transform unit does with colours and texture coordinates. Its uniforms are those of
+; VertexUniforms (CTRVertex.h), in the same order. (CTRGPUDraw.v.pica leaves the rest to the CPU.)
+
+.fvec transform[4]		; position -> clip space
+.fvec coords[6]			; u and v of each texture unit
+.fvec divisors[3]		; what these are divided by
+.fvec material[2]		; factor of the vertex colour, and what is added to that
+.fvec ambient[2]		; the same for the light that reaches everything
+.fvec view[3]			; position -> view space
+.fvec normals[3]		; normal -> view space
+
+; Five for each light. With `angle`, the cosine of the angle between the light's axis and the
+; direction to the vertex (or the vertex' normal, for specular lights):
+;   0  position       w: factor of the diffuse light, before..
+;   1  axis           w: ..this is added, and..
+;   2  factors of 1, angle and angle^2           w: ..this is the least that is left
+;   3  what that is divided by: factors of 1, distance and distance^2 (or angle and angle^2)
+;   4  colour
+.fvec lights[40]
+
+; How many there are of both kinds (less one), where the first one is, and how far apart they are.
+.ivec spot_lights
+.ivec specular_lights
+
+.bool is_lit
+.bool has_spot_lights
+.bool has_specular_lights
+; What a texture unit's coordinates are made from, if it isn't the vertex' own ones, and whether they
+; are divided.
+.bool uses_position0
+.bool uses_position1
+.bool uses_position2
+.bool uses_normal0
+.bool uses_normal1
+.bool uses_normal2
+.bool divides0
+.bool divides1
+.bool divides2
+
+; z: the largest factor for texture coordinates that are divided.
+.constf consts(0.0, 1.0, 1073741824.0, 0.0)
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+
+.alias inpos v0
+.alias inclr v1
+.alias intc0 v2
+.alias intc1 v3
+.alias intc2 v4
+.alias innrm v5
+
+.alias result r0		; the colour
+.alias light r1			; how much light there is
+.alias vpos r2			; position and normal in view space
+.alias vnrm r3
+.alias to_light r4
+.alias angles r5		; 1, angle, angle^2
+.alias distances r6		; 1, distance, distance^2
+.alias strength r7
+.alias zeros r8
+.alias pos r9
+.alias source r10
+.alias coord r11
+
+.entry shade
+.proc shade
+	mov pos.xyz, inpos.xyz
+	mov pos.w, consts.y
+	dp4 outpos.x, transform[0], pos
+	dp4 outpos.y, transform[1], pos
+	dp4 outpos.z, transform[2], pos
+	dp4 outpos.w, transform[3], pos
+
+	mul result, material[0], inclr
+	add result, material[1], result
+	ifu is_lit
+		mov zeros, consts.xxxx
+		mov angles, consts.yyyy
+		mov distances, consts.yyyy
+		dp4 vpos.x, view[0], pos
+		dp4 vpos.y, view[1], pos
+		dp4 vpos.z, view[2], pos
+		dp3 vnrm.x, normals[0], innrm
+		dp3 vnrm.y, normals[1], innrm
+		dp3 vnrm.z, normals[2], innrm
+		dp3 vnrm.w, vnrm, vnrm
+		rsq vnrm.w, vnrm.w
+		mul vnrm.xyz, vnrm.xyz, vnrm.www
+		mul light, ambient[0], inclr
+		add light, ambient[1], light
+
+		ifu has_spot_lights
+			for spot_lights
+				add to_light.xyz, lights[aL].xyz, -vpos.xyz
+				dp3 distances.z, to_light, to_light
+				rsq to_light.w, distances.z
+				mul distances.y, distances.z, to_light.w
+				mul to_light.xyz, to_light.xyz, to_light.www
+				dp3 angles.y, lights[aL+1], to_light
+				max angles.y, angles.y, zeros.y
+				mul angles.z, angles.y, angles.y
+				dp3 strength.x, lights[aL+2], angles
+				max strength.x, strength.x, zeros.x
+				dp3 strength.y, lights[aL+3], distances
+				rcp strength.y, strength.y
+				mul strength.x, strength.x, strength.y
+				dp3 strength.z, to_light, vnrm
+				mul strength.z, lights[aL].w, strength.z
+				add strength.z, lights[aL+1].w, strength.z
+				max strength.z, lights[aL+2].w, strength.z
+				mul strength.x, strength.x, strength.z
+				mad light, strength.xxxx, lights[aL+4], light
+			.end
+		.end
+
+		ifu has_specular_lights
+			for specular_lights
+				add to_light.xyz, lights[aL].xyz, -vpos.xyz
+				dp3 to_light.w, to_light, to_light
+				rsq to_light.w, to_light.w
+				mul to_light.xyz, to_light.xyz, to_light.www
+				dp3 strength.z, to_light, vnrm
+				; Nothing if the vertex faces away from the light.
+				sge strength.w, strength.z, zeros.z
+				dp3 angles.y, lights[aL+1], vnrm
+				max angles.y, angles.y, zeros.y
+				mul angles.y, angles.y, strength.w
+				mul angles.z, angles.y, angles.y
+				dp3 strength.x, lights[aL+2], angles
+				max strength.x, strength.x, zeros.x
+				dp3 strength.y, lights[aL+3], angles
+				rcp strength.y, strength.y
+				mul strength.x, strength.x, strength.y
+				mul strength.z, lights[aL].w, strength.z
+				add strength.z, lights[aL+1].w, strength.z
+				max strength.z, lights[aL+2].w, strength.z
+				mul strength.x, strength.x, strength.z
+				mad light, strength.xxxx, lights[aL+4], light
+			.end
+		.end
+
+		max light, light, zeros
+		min light, light, angles.xxxx
+		mul result, result, light
+	.end
+	mov outclr, result
+
+	; (u, v, 0, 1)
+	mov source, consts.xxxy
+	mov source.xy, intc0.xy
+	ifu uses_position0
+		mov source.xyz, inpos.xyz
+	.end
+	ifu uses_normal0
+		mov source.xyz, innrm.xyz
+	.end
+	mov coord, consts.xxxx
+	dp4 coord.x, coords[0], source
+	dp4 coord.y, coords[1], source
+	ifu divides0
+		dp4 source.w, divisors[0], source
+		rcp source.w, source.w
+		min source.w, consts.z, source.w
+		max source.w, -consts.z, source.w
+		mul coord.xy, coord.xy, source.ww
+	.end
+	mov outtc0, coord
+
+	; (u, v, 0, 1)
+	mov source, consts.xxxy
+	mov source.xy, intc1.xy
+	ifu uses_position1
+		mov source.xyz, inpos.xyz
+	.end
+	ifu uses_normal1
+		mov source.xyz, innrm.xyz
+	.end
+	mov coord, consts.xxxx
+	dp4 coord.x, coords[2], source
+	dp4 coord.y, coords[3], source
+	ifu divides1
+		dp4 source.w, divisors[1], source
+		rcp source.w, source.w
+		min source.w, consts.z, source.w
+		max source.w, -consts.z, source.w
+		mul coord.xy, coord.xy, source.ww
+	.end
+	mov outtc1, coord
+
+	; (u, v, 0, 1)
+	mov source, consts.xxxy
+	mov source.xy, intc2.xy
+	ifu uses_position2
+		mov source.xyz, inpos.xyz
+	.end
+	ifu uses_normal2
+		mov source.xyz, innrm.xyz
+	.end
+	mov coord, consts.xxxx
+	dp4 coord.x, coords[4], source
+	dp4 coord.y, coords[5], source
+	ifu divides2
+		dp4 source.w, divisors[2], source
+		rcp source.w, source.w
+		min source.w, consts.z, source.w
+		max source.w, -consts.z, source.w
+		mul coord.xy, coord.xy, source.ww
+	.end
+	mov outtc2, coord
+	end
+.end

@@ -9,7 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#else
+#elif !defined(__3DS__)
 #include <dlfcn.h>
 #endif
 
@@ -79,7 +79,10 @@ std::string DynamicLibrary::GetVersionedFilename(const char* libname, int major,
 
 bool DynamicLibrary::Open(const char* filename)
 {
-#ifdef _WIN32
+#if defined(__3DS__)
+  // Horizon homebrew is statically linked; there is no dynamic loader.
+  m_handle = nullptr;
+#elif defined(_WIN32)
   m_handle = reinterpret_cast<void*>(LoadLibraryA(filename));
 #else
   m_handle = dlopen(filename, RTLD_NOW);
@@ -92,9 +95,9 @@ void DynamicLibrary::Close()
   if (!IsOpen())
     return;
 
-#ifdef _WIN32
+#if defined(_WIN32)
   FreeLibrary(static_cast<HMODULE>(m_handle));
-#else
+#elif !defined(__3DS__)
   dlclose(m_handle);
 #endif
   m_handle = nullptr;
@@ -102,7 +105,9 @@ void DynamicLibrary::Close()
 
 void* DynamicLibrary::GetSymbolAddress(const char* name) const
 {
-#ifdef _WIN32
+#if defined(__3DS__)
+  return nullptr;
+#elif defined(_WIN32)
   return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(m_handle), name));
 #else
   return reinterpret_cast<void*>(dlsym(m_handle, name));

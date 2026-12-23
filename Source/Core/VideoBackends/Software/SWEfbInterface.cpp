@@ -465,6 +465,16 @@ void SetColor(u16 x, u16 y, u8* color)
   }
 }
 
+void SetRawColor(u16 x, u16 y, u8* color)
+{
+  SetPixelAlphaColor(GetColorOffset(x, y), color);
+}
+
+void SetRawDepth(u16 x, u16 y, u32 depth)
+{
+  SetPixelDepth(GetDepthOffset(x, y), depth);
+}
+
 void SetDepth(u16 x, u16 y, u32 depth)
 {
   if (bpmem.zmode.update_enable)

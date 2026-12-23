@@ -1,0 +1,1367 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// JitArm11: a PowerPC to 32-bit ARM (ARMv6K) recompiler for the Nintendo 3DS.
+//
+// Blocks are compiled like the cached interpreter builds its callback lists (same block
+// boundaries, same exception and timing checks), but into ARM code: common integer, compare,
+// load/store and branch instructions become native code that works on PowerPCState directly,
+// and everything else is a direct call to the interpreter's function for that instruction.
+//
+// Generated code runs between enter_code and the dispatcher (both generated once, at the start of
+// the code region): enter_code saves registers and jumps to the dispatcher or straight to a
+// block, the dispatcher looks the PC up in a table and jumps to the block, and every block ends
+// with a jump back to the dispatcher, or straight to the next block once that block exists
+// ("block linking"). The dispatcher returns to C++ at the end of the timing slice, when the CPU
+// state changes, or when the next block isn't in the table.
+//
+// In generated code:
+//   r4 = &PowerPCState.cr (the other members and the JIT's own data are at small offsets from
+//   there), r5 = the downcount.
+//   r6-r11 hold guest registers (the GPRs, CTR and LR): the register cache. Values are loaded on
+//   first use, and changed ones are written back before anything that reads PowerPCState
+//   (interpreter calls, HLE, block exits).
+//   r12 and lr hold host addresses of guest base registers (the base cache), for all the loads and
+//   stores through that register.
+//   r0-r3 are scratch.
+//   d3-d14 hold FPRs (the FPR cache), d0-d2 are scratch, and s30 has a constant.
+//
+// The CPU is in big-endian mode there, except around calls: games' data is big-endian, so loads
+// and stores just work. What generated code reads and writes in PowerPCState is big-endian, too
+// (see BigEndianState.h). Values that everyone else uses as they are, like pc and msr, get reversed
+// by the code, or by the compiler if it knows them.
+//
+// Memory: MEM1 and MEM2 are each in one piece in host memory, and all programs map them to the same
+// addresses, so (guest address) + (a constant) is the host address. A block is compiled for where
+// its loads and stores went when it ran first: usually MEM1. If one goes elsewhere, the block is
+// left there, and compiled again for that. Nothing has to be checked to notice: there's no memory
+// at the host address then, so the load or store raises a data abort, which leads to its access
+// exit (see JitArm11_AccessExits.cpp). On systems where that doesn't work, the code compares the
+// address, but only once for each value of a register, whatever small constants get added to it.
+// What goes elsewhere is looked up in a page table, or left to the MMU.
+//
+// Floating point: PowerPC registers hold doubles, but nearly all values in games are singles, and
+// the 3DS computes with singles much faster. So singles stay singles: in the VFP registers, where
+// both halves of a paired single fit into one D register, and in PowerPCState, which has room for
+// both formats (see PowerPC::PairedSingles). A block is compiled for the formats that the FPRs have
+// when it runs first. Its entry checks those it relies on, all at once. Blocks that go on in this
+// one skip that if they know the formats already.
+//
+// What keeps the code short:
+//   - AnalyzeBlock finds out which registers, CR fields and carries are still needed at every
+//     point, looking a little past the block's exits too: results nobody reads aren't stored.
+//     After functions return, that's most registers (see JitArm11_Returns.cpp).
+//   - Known values (li, lis and what follows from them) aren't computed when the block runs.
+//   - A compare is done right at the branch that tests it, which then uses the ARM flags.
+//   - A block that loops to itself keeps its registers from one round to the next.
+//   - r1, r2 and r13 point at the stack and at small data for good, which is checked where they
+//     change instead of where they are used. For r2 and r13, the host addresses are kept ready.
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <functional>
+#include <initializer_list>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "Common/CodeBlock.h"
+#include "Common/CommonTypes.h"
+#include "Core/HW/CPU.h"
+#include "Core/PowerPC/BigEndianState.h"
+#include "Core/PowerPC/BranchHistory.h"
+#include "Core/PowerPC/JitArm11/Arm11Emitter.h"
+#include "Core/PowerPC/JitArm11/Arm11Scheduler.h"
+#include "Core/PowerPC/JitArm11/JitArm11Context.h"
+#include "Core/PowerPC/JitCommon/JitBase.h"
+#include "Core/PowerPC/JitCommon/JitCache.h"
+#include "Core/PowerPC/MMU.h"
+#include "Core/PowerPC/PPCAnalyst.h"
+
+// Slow paths of loads and stores, called from generated code.
+namespace JitArm11Helpers
+{
+u32 ReadU8Helper(PowerPC::MMU* mmu, u32 address);
+u32 ReadU16Helper(PowerPC::MMU* mmu, u32 address);
+u32 ReadU32Helper(PowerPC::MMU* mmu, u32 address);
+void WriteU8Helper(PowerPC::MMU* mmu, u32 value, u32 address);
+void WriteU16Helper(PowerPC::MMU* mmu, u32 value, u32 address);
+void WriteU32Helper(PowerPC::MMU* mmu, u32 value, u32 address);
+u64 ReadU64Helper(PowerPC::MMU* mmu, u32 address);
+void WriteU64Helper(PowerPC::MMU* mmu, u32 address, u32 low, u32 high);
+// The interpreter's exact double to single conversion, for stfs of a double.
+u32 ConvertToSingleHelper(u32 low, u32 high);
+u32 ConvertToSingleFTZHelper(u32 low, u32 high);
+// The estimate instructions. Values are passed as their bits: singles (two for paired ones), or
+// the words of a double.
+u32 ReciprocalHelper(u32 value);
+u64 ReciprocalPairHelper(u32 ps0, u32 ps1);
+u64 ReciprocalSquareRootHelper(u32 low, u32 high);
+u64 ReciprocalSquareRootPairHelper(u32 ps0, u32 ps1);
+}  // namespace JitArm11Helpers
+
+class JitArm11CodeBlock : public Common::CodeBlock<Arm11Gen::Arm11Emitter, false>
+{
+public:
+  void UseRegion(u8* code_region, size_t size)
+  {
+    region = code_region;
+    region_size = size;
+    total_region_size = size;
+    ResetCodePtr();
+  }
+  void ForgetRegion()
+  {
+    // The region is static memory, not something CodeBlock may free.
+    region = nullptr;
+    region_size = 0;
+    total_region_size = 0;
+  }
+
+private:
+  void PoisonMemory() override;
+};
+
+class JitArm11;
+
+class JitArm11BlockCache final : public JitBaseBlockCache
+{
+public:
+  explicit JitArm11BlockCache(JitArm11& jit);
+
+  void DestroyBlock(JitBlock& block) override;
+
+private:
+  void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
+  void WriteDestroyBlock(const JitBlock& block) override;
+
+  JitArm11& m_arm11;
+  // The block DestroyBlock is working on: its own exits need no unlinking.
+  const JitBlock* m_destroying = nullptr;
+};
+
+class JitArm11 : public JitBase, public JitArm11CodeBlock
+{
+public:
+  // Blocks by address, for the dispatcher: a table in front of the block cache. Each address has a
+  // set of two entries, with the last one that was added first. Aligned so that a set never lies in
+  // two cache lines.
+  struct DispatchEntry
+  {
+    PowerPC::BigEndian<u32> tag;  // effective address ^ feature flags
+    PowerPC::BigEndian<const u8*> entry;
+  };
+  struct alignas(16) DispatchSet
+  {
+    std::array<DispatchEntry, 2> entries;
+  };
+  // (A big game has some ten thousand blocks.)
+  static constexpr u32 DISPATCH_BITS = 14;
+  static constexpr u32 DISPATCH_SETS = 1U << DISPATCH_BITS;
+
+  explicit JitArm11(Core::System& system);
+  JitArm11(const JitArm11&) = delete;
+  JitArm11(JitArm11&&) = delete;
+  JitArm11& operator=(const JitArm11&) = delete;
+  JitArm11& operator=(JitArm11&&) = delete;
+  ~JitArm11() override;
+
+  [[nodiscard]] bool Init() override;
+  void Shutdown() override;
+
+  bool HandleFault(uintptr_t access_address, SContext* ctx) override { return false; }
+  void ClearCache() override;
+
+  void Run() override;
+  void SingleStep() override;
+
+  void Jit(u32 address) override;
+  // Microseconds spent compiling so far.
+  static u64 GetCompileTime() { return s_compile_time.load(std::memory_order_relaxed); }
+
+  // Details of CpuProfile::Activity::Compile. The rest of that is the way from block to block.
+  static constexpr u32 COMPILING = 1;
+  static constexpr u32 WATCHING = 2;
+  // Asks for a report in dolphin.log of what the CPU thread spends its time on, and of the game's
+  // busiest code. There's one at the end, too.
+  static void RequestProfile() { s_profile_requested.store(true, std::memory_order_relaxed); }
+
+  void EraseSingleBlock(const JitBlock& block) override;
+  std::vector<MemoryStats> GetMemoryStats() const override;
+
+  std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const override;
+  std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const override;
+
+  JitBaseBlockCache* GetBlockCache() override { return &m_block_cache; }
+  const char* GetName() const override { return "JitArm11"; }
+  const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
+
+  // What a block may be compiled for, though it's not certain.
+  enum class Speculation : u32
+  {
+    Address,  // a load or store goes to a part of the RAM, or to the gather pipe
+    GQR,      // a GQR has the value it had then
+  };
+  // What generated code says when that wasn't so. This follows the call in the code.
+  struct SpeculationExit
+  {
+    u32 pc;  // the instruction that needs to be compiled differently
+    u32 block_address;
+    u32 resume_pc;               // where the program goes on
+    u32 cycles_and_speculation;  // (the cycles until then) * 256 + speculation
+  };
+  // Called from generated code.
+  void OnSpeculationFailed(const SpeculationExit& exit);
+  const u8* RepairFormats(u32 address);
+  void OnSummaryOverflow();
+
+private:
+  friend class JitArm11BlockCache;
+  using Reg = Arm11Gen::Reg;
+  using FixupBranch = Arm11Gen::FixupBranch;
+  using EnterCodeFunction = void (*)(void* ppc_reg, const u8* entry);
+
+  static constexpr Reg PPC_REG = Arm11Gen::R4;
+  static constexpr Reg DOWNCOUNT_REG = Arm11Gen::R5;
+  // What a call leaves on the stack: the tag of its return address, and LR.
+  static constexpr u32 CALL_ENTRY_REGS = (1U << 0) | (1U << 14);
+  // How much of a destroyed block's entries gets overwritten.
+  static constexpr size_t REDIRECT_WORDS = 3;
+  // r3-r11 and lr: ten registers keep the stack 8-byte aligned for calls.
+  static constexpr u32 SAVED_REGS = 0x0FF8 | (1U << 14);
+  static constexpr u32 RESTORED_REGS = 0x0FF8 | (1U << 15);
+
+  bool DoJit(u32 address, JitBlock* b, u32 next_pc);
+  void GenerateAsmRoutines();
+  // Runs generated code from the dispatcher (entry == nullptr) or from a block's entry.
+  void EnterCode(const u8* entry)
+  {
+    reinterpret_cast<EnterCodeFunction>(const_cast<u8*>(m_enter_code))(&m_ppc_state.cr, entry);
+  }
+  void RunCode(const u8* entry);
+  void PrepareToRun();
+  void RunBlock();
+
+  // --- Memory for blocks ---
+
+  // This is in front of each block's code.
+  struct BlockHeader
+  {
+    JitBlock* block;  // nullptr once it's been erased
+    u8* next;         // the header after the block's code
+  };
+  static BlockHeader* GetHeader(u8* begin) { return reinterpret_cast<BlockHeader*>(begin); }
+  static constexpr u32 CACHE_LINE_SIZE = 32;
+
+  // A part of the code region that's filled from its start to its end, again and again: the oldest
+  // blocks make room for new ones.
+  struct CodeRing
+  {
+    u8* begin = nullptr;
+    u8* end = nullptr;
+    // Free space: from where the next block goes to the oldest one that's still there.
+    u8* next_block = nullptr;
+    u8* oldest_block = nullptr;
+    // The end of the last block before the free space at the end of the ring (while newer blocks
+    // are being placed at its start).
+    u8* last_block_end = nullptr;
+    bool was_full = false;
+
+    size_t GetSize() const { return static_cast<size_t>(end - begin); }
+    size_t GetFreeSpace() const { return static_cast<size_t>(oldest_block - next_block); }
+    void Reset()
+    {
+      next_block = last_block_end = begin;
+      oldest_block = end;
+    }
+  };
+  bool MakeRoom(CodeRing* ring, size_t size);
+  bool CompileBlock(u32 address, CodeRing* ring, size_t room);
+
+  // A game spends most of its time in a few hundred blocks. Those are compiled a second time, with
+  // more effort: each becomes the way that the program usually goes from there. To know that, the
+  // interpreter runs the program for a while the next times it gets there. Hot blocks have a ring
+  // of their own, so that they're close to each other, and don't have to make room for code that
+  // runs only once.
+  bool IsHot(u32 address) const { return m_hot_blocks.contains(address); }
+  void CountHotCandidate(u32 address);
+  bool HasToWatch(u32 address);
+  void WatchPath();
+
+  // --- Memory ---
+
+  // Where a load or store goes, as far as the code is compiled for that.
+  enum class Target : u8
+  {
+    MEM1,
+    MEM2,
+    GatherPipe,
+    Anywhere,
+  };
+  // The parts of the RAM that the code reaches by adding a constant to the guest address.
+  static constexpr u32 RAM_AREAS = 2;
+  static constexpr bool IsRamArea(Target target) { return target <= Target::MEM2; }
+  struct RamArea
+  {
+    u32 address = 0;  // the cached one, which programs use
+    u32 size = 0;
+    u32 host_offset = 0;  // (host address) - (guest address)
+    bool usable = false;  // whether the data BATs map all of it there
+    bool traps = false;   // whether accesses that go elsewhere raise data aborts, which get caught
+    bool operator==(const RamArea&) const = default;
+  };
+  const RamArea& GetRamArea(Target target) const { return m_ram_areas[static_cast<u32>(target)]; }
+  // MEM1 or MEM2 if the address is there, else Anywhere.
+  Target FindRamArea(u32 address) const;
+  // Where a load or store goes when its registers have these values.
+  Target FindTarget(UGeckoInstruction inst, u32 ra_value, u32 rb_value) const;
+
+  void RebuildHostPageTable();
+  bool BatsChanged() const;
+  // The host address for an effective address in RAM (by the data BATs), or 0.
+  u32 HostAddress(u32 address) const
+  {
+    const u32 page = m_host_page_table[address >> PowerPC::BAT_INDEX_SHIFT];
+    return page != 0 ? page + address : 0;
+  }
+
+  // --- The profile (JitArm11_Profile.cpp) ---
+
+  void CountSliceEnd();
+  void AssignSliceEnds();
+  void LogProfile();
+
+  void RememberInDispatchTable(u32 address, const u8* entry);
+  void ForgetInDispatchTable(const JitBlock& block);
+  void ClearDispatchTable();
+  void FreeDispatchTable();
+
+  // --- What AnalyzeBlock finds out (JitArm11_Analysis.cpp) ---
+
+  // Guest registers the register cache can hold: r0-r31, CTR and LR.
+  static constexpr u32 GUEST_CTR = 32;
+  static constexpr u32 GUEST_LR = 33;
+  static constexpr u32 GUEST_COUNT = 34;
+  static constexpr u16 NEVER = 0xFFFF;
+  static constexpr s16 NO_CALL = -1;
+
+  // Liveness masks: a bit for each guest register, then CR fields 0-7 and XER[CA].
+  static constexpr u64 LIVE_GPRS = 0xFFFFFFFF;
+  static constexpr u64 LIVE_GUESTS = (u64{1} << GUEST_COUNT) - 1;
+  static constexpr u64 LIVE_CA = u64{1} << (GUEST_COUNT + 8);
+  static constexpr u64 LIVE_ALL_REGS = (u64{1} << (GUEST_COUNT + 9)) - 1;
+  static constexpr u64 LiveGuest(u32 guest) { return u64{1} << guest; }
+  static constexpr u64 LiveCR(u32 field) { return u64{1} << (GUEST_COUNT + field); }
+  // And a second mask for the FPRs: their ps0 in bits 0-31, their ps1 in bits 32-63.
+  static constexpr u64 LivePS0(u32 fpr) { return u64{1} << fpr; }
+  static constexpr u64 LivePS1(u32 fpr) { return u64{1} << (fpr + 32); }
+  static constexpr u64 LivePS(u32 fpr) { return LivePS0(fpr) | LivePS1(fpr); }
+
+  struct LiveSet
+  {
+    u64 regs = 0;
+    u64 fprs = 0;
+    constexpr LiveSet operator|(const LiveSet& other) const
+    {
+      return {regs | other.regs, fprs | other.fprs};
+    }
+    constexpr LiveSet operator&(const LiveSet& other) const
+    {
+      return {regs & other.regs, fprs & other.fprs};
+    }
+    constexpr LiveSet operator~() const { return {~regs, ~fprs}; }
+    LiveSet& operator|=(const LiveSet& other) { return *this = *this | other; }
+    LiveSet& operator&=(const LiveSet& other) { return *this = *this & other; }
+    bool operator==(const LiveSet&) const = default;
+    constexpr bool IsEmpty() const { return (regs | fprs) == 0; }
+  };
+  static constexpr LiveSet LIVE_ALL = {LIVE_ALL_REGS, ~u64{0}};
+
+  // What an instruction reads and overwrites.
+  struct Effects
+  {
+    LiveSet in;
+    LiveSet out;
+  };
+  static Effects GetEffects(UGeckoInstruction inst, const GekkoOPInfo* info);
+  static void AddFloatEffects(UGeckoInstruction inst, Effects* effects);
+
+  struct OpInfo
+  {
+    Effects effects;
+    LiveSet live_after;   // still needed when the block goes on after this instruction
+    LiveSet live_exit;    // still needed at the target of this (branch) instruction
+    LiveSet live_target;  // the same, before counting what the block itself says about a loop
+    // Guest registers this instruction uses (0xFF: more than four), and when each is read next.
+    u8 guest_count = 0;
+    bool hooked = false;     // HLE replaces or watches this instruction
+    bool can_leave = false;  // a branch or other instruction that may end the block
+    bool always_leaves = false;
+    bool loops = false;  // branches back to the start of the block
+    std::array<u8, 4> guests{};
+    std::array<u16, 4> next_read{};
+    // The same for the FPRs, of which no instruction uses more.
+    u8 fpr_count = 0;
+    std::array<u8, 4> fprs{};
+    std::array<std::array<u16, 2>, 4> fpr_next_read{};
+    // A compare that's left to the branch testing it: how many instructions later that is.
+    u8 compare_distance = 0;
+    bool compare_again = false;  // the next instruction is another branch testing it
+    // For an fcmpu or fcmpo that's left to the branch: a cror on the way there that adds this bit
+    // of the CR field (0: less, 1: greater) to its EQ bit; -1: none.
+    s8 compare_or = -1;
+    // Where a load or store goes.
+    Target target = Target::Anywhere;
+    bool loads_double = false;  // lfd: the value most likely isn't a single's
+    // Loads and stores from here on through the same (possibly moving) base register.
+    u16 base_uses = 0;
+    u16 base_region = 0;
+    bool base_again = false;  // not the first access of its region
+    bool merged = false;      // done together with the instruction before
+    // In a short skip: only runs if the branch before says so. And the guest registers it writes
+    // whose old values are needed if it doesn't.
+    bool conditional = false;
+    u64 kept = 0;
+    // The function it's in, if the block has followed the call: an index into m_followed_calls.
+    s16 call = NO_CALL;
+    // mtlr: that function's return address, which its caller has saved, comes back.
+    bool restores_return_address = false;
+  };
+  // For each guest register and half of an FPR, the index of the next instruction that reads it.
+  struct NextReads
+  {
+    std::array<u16, GUEST_COUNT> guests;
+    std::array<std::array<u16, 2>, 32> fprs;
+    NextReads()
+    {
+      guests.fill(NEVER);
+      fprs.fill({NEVER, NEVER});
+    }
+    bool operator==(const NextReads&) const = default;
+  };
+  void AnalyzeBlock(u32 next_pc);
+  void AnalyzeCalls();
+  void FindCompareBranch(u32 index);
+  void AnalyzeLoop(u32 next_pc);
+  static u32 ExitAddress(const PPCAnalyst::CodeOp& op);
+  void AnalyzeBases();
+  // What the GPRs will have at some point of a block that's about to run for the first time, as far
+  // as that's easy to tell. Only good for guesses.
+  struct ValueHints
+  {
+    std::array<u32, 32> value;
+    u32 known;  // bit mask
+    bool IsKnown(u32 guest) const { return ((known >> guest) & 1) != 0; }
+  };
+  void UpdateHints(UGeckoInstruction inst, const Effects& effects, ValueHints* hints) const;
+  Target GuessTarget(UGeckoInstruction inst, const ValueHints& hints) const;
+  bool GuessLoadsDouble(UGeckoInstruction inst, const ValueHints& hints) const;
+  LiveSet AnalyzeLiveness(const LiveSet& loop_live, const NextReads& loop_next_read,
+                          NextReads* next_read);
+  // A compare whose operands still have their values, but which hasn't been done yet.
+  struct Compare
+  {
+    bool valid = false;
+    bool is_signed = false;
+    bool is_float = false;
+    u8 field = 0;
+    u8 a = 0;        // guest register, or FPR
+    s8 b = -1;       // guest register, or -1: compare with imm; or FPR
+    u8 half = 0;     // of FPRs
+    s8 or_bit = -1;  // see OpInfo::compare_or
+    u32 imm = 0;
+  };
+  // At most one for each CR field.
+  using Compares = std::array<Compare, 8>;
+  static bool DecodeCompare(UGeckoInstruction inst, Compare* compare);
+  static bool MaySetSummaryOverflow(UGeckoInstruction inst);
+  static LiveSet CompareOperands(const Compare& compare);
+
+  // --- What's needed after the block (JitArm11_Returns.cpp) ---
+
+  // Looks at the code there.
+  LiveSet LiveAt(u32 address, PPCAnalyst::ReturnTracker returns, int branches = 1);
+  LiveSet LiveAtExit(const PPCAnalyst::CodeOp& op, PPCAnalyst::ReturnTracker returns);
+  bool CheckCalls();
+  LiveSet FindReads(u32 address, LiveSet registers, int branches) const;
+  LiveSet LiveAfterReturn(u32 address) const;
+  struct SimpleFunction
+  {
+    LiveSet writes;
+    std::vector<u32> returns;  // the addresses of its return instructions
+  };
+  std::optional<SimpleFunction> LookAtFunction(u32 address) const;
+
+  // The registers for arguments, apart from those that are for results, too: r5-r10 and f2-f8.
+  static constexpr LiveSet GetArguments() { return {0x000007E0, 0x000001FC000001FC}; }
+  // What a function leaves undefined: r0, r5-r12, f0, f2-f13, CTR, LR, XER[CA], and all CR fields
+  // but CR1 (not worth it: only set before calls) to CR4.
+  static constexpr LiveSet GetUndefinedAfterReturn()
+  {
+    return {0x00001FE1 | LiveGuest(GUEST_CTR) | LiveGuest(GUEST_LR) | LIVE_CA | LiveCR(0) |
+                LiveCR(5) | LiveCR(6) | LiveCR(7),
+            0x00003FFD00003FFD};
+  }
+
+  // --- The register cache (JitArm11_RegCache.cpp) ---
+
+  static constexpr std::array<Reg, 6> CACHE_REGS = {Arm11Gen::R6, Arm11Gen::R7,  Arm11Gen::R8,
+                                                    Arm11Gen::R9, Arm11Gen::R10, Arm11Gen::R11};
+  // What a VFP register has of an FPR. The first single is in the high half, which is where VLDR
+  // puts it when it loads a pair in big-endian mode.
+  enum class FPForm : u8
+  {
+    None,
+    Double,     // D: ps0
+    Single,     // high S: ps0
+    Duplicate,  // high S: both ps0 and ps1, which are the same
+    Pair,       // high S: ps0, low S: ps1
+  };
+  static constexpr bool IsSingleForm(FPForm form) { return form >= FPForm::Single; }
+  static constexpr bool HasPS1(FPForm form) { return form >= FPForm::Duplicate; }
+  // The S register for a half of an FPR.
+  static constexpr u32 HalfReg(u32 dreg, u32 half) { return dreg * 2 + 1 - half; }
+  // How PowerPCState has an FPR's ps0. (ps1 is always a single.)
+  enum class FPFormat : u8
+  {
+    Single,
+    Double,
+    Unknown,  // that's only known when the code runs
+  };
+
+  // Where the values of the guest registers are at some point of the block. Code that leaves the
+  // main path (far code) works with a copy of the state at the branch.
+  struct RegState
+  {
+    std::array<s8, GUEST_COUNT> host;      // index into CACHE_REGS, or -1
+    std::array<u32, GUEST_COUNT> value{};  // for constants
+    u64 loaded = 0;                        // the host register holds the current value
+    u64 constant = 0;                      // the value is known: value[guest]
+    u64 dirty = 0;                         // PowerPCState doesn't have the current value yet
+    // GPRs that are known to have an address in MEM1 or MEM2, and those with a multiple of 4.
+    std::array<u32, RAM_AREAS> in_ram{};
+    u32 aligned = 0;
+
+    std::array<s8, 32> fpr_host;  // D register, or -1
+    std::array<FPForm, 32> fpr_form{};
+    u32 fpr_dirty = 0;  // PowerPCState doesn't have what the VFP register has yet
+    // The formats that PowerPCState has the FPRs in, for those where that may have changed since
+    // the block's entry. (Each bit is only in one of these.)
+    u32 fpr_single = 0;
+    u32 fpr_double = 0;
+    u32 fpr_unknown = 0;
+
+    // The gather pipe: the index of the base register that has its write pointer, or -1; whether
+    // PowerPCState has an older one; and how many bytes were written since the last check.
+    s8 pipe_base = -1;
+    bool pipe_dirty = false;
+    u16 pipe_unchecked = 0;
+
+    s16 call = NO_CALL;  // see OpInfo
+
+    RegState()
+    {
+      host.fill(-1);
+      fpr_host.fill(-1);
+    }
+  };
+  // A branch out of the main path, with the register state there.
+  struct SlowBranch
+  {
+    FixupBranch branch;
+    RegState regs;
+  };
+  SlowBranch BranchToSlow(Arm11Gen::Cond cond) { return {B(cond), m_regs}; }
+  void InitRegCache();
+  void BeginOp(u32 index);
+  u16 NextRead(u32 guest) const { return m_next_read.guests[guest]; }
+  // Whether anything reads one of these from the current instruction on, before it's overwritten.
+  bool IsNeeded(const LiveSet& set) const
+  {
+    const LiveSet needed = m_info->effects.in | m_info->live_after | m_info->live_exit;
+    return !(needed & set).IsEmpty();
+  }
+  int AllocateCacheReg(u32 guest);
+  void ReleaseCacheReg(u32 guest);
+  void LockCacheRegs() { m_cache_locked = (1U << CACHE_REGS.size()) - 1; }  // no more allocations
+  bool IsConstant(u32 guest) const { return (m_regs.constant & LiveGuest(guest)) != 0; }
+  u32 ConstantValue(u32 guest) const { return m_regs.value[guest]; }
+  // The guest register's value as an operand: an immediate if it's a suitable constant.
+  Arm11Gen::Operand2 ReadOperand(u32 guest, Reg scratch);
+  Reg ReadGuest(u32 guest, Reg scratch);        // a register holding the guest register
+  Reg ReadGuestOnce(u32 guest, Reg scratch);    // doesn't take a cache register for it
+  Reg ReadGuestOrZero(u32 guest, Reg scratch);  // rA|0
+  // For far code: from the given state, which stays as it is.
+  Reg ReadStateGuest(const RegState& regs, u32 guest, Reg scratch);
+  void CopyGuestToGuest(u32 dest, u32 source);
+  // Where to compute a new value of the guest register, and what to do once it's there. A slow
+  // path must be branched to before the first FinishGuest of an instruction.
+  Reg DestGuest(u32 guest, Reg scratch);
+  void FinishGuest(u32 guest, Reg reg, bool keep_base = false);
+  void FinishGuestInState(u32 guest);  // PowerPCState has the new value already
+  void FinishConstant(u32 guest, u32 value, bool keep_base = false);
+  static void SetConstant(RegState* regs, u32 guest, u32 value);
+  void MarkWritten(u32 guest);
+  // Writes the changed values among these to PowerPCState. Uses R3.
+  void EmitStores(const RegState& regs, const LiveSet& live);
+  void EmitGuestStores(const RegState& regs, u64 guests);
+  void EmitReload(const RegState& regs, const RegState& before, u64 changed);
+  void FlushRegs(const LiveSet& set = LIVE_ALL);  // write back changed values; they stay cached
+  void FlushGuests(u64 guests);
+  void ForgetRegs(const LiveSet& set);  // PowerPCState's values may have changed
+
+  // What's known about an address in a guest register.
+  struct Facts
+  {
+    Target area = Target::Anywhere;  // MEM1 or MEM2: it's there
+    bool aligned = false;            // it's a multiple of 4
+  };
+  Facts GetFacts(u32 guest) const;
+  void SetFacts(u32 guest, const Facts& facts);
+  // The same for the value plus an offset. Programs don't go from the RAM to somewhere else that
+  // way.
+  static Facts MoveFacts(const Facts& facts, u32 offset);
+
+  // Registers that programs point at MEM1 for good: r1, r2 and r13.
+  static constexpr std::array<u8, 3> STEADY_GUESTS = {1, 2, 13};
+  static constexpr u64 STEADY_GUEST_MASK = (u64{1} << 1) | (u64{1} << 2) | (u64{1} << 13);
+  static constexpr int SteadyIndex(u32 guest)
+  {
+    return guest == 13 ? 2 : guest == 1 || guest == 2 ? static_cast<int>(guest) - 1 : -1;
+  }
+  bool IsSteady(u32 guest) const;
+  // After instructions that change them. If one doesn't point there anymore, the block is left at
+  // resume_pc.
+  void EmitSteadyGuestUpdates(u32 resume_pc, u32 cycles);
+  void UpdateSteadyGuests();
+
+  // --- The FPR cache (JitArm11_FPRCache.cpp) ---
+
+  static constexpr u32 FPR_CACHE_FIRST = 3;
+  static constexpr u32 FIRST_KEPT_FPR = 8;  // calls keep d8-d15
+  static constexpr u32 FPR_CACHE_LAST = 14;
+  static constexpr u32 ONE_REG = 30;  // s30 = 1.0f
+
+  void InitFPRCache();
+  FPForm GetForm(u32 fpr) const { return m_regs.fpr_form[fpr]; }
+  bool IsFPRDirty(u32 fpr) const { return ((m_regs.fpr_dirty >> fpr) & 1) != 0; }
+  u16 NextFPRRead(u32 fpr) const
+  {
+    return std::min(m_next_read.fprs[fpr][0], m_next_read.fprs[fpr][1]);
+  }
+  static constexpr u64 LiveHalf(u32 fpr, u32 half) { return LivePS0(fpr) << (half * 32); }
+  static constexpr u64 HalvesOf(FPForm form, u32 fpr)
+  {
+    return HasPS1(form) ? LivePS(fpr) : LivePS0(fpr);
+  }
+  // Whether anything reads these after the current instruction.
+  bool IsFPRLive(u64 halves) const
+  {
+    return ((m_info->live_after.fprs | m_info->live_exit.fprs) & halves) != 0;
+  }
+  // Whether the instruction has to work with ps0 as a double, because it is or may be one.
+  bool IsDoubleOperand(u32 fpr);
+  u32 AllocateFPReg(u32 fpr);
+  void ReleaseFPR(u32 fpr);
+  void SetFPReg(u32 fpr, u32 dreg, FPForm form);  // the D register has the FPR's value now
+  void LockFPR(u32 fpr) { m_fpr_cache_locked |= 1U << m_regs.fpr_host[fpr]; }
+  // Each of these gets a value into a VFP register, in a form that has it as a single (LoadSingle),
+  // that has both halves (LoadPair), or in any form (LoadDouble), unless it's there already. Uses
+  // R2, R3 and the scratch VFP registers.
+  void LoadSingle(u32 fpr);
+  void LoadPair(u32 fpr);
+  void LoadDouble(u32 fpr);
+  // Then these name the register: S for a half of a single form, D for ps0 as a double, which may
+  // first have to be converted into the scratch register.
+  u32 SingleReg(u32 fpr, u32 half = 0) const
+  {
+    return HalfReg(static_cast<u32>(m_regs.fpr_host[fpr]), GetForm(fpr) == FPForm::Pair ? half : 0);
+  }
+  u32 DoubleReg(u32 fpr, u32 scratch);
+  // D[dreg] = a half of the FPR as a double, whatever it is, from PowerPCState. Changes the flags.
+  void EmitLoadAnyAsDouble(const RegState& regs, u32 fpr, u32 half, u32 dreg);
+  // For far code: a D register with a half of the FPR as a double, which may be the scratch one.
+  u32 EmitReadStateFPR(const RegState& regs, u32 fpr, u32 half, u32 scratch);
+  // Before an instruction that only writes ps0: ps1 goes to PowerPCState.
+  void KeepPS1(u32 fpr);
+  // The register for a new value of the FPR. The current value may be in it.
+  u32 DestFPR(u32 fpr);
+  // The same, but not a register that has one of these singles.
+  u32 DestFPRExcept(u32 fpr, std::initializer_list<u32> sregs);
+  // A register for a new value of dest that has source's ps0 (both halves if pair) already. It
+  // isn't one that has these singles.
+  u32 DestFPRWithCopy(u32 dest, u32 source, bool pair, std::initializer_list<u32> sregs);
+  void FinishFPR(u32 fpr, u32 dreg, FPForm form);
+  // The same for a loaded double that nothing in the block reads: D[dreg]. PowerPCState gets it as
+  // a single if it has one's value. Uses R0-R3, d1 and d2, and changes the flags.
+  void FinishLoadedDouble(u32 fpr, u32 dreg);
+  void FlushFPRs(u64 halves);
+  void ForgetFPRs(u64 halves);
+  void ForgetUnusedFPRs();
+
+  // --- The formats of the FPRs ---
+
+  // Bit masks of FPRs whose ps0 PowerPCState has in another format from now on.
+  struct FormatChanges
+  {
+    u32 to_single = 0;
+    u32 to_double = 0;
+  };
+  // The format of ps0 in PowerPCState. If that's the one from the block's entry, UseFormat makes
+  // sure that the entry checks it, while PeekFormat says "unknown" if it doesn't do so already.
+  FPFormat UseFormat(const RegState& regs, u32 fpr);
+  FPFormat PeekFormat(const RegState& regs, u32 fpr) const;
+  // PowerPCState is to have ps0 in this format: adds that to the changes if it isn't so already.
+  void AddFormatChange(const RegState& regs, u32 fpr, FPFormat format, FormatChanges* changes);
+  void EmitFormatChanges(const FormatChanges& changes);  // uses R3
+  static void ApplyFormatChanges(RegState* regs, const FormatChanges& changes);
+  void ForgetFormats(u32 fprs);
+  // Writes what the VFP register has of the FPR to PowerPCState, but only these halves.
+  void EmitFPRStore(const RegState& regs, u32 fpr, u64 halves, FormatChanges* changes);
+  void EmitFPRStores(const RegState& regs, u64 halves);
+  // The code between the block's start and its main path has room for the entry for calls and the
+  // check. It's written once all other code exists.
+  void ReserveEntry();
+  void EmitEntry(JitBlock* b);
+  // After the interpreter has written these FPRs, whose format isn't known then: if it's much
+  // better for what comes next to have a single, the block is left at resume_pc if it's a double.
+  void EmitSingleGuard(u32 fprs, u32 resume_pc, u32 cycles);
+  void EmitTestAny(Reg reg, u32 mask);
+  // For linking: the formats of the FPRs after such an exit, which comes next in the link data.
+  void NoteExitFormats(const RegState& regs, u64 halves, JitBlock::LinkData* link);
+
+  // What to save around a call: registers it doesn't keep, but the code after it needs.
+  struct KeptRegs
+  {
+    bool bases = false;
+    u8 first_fpr = 0;  // D registers
+    u8 fpr_count = 0;
+    // The gather pipe's write pointer, as in RegState. C++ may need it, and move it.
+    s8 pipe_base = -1;
+    bool pipe_dirty = false;
+  };
+  KeptRegs GetKeptRegs() const;
+
+  // --- The base cache ---
+
+  struct HostBase
+  {
+    s8 guest = -1;
+    bool pinned = false;             // kept for the whole loop
+    Target area = Target::Anywhere;  // where it's right; an access through it finds out if it is
+  };
+  // In place of a guest register: the base register has the gather pipe's write pointer.
+  static constexpr s8 GATHER_PIPE_BASE = GUEST_COUNT;
+  static constexpr std::array<Reg, 2> BASE_REGS = {Arm11Gen::R12, Arm11Gen::LR};
+  static constexpr u32 BASE_REG_MASK = (1U << 12) | (1U << 14);
+  static bool IsBaseAccess(UGeckoInstruction inst);     // rA plus a constant
+  static bool IsIndexedAccess(UGeckoInstruction inst);  // (rA|0) + rB
+  static bool IsBaseStore(UGeckoInstruction inst);
+  static bool ReadsOnlyAddress(UGeckoInstruction inst);
+  static bool IsBaseUpdate(UGeckoInstruction inst, u32 guest);
+  static s32 BaseUpdateOffset(UGeckoInstruction inst);
+  // Whether a load or store is much better, or only possible, with an address that's a multiple of
+  // 4: those of floating point values, which the VFP can do itself then, and of many registers.
+  bool NeedsAlignment(UGeckoInstruction inst) const;
+  int FindBase(u32 guest) const;
+  u16 NextBaseUse(u32 guest) const;
+  int AllocateBase(u32 guest);
+  void ReleaseBase(int index);
+  // The index of a base register with the host address for the guest register, which is in that
+  // part of the RAM. -1 if it isn't worth one. trap: see EmitBaseLookup.
+  int UseBase(u32 guest, Target area, bool trap);
+  // Goes on only if the address is in that part of the RAM and (if aligned) a multiple of 4, by
+  // leaving the block otherwise. access_pc: the access this is for. Changes R1.
+  void EmitRamCheck(Reg address, Target area, bool aligned, u32 access_pc);
+  // host = the host address, right after such a check or without one.
+  void EmitCheckedHostAddress(Reg host, Reg address, Target area);
+  void EmitHostAddress(Reg host, Reg address, Target area);
+  // host = the host address for the guest register's value. Checks what isn't known yet, unless
+  // that's left to the access (trap). Changes R0 and R1.
+  void EmitBaseLookup(Reg host, u32 guest, Target area, bool aligned, u32 access_pc, bool trap);
+  // Goes on only if the guest register makes the access go to the gather pipe, as it did before:
+  // its value is known then.
+  void EmitGatherPipeGuard(UGeckoInstruction inst, u32 access_pc);
+  void MoveBase(int index, s32 offset);
+  void ForgetBase(u32 guest);
+  // These two come before the call or whatever else is the reason for them.
+  void ForgetUnusedBases();
+  void ForgetBases();
+  bool HaveBases() const { return m_bases[0].guest >= 0 || m_bases[1].guest >= 0; }
+
+  // --- Speculation ---
+
+  // Where the program goes on if the block has to be left at this point, because something it was
+  // compiled for turned out not to be so.
+  struct ResumePoint
+  {
+    u32 pc = 0;
+    u32 cycles = 0;  // until then
+  };
+  // pc: the instruction that needs to be compiled differently.
+  void AddSpeculationExit(const SlowBranch& failed, Speculation speculation, u32 pc);
+  void EmitSpeculationExit(const RegState& regs, const Compares& compares, Speculation speculation,
+                           u32 pc, const ResumePoint& resume);
+
+  // --- Access exits (JitArm11_AccessExits.cpp) ---
+
+  // Whether data aborts lead to the exits, with all registers as they were. Runs some generated
+  // code to find out.
+  bool TestAccessExits();
+  bool RunAccessExitTest();
+  // Whether the other addresses that programs use don't lead to any memory of the app's, at the
+  // distance of this part of the RAM.
+  static bool HasOnlyItsOwnMemory(Target target, const RamArea& area);
+  // Whether an access that was meant for this part of the RAM, but goes elsewhere, can be left to
+  // its access exit.
+  bool CanTrap(Target target) const
+  {
+    return m_may_trap && IsRamArea(target) && GetRamArea(target).traps;
+  }
+  // The next instruction in the main path is a load or store that may turn out to go somewhere
+  // else. If it raises a data abort, the block is left there, like with AddSpeculationExit.
+  void AddAccessExit();
+  void EmitAccessExitTable(const u8* entry);  // after the far code, which has the exits
+  // How much code a block may have for its table to work.
+  static constexpr size_t MAX_ROOM_WITH_ACCESS_EXITS = 0x40000;
+  // Called when there was a data abort: returns the exit, or nullptr if the instruction has none.
+  static const u8* FindAccessExit(void* jit, const u8* abort_pc);
+  // While one of these exists, the current thread's data aborts lead to the access exits.
+  class AbortCatcher
+  {
+  public:
+    explicit AbortCatcher(JitArm11& jit);
+    ~AbortCatcher();
+    AbortCatcher(const AbortCatcher&) = delete;
+    AbortCatcher& operator=(const AbortCatcher&) = delete;
+
+  private:
+    const bool m_active;
+  };
+
+  // --- Loops ---
+
+  void EmitLoopEntry();
+  void EmitLoopEntryFPRs();
+  void EmitLoopBack(u32 cycles, const LiveSet& live);
+  bool CanLoopBackFPRs(const LiveSet& live);
+  void EmitLoopBackFPRs(const LiveSet& live);
+
+  // --- Block exits (JitArm11.cpp) ---
+
+  // Block linking. A linkable exit is a NOP until its destination block exists, then
+  // "BGT destination" (taken while the timing slice lasts); after it comes the way through the
+  // dispatcher.
+  void EmitExitStores(const RegState& regs, const LiveSet& live);  // comes first; keeps R0
+  void EmitExit(const RegState& regs, u32 destination, u32 cycles, const LiveSet& live);
+  void EmitIdleExit(const RegState& regs, u32 destination, u32 cycles);
+  void EmitIndirectExit(const RegState& regs, u32 cycles);  // to the address in R0
+  // Calls and returns of functions.
+  void EmitCallExit(const RegState& regs, u32 destination, u32 return_address, u32 cycles,
+                    const LiveSet& live);
+  void EmitIndirectCallExit(const RegState& regs, u32 return_address, u32 cycles);  // to R0
+  void EmitReturnExit(const RegState& regs, u32 cycles, const LiveSet& live);       // to LR
+  void EmitReturnAddress(const RegState& regs, u32 return_address, const LiveSet& live, Reg reg);
+  void EmitReturnPoint(u32 return_address);
+  void EmitEntriesForCalls(const RegState& regs);  // comes after the stores; keeps R0 and R1
+  u32 GetReturnTagBits(bool is_call) const;
+  void EmitNpcExit(const RegState& regs, u32 cycles);  // to PowerPCState's npc
+  void EmitExceptionExit(const RegState& regs, u32 pc, u32 cycles);
+  // To resume_pc, by way of C++ (blocks may have been erased).
+  void EmitSlowExit(const RegState& regs, u32 resume_pc, u32 cycles);
+  void EmitSubtractCycles(u32 cycles);
+  void EmitJumpWithAddress(u32 address, const u8* target);  // R0 = address, B target
+  void EmitDispatch(u32 address);
+  void LinkExit(const JitBlock::LinkData& source, const JitBlock* dest);
+  void DestroyBlockEntry(const JitBlock& block);
+  void PatchBranch(u8* location, u32 opcode, const void* target);
+  void CommitPatches();  // makes patched exits visible to instruction fetch
+
+  // Calls from generated code into C++, which wants the CPU in little-endian mode. Anything that
+  // may look at the time, or change how long the slice lasts, needs the downcount.
+  void EmitCall(const void* function);
+  void EmitTimedCall(const void* function);
+  // Tells the MMU which instruction it works for: where that may turn out to be a wrong address.
+  // Uses R12.
+  void EmitPCForMessages(u32 pc);
+  bool IsFPUOn() const;
+  void EmitFPUUnavailable(u32 pc, u32 cycles);  // ends the block
+  void WriteCheckBreakpoint(u32 address);
+  void WriteHLECall(u32 address, u32 hook_index);
+  bool HandleFunctionHooking(u32 address);
+  void FallBackToInterpreter(const PPCAnalyst::CodeOp& op, bool check_exceptions);
+  void EmitInterpreterCall(UGeckoInstruction inst, const GekkoOPInfo* info);
+  void StorePC(u32 pc, u32 npc);
+
+  // Code placed after the block's main code (slow paths), reached by a branch.
+  void AddFarCode(const Arm11Gen::FixupBranch& branch, std::function<void()> emit);
+  void EmitFarCode();
+  // Once all code that branches into the main path exists.
+  void ScheduleMainPath(const JitBlock& b);
+
+  // The slow path runs the whole instruction again in the interpreter, then goes on after it.
+  // moved_base: a base register the main path moved (by base_offset) after the branch.
+  void AddInterpreterFallback(const SlowBranch& slow, UGeckoInstruction inst, int moved_base = -1,
+                              s32 base_offset = 0);
+  void BeginCall(const KeptRegs& kept);
+  void EndCall(const KeptRegs& kept);
+  // The place in the main path where far code comes back to: no peephole optimization across it.
+  const u8* MarkReturnPoint() { return m_return_point = GetCodePtr(); }
+
+  // Native instructions. Each returns false to fall back to the interpreter, and must not have
+  // changed any state then.
+  bool CompileNative(const PPCAnalyst::CodeOp& op);
+  // The instructions in short skips become conditional ARM instructions, instead of being branched
+  // over.
+  static bool CanRunConditionally(UGeckoInstruction inst);
+  void CompileConditional(const PPCAnalyst::CodeOp& op);
+  bool IsConditional() const { return GetCondition() != Arm11Gen::CC_AL; }
+  bool CompileInteger(UGeckoInstruction inst);
+  bool CompileRotate(UGeckoInstruction inst);
+  bool FoldInteger(UGeckoInstruction inst);  // when the result is known
+  bool CompileCompare(UGeckoInstruction inst);
+  bool CompileLoadStore(UGeckoInstruction inst);
+  bool CompileLoadStoreMultiple(UGeckoInstruction inst);  // lmw, stmw
+  bool CompileDcbz(UGeckoInstruction inst);
+  bool CompileDcbf(UGeckoInstruction inst);
+  bool CompileBranch(UGeckoInstruction inst);
+  bool CompileConditionLogic(UGeckoInstruction inst);  // crand and friends, mcrf
+  bool CompileSystemRegister(UGeckoInstruction inst);
+  bool CompileMfmsr(UGeckoInstruction inst);
+  bool CompileMtmsr(UGeckoInstruction inst);
+  bool CompileFloatLoadStore(UGeckoInstruction inst);
+  bool CompileFloat(UGeckoInstruction inst);            // opcodes 59 and 63
+  bool CompilePaired(UGeckoInstruction inst);           // opcode 4 arithmetic and moves
+  bool CompilePairedLoadStore(UGeckoInstruction inst);  // psq_l, psq_st and their forms
+
+  bool CompileShiftRightAlgebraic(UGeckoInstruction inst);
+  bool CompileDivideByPowerOf2(UGeckoInstruction inst);
+
+  // Integer helpers.
+  void FinishResult(u32 guest, Reg reg, bool rc);  // FinishGuest, and CR0 for the Rc forms
+  void FinishRecordForm(u32 guest, Reg reg);
+  bool NeedsCarry() const { return (m_info->live_after.regs & LIVE_CA) != 0; }
+  void LoadCarry(Reg scratch);   // host C flag = XER[CA]
+  void StoreCarry(Reg scratch);  // XER[CA] = host C flag, if anything reads it
+  bool MoveBaseWithGuest(u32 rd, u32 ra, u32 value);
+  void EmitMultiply(Reg d, Reg a, u32 value);
+  void EmitRotateAndMask(Reg d, Reg s, u32 shift, u32 mask);
+
+  // Condition register helpers.
+  // Stores CR[field] from the flags of a compare; low is 0 if it came out equal. Keeps the flags.
+  void EmitCRField(u32 field, bool is_signed, Reg low);
+  void EmitCRFromResult(Reg value);  // CR0 from a result, without the flags
+  Arm11Gen::Cond EmitTestCRBit(u32 bit);
+  void EmitReadCRBit(u32 bit, Reg dest);
+  void EmitWriteCRBit(u32 bit, Reg value, int known);
+  bool IsSupervisorMode() const;
+  void EmitTakenBranch(const PPCAnalyst::CodeOp& op, u32 cycles);
+  void EmitBranchToRegister(RegState* regs, u32 guest, bool link, u32 pc, u32 cycles,
+                            const LiveSet& live);
+
+  // Does the compare and returns the register that is 0 if it came out equal; it's only right if
+  // needs_low. Uses R0-R2.
+  Reg EmitCompareFlags(const Compare& compare, bool needs_low);
+  void EmitFloatCompareFlags(const Compare& compare);
+  void EmitCompareField(const Compare& compare, Reg low);  // stores the CR field from the flags
+  void EmitFloatCRField(const Compare& compare);
+  bool SetFlagsWithLastResult(u32 guest);
+  // In far code that leaves the block: the CR fields of the compares still to be done.
+  void EmitPendingCompares(const Compares& compares, const RegState& regs);
+
+  // Memory access helpers.
+  struct Address
+  {
+    enum class Kind
+    {
+      Base,      // the host address reg + offset
+      Constant,  // the guest address value
+      General,   // the guest address reg + offset
+    };
+    Kind kind = Kind::General;
+    Reg reg = Arm11Gen::R0;
+    s32 offset = 0;
+    bool writeback = false;  // Base: reg moves by offset
+    bool aligned = false;    // Base: the address is a multiple of 4 ...
+    bool trap = false;       // ... or in RAM only if the access raises no data abort
+    bool indexed = false;    // Base: the host address is reg + index; offset is 0
+    Reg index = Arm11Gen::R0;
+    u32 value = 0;
+  };
+  // The part of the RAM where the current instruction's access through the guest register goes, as
+  // far as that's known or worth assuming, else Anywhere.
+  Target GetAccessArea(u32 guest);
+  // may_trap: the instruction does nothing before the first access, which raises a data abort if it
+  // needs an aligned address and hasn't one. (Checks that were left to it aren't repeated.)
+  Address GetAddress(u32 ra, s32 offset, bool update, bool may_trap = true);
+  // rA gets the address, for the update forms with a constant offset. This comes after the access,
+  // except where rA has it already: if it isn't known where that goes.
+  void FinishUpdate(u32 ra, const Address& address);
+  bool IsUpdatedFirst(u32 ra) { return !IsConstant(ra) && !IsRamArea(GetAccessArea(ra)); }
+  Address GetIndexedAddress(u32 ra, u32 rb, bool update);
+  Address GetTrappingIndexedAddress(u32 ra, u32 rb);
+  Address GetGuestAddress(u32 ra, u32 rb);  // (rA|0) + rB, and never as a host address
+  // For an address that's the guest register's value plus a multiple of 4, if the current
+  // instruction needs that to be one, too. Returns whether it is.
+  bool EnsureAlignment(u32 guest, Address* address, bool trap);
+  // Comes right before the first instruction that accesses the RAM.
+  void BeginAccess(const Address& address)
+  {
+    if (address.trap)
+      AddAccessExit();
+  }
+  bool CanUseFastMemory() const;
+  bool HasUsualCodeAddresses() const;
+  bool PrepareBaseAccess(Reg* base, s32* offset, u32 size, bool writeback);
+  Reg FoldOffset(Reg base, s32* offset, s32 limit, Reg scratch);
+  Reg EmitPageLookup(Reg reg, s32 offset);
+
+  // Loads leave the value in dest. byte_reverse is for lwbrx and lhbrx.
+  void EmitLoad(const Address& address, u32 size, bool sign_extend, bool byte_reverse, Reg dest);
+  void EmitReadCall(u32 size, bool sign_extend, bool byte_reverse, Reg dest, const KeptRegs& kept,
+                    std::optional<u32> pc = {});
+
+  struct StoreValue
+  {
+    Reg reg = Arm11Gen::R2;
+    bool byte_reverse = false;  // the instruction stores the bytes in reverse: stwbrx, sthbrx
+    bool is_known = false;
+    u32 known = 0;  // what to store, in the low bits of this
+  };
+  StoreValue ReadStoreValue(u32 guest, u32 size, bool byte_reverse);
+  Reg EmitStoreOperand(const StoreValue& value, u32 size);
+  void EmitStore(const Address& address, u32 size, const StoreValue& value);
+  void EmitWriteCall(const StoreValue& value, u32 size, const KeptRegs& kept,
+                     std::optional<u32> pc = {});
+
+  // The effective address that all programs use for the write gather pipe.
+  static constexpr u32 GATHER_PIPE_ADDRESS = 0xCC008000;
+  bool IsGatherPipe(u32 address) const;
+  // A write in the main path: this returns the register with the write pointer, EmitAppend stores
+  // the value there and moves the pointer, and then comes FinishGatherPipeWrite.
+  Reg PrepareGatherPipeWrite();
+  void EmitAppend(Reg pointer, const StoreValue& value, u32 size);
+  void FinishGatherPipeWrite(Reg pointer, u32 bytes);
+  // The same in the far code of a store whose address turned out to be the gather pipe's, with
+  // EmitReadGatherPipePointer first. Goes on at done.
+  void FinishFarGatherPipeWrite(Reg pointer, const KeptRegs& kept, const u8* done);
+  int UseGatherPipeBase();
+  Reg EmitReadGatherPipePointer(int pipe_base, Reg scratch);
+  void EmitGatherPipeCheck();
+  void EmitGatherPipeCall(const KeptRegs& kept);
+  static s32 AccessOffset(UGeckoInstruction inst);  // of a load or store with a constant offset
+
+  // Floating point helpers (JitArm11_FloatingPoint.cpp).
+  enum class FPArith
+  {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    MAdd,
+    MSub,
+    NMAdd,
+    NMSub,
+  };
+  static bool DecodeArith(UGeckoInstruction inst, FPArith* op);
+  // One operation: S registers in, S register out. For the multiply-adds, d has the value of b
+  // already if in_place.
+  void EmitSingleArith(FPArith op, u32 d, u32 a, u32 b, u32 c, bool in_place);
+  void EmitDoubleArith(FPArith op, u32 d, u32 a, u32 b, u32 c);
+  void EmitForce25Bit(u32 d, u32 source);
+  FPForm FormOfSingleResult(u32 fpr) const;
+  // The register for a new pair, whose halves are written by two operations that read these S
+  // registers. ps1_first: the order that needs, so that neither destroys what the other reads.
+  u32 DestForHalves(u32 fpr, std::initializer_list<u32> sources0,
+                    std::initializer_list<u32> sources1, bool* ps1_first);
+  bool LoadPairOperands(std::initializer_list<u32> fprs);
+  bool CompileArith(UGeckoInstruction inst, FPArith op);
+  bool CompilePairedArith(FPArith op, u32 fd, u32 fa, u32 fb, u32 fc, u32 c_half_0, u32 c_half_1);
+  bool CompilePairedSum(UGeckoInstruction inst);
+  void EmitPairOfMoves(u32 fd, u32 fa, u32 a_half, u32 fb, u32 b_half);
+  bool CopyFPRInMemory(u32 dest, u32 source);
+  bool CompileFloatMove(UGeckoInstruction inst);
+  bool CompilePairedMove(UGeckoInstruction inst);
+  bool CompileFloatCompare(UGeckoInstruction inst);
+  bool CompileFloatSelect(UGeckoInstruction inst);
+  bool CompilePairedSelect(UGeckoInstruction inst);
+  bool CompileFloatToInteger(UGeckoInstruction inst);
+  bool CompileRoundToSingle(UGeckoInstruction inst);
+  bool CompileEstimate(UGeckoInstruction inst);
+  // Whether the next instruction that reads the FPR computes with doubles.
+  bool IsNextUseDouble(u32 fpr) const;
+
+  // FP loads and stores (JitArm11_LoadStoreFloating.cpp): of one or two words, or a doubleword.
+  enum class FPSize
+  {
+    Word,        // S
+    TwoWords,    // any two S, for stores
+    DoubleWord,  // D: a double or a pair of singles
+  };
+  // Where an access goes in host memory, if that's known to be in RAM.
+  struct HostAccess
+  {
+    bool in_ram = false;
+    bool aligned = false;  // the address is a multiple of 4 (or the access traps)
+    Reg base = Arm11Gen::R1;
+    s32 offset = 0;
+  };
+  HostAccess PrepareFloatAccess(const Address& address, FPSize size);
+  // A word goes to the register's high half.
+  void EmitFloatLoad(const Address& address, FPSize size, u32 dreg);
+  void EmitFloatReadCall(FPSize size, u32 dreg, const KeptRegs& kept, std::optional<u32> pc = {});
+  // What a store writes: two S registers for TwoWords, else only the first counts (for DoubleWord
+  // either half of the D register).
+  struct FloatValue
+  {
+    u32 first = 0;
+    u32 second = 0;
+  };
+  void EmitFloatStore(const Address& address, FPSize size, const FloatValue& value);
+  void EmitFloatToRegs(FPSize size, const FloatValue& value);  // R2, and R3 for the second word
+  void EmitFloatWriteCall(FPSize size, const FloatValue& value, const KeptRegs& kept,
+                          std::optional<u32> pc = {});
+  void EmitFloatAppend(Reg pointer, FPSize size, const FloatValue& value);
+  // How a double that isn't a single's value becomes one: as stfs does it, as psq_st does it, or
+  // rounded, for psq_st with integers.
+  enum class ToSingle
+  {
+    Truncate,
+    FlushToZero,
+    Round,
+  };
+  // An S register with half of the FPR as a single, for a store: where it is, or the scratch one.
+  u32 ReadSingleToStore(u32 fpr, u32 half, u32 scratch, ToSingle conversion);
+  // Both halves. The scratch registers are those of d0.
+  FloatValue ReadPairToStore(u32 fpr, ToSingle conversion);
+  static FPSize SizeOfPair(const FloatValue& value);
+  // R0, R1 = the words of a double. bases: the base registers are in use.
+  void EmitToSingle(u32 sreg, ToSingle conversion, bool bases);
+  u32 ReadDoubleToStore(u32 fpr);  // the same as a D register; scratch: d0
+  void CompileQuantizedLoad(UGeckoInstruction inst, const Address& address, bool with_ps1, u32 type,
+                            u32 scale);
+  static int UsedGQR(UGeckoInstruction inst);      // by psq_l, psq_st and their forms, or -1
+  static u32 WrittenGQRs(UGeckoInstruction inst);  // by mtspr: a bit mask
+  // Makes sure that the GQR has the value the block is compiled for, m_gqr_value, by leaving the
+  // block otherwise. Returns false if that keeps changing for the instruction at pc.
+  bool PrepareGQR(u32 index, u32 pc);
+
+  JitArm11Context& m_context;
+  DispatchSet& GetDispatchSet(u32 address)
+  {
+    return m_dispatch_table[(address >> 2) % DISPATCH_SETS];
+  }
+  DispatchSet* m_dispatch_table = nullptr;
+  // For every 128 KiB page of effective addresses, (host pointer of the page) - (page address) if
+  // data accesses there may go straight to host memory, else 0.
+  std::array<PowerPC::BigEndian<u32>, PowerPC::BAT_PAGE_COUNT> m_host_page_table{};
+  std::array<RamArea, RAM_AREAS> m_ram_areas{};
+  std::array<u32, 16> m_bat_snapshot{};
+  u32 m_hid4_snapshot = 0;
+  u32 m_sdr_snapshot = 0;
+  bool m_dcache_snapshot = false;
+  bool m_dce_snapshot = false;  // HID0[DCE], which dcbz needs
+  bool m_bat_snapshot_valid = false;
+  // Bit masks of STEADY_GUESTS: whether they point at MEM1, and blocks make sure of that when they
+  // change them; and whether there are blocks that don't.
+  u32 m_steady = 0;
+  u32 m_steady_unchecked = 0;
+  std::array<u32, STEADY_GUESTS.size()> m_steady_losses{};  // how often a program changed that
+
+  struct FarCode
+  {
+    Arm11Gen::FixupBranch branch;
+    std::function<void()> emit;
+  };
+  std::vector<FarCode> m_far_code;
+  const u8* m_return_point = nullptr;
+
+  // The loads and stores of the block that may raise a data abort, and where to go on then.
+  struct AccessExit
+  {
+    const u8* access;
+    const u8* exit;
+  };
+  std::vector<AccessExit> m_access_exits;
+  Arm11Gen::Scheduler m_scheduler{PPC_REG};
+  std::vector<u32> m_fixed_instructions;  // for the scheduler
+  bool m_catches_aborts = false;
+  bool m_may_trap = false;  // for the current block
+  // How far behind the instruction that raised a data abort the system says that it happened.
+  u32 m_abort_pc_offset = 0;
+
+  std::vector<OpInfo> m_op_info;
+  // Runs of loads and stores through the same base register.
+  struct BaseRegion
+  {
+    Target target = Target::Anywhere;
+    bool is_guess = true;
+    bool aligned = false;  // some need a multiple of 4: those of the VFP, lmw and stmw
+    u16 uses = 0;
+  };
+  std::vector<BaseRegion> m_base_regions;
+  LiveSet m_live_at_end;  // still needed after the block's last instruction
+  // The calls that the block has followed.
+  struct FollowedCall
+  {
+    u32 return_address;
+    s16 caller;  // the call that this one is inside of
+    // Where the block has code that leaves entries for this call and those around it.
+    const u8* entries_code = nullptr;
+  };
+  std::vector<FollowedCall> m_followed_calls;
+  s16 m_call_at_end = NO_CALL;
+  u32 m_op_index = 0;
+  const OpInfo* m_info = nullptr;
+  // Physical addresses of the code LiveAt looked at: the block depends on it.
+  struct AddressRange
+  {
+    u32 start;
+    u32 end;
+  };
+  std::vector<AddressRange> m_looked_at;
+
+  RegState m_regs;
+  std::array<s8, CACHE_REGS.size()> m_cache_guest{};  // the guest in each cache register, or -1
+  u32 m_cache_locked = 0;                             // cache registers this instruction uses
+  NextReads m_next_read;
+  NextReads m_first_read;    // m_next_read at the start of the block
+  u32 m_steady_written = 0;  // which of STEADY_GUESTS still have to be checked
+
+  std::array<s8, 16> m_fpr_cache_guest{};  // the FPR in each D register, or -1
+  u32 m_fpr_cache_locked = 0;              // D registers this instruction uses
+
+  // The FPRs (bit masks) at the block's entry: those that PowerPCState has as doubles, those that
+  // it has in either format, and those that the entry has to check (which are none of the latter).
+  u32 m_entry_doubles = 0;
+  u32 m_mixed_fprs = 0;
+  u32 m_checked_fprs = 0;
+  u32 m_paired_fprs = 0;  // operands of paired single arithmetic
+  // The exits (indices into the block's link data) and the FPRs that have the formats from the
+  // block's entry there. Those are only known if they get checked.
+  struct ExitFormats
+  {
+    size_t link;
+    u32 unchanged_fprs;
+  };
+  std::vector<ExitFormats> m_exit_formats;
+  // What's known from earlier failures of a block's check, by the block's address.
+  struct FormatNotes
+  {
+    u32 repairs = 0;
+    bool compiled_again = false;
+    u32 mixed = 0;
+  };
+  std::unordered_map<u32, FormatNotes> m_format_notes;
+  u32 m_format_repairs = 0;  // since the last report
+
+  // GQRs the block has checked, and the values it's compiled for.
+  u32 m_gqr_checked = 0;
+  std::array<u32, 8> m_gqr_value{};
+  std::unordered_map<u32, u32> m_gqr_failures;  // by address of the instruction
+
+  // Loops to the start of the block.
+  static constexpr u32 NO_LOOP = 0xFFFFFFFF;
+  u32 m_loop_end = NO_LOOP;     // index of the last instruction before a way back
+  bool m_loops_at_end = false;  // the block's end is its start
+  bool m_in_loop = false;
+  const u8* m_loop_entry = nullptr;
+  RegState m_loop_regs;  // at the loop entry
+  std::array<HostBase, 2> m_loop_bases{};
+
+  std::array<HostBase, 2> m_bases{};
+  // Where loads and stores went that turned out not to go where the code expected.
+  std::unordered_map<u32, Target> m_access_targets;
+
+  ResumePoint m_resume;
+  Compares m_compares;
+  // The next instruction is a branch that tests the same compare as this one, whose flags are still
+  // there, and EmitCompareFlags returned this register.
+  bool m_compare_flags_valid = false;
+  Reg m_compare_low = Arm11Gen::R2;
+  // In a short skip: when the current part of it runs.
+  Arm11Gen::Cond m_skip_condition = Arm11Gen::CC_AL;
+  bool m_carry_in_flags = false;  // the ARM carry flag is XER[CA], for the next instruction
+  // The constant that the last store left in R3, if that's the last thing the main path did.
+  u32 m_stored_constant = 0;
+  const u8* m_stored_constant_end = nullptr;
+  bool m_block_ended = false;  // the instruction just compiled wrote the block's last exit
+
+  // What the code after a call may need, if it isn't known where a function returns to. Starts
+  // without what the calling convention leaves undefined.
+  bool m_follows_convention = false;
+  // Config::MAIN_JIT_COMPATIBLE: no hot blocks, loops, short skips or accesses without checks, and
+  // nothing is taken for granted about calls and returns.
+  bool m_is_compatible = false;
+  LiveSet m_live_after_return = LIVE_ALL;
+  // What more is needed after some of the return instructions, by their addresses.
+  std::unordered_map<u32, LiveSet> m_more_after_return;
+
+  // Code is compiled for XER[SO] = 0 until it's seen set (games never do that).
+  bool m_so_possible = false;
+  bool m_clear_requested = false;
+
+  const u8* m_enter_code = nullptr;
+  const u8* m_dispatcher = nullptr;          // goes on at pc
+  const u8* m_dispatch_r0 = nullptr;         // goes on at R0
+  const u8* m_dispatch_npc = nullptr;        // goes on at npc
+  const u8* m_dispatch_indirect = nullptr;   // goes on at R0; flags: whether the slice goes on
+  const u8* m_dispatch_call = nullptr;       // the same, for calls: R1 = tag of the return address
+  const u8* m_dispatch_return = nullptr;     // goes on at LR (in R0): it isn't the last call's
+  const u8* m_exit_to_r0 = nullptr;          // pc = npc = R0, then back to C++
+  const u8* m_dispatcher_exit = nullptr;     // back to C++
+  const u8* m_speculation_failed = nullptr;  // called with BL in front of a SpeculationExit
+  const u8* m_send_gather_pipe = nullptr;    // called with BL when a block is left; keeps R0
+  // Where a block's check goes if it fails: called with BL in front of the block's address.
+  const u8* m_repair_formats = nullptr;
+  u8* m_full_region = nullptr;
+  size_t m_full_region_size = 0;
+
+  // Patched exits not yet made visible to instruction fetch, and the block being compiled (whose
+  // code is flushed as a whole after linking).
+  std::vector<u8*> m_pending_patches;
+  u8* m_new_block_begin = nullptr;
+  u8* m_new_block_end = nullptr;
+  bool m_skip_patches = false;
+  bool m_making_room = false;
+  static inline std::atomic<u64> s_compile_time{0};
+
+  // Where timing slices ended, until they're assigned to blocks: by address, how often a slice
+  // ended in the block.
+  std::vector<const u8*> m_slice_ends;
+  std::unordered_map<u32, u32> m_block_samples;
+  // Since the last report.
+  u32 m_compiled_blocks = 0;
+  u32 m_compiled_hot_blocks = 0;
+  u32 m_slow_dispatches = 0;                // blocks that weren't in the dispatch table
+  std::unordered_set<u32> m_logged_blocks;  // their code is in the log
+  static inline std::atomic<bool> s_profile_requested{false};
+
+  CodeRing m_usual_code;
+  CodeRing m_hot_code;
+  std::unordered_set<u32> m_hot_blocks;  // their addresses
+  bool m_is_hot = false;                 // the block being compiled
+  // Hot blocks that aren't compiled yet, and how often the program is still to be watched there.
+  std::unordered_map<u32, u32> m_watches_left;
+  static constexpr u32 WATCHES = 3;
+  static constexpr u32 WATCHED_INSTRUCTIONS = 128;
+  PPCAnalyst::BranchHistory m_branch_history;
+
+  // Blocks in which timing slices ended, and how many (more than in others that share the place).
+  // This many make a block hot.
+  static constexpr u32 HOT_SLICES = 4;
+  struct HotCandidate
+  {
+    u32 address = 0;
+    u32 slices = 0;
+  };
+  std::array<HotCandidate, 1024> m_hot_candidates;
+
+  JitArm11BlockCache m_block_cache;
+};

@@ -4,12 +4,17 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
 #include "Common/RangeSet.h"
+#include "Common/SmallVector.h"
+#include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCTables.h"
 
 class PPCSymbolDB;
@@ -32,6 +37,16 @@ enum class BranchAction : u8
   // The analyzer followed the branch, and thus the next instruction corresponds to its target. This
   // can only be done if the branch is unconditional.
   Follow,
+  // The analyzer followed a conditional branch, because only its target leads back to the start of
+  // the block, or because it's usually taken. The next instruction in the block corresponds to the
+  // target, and the block is left if the branch isn't taken.
+  FollowConditional,
+  // A short forward branch over instructions that the JIT can run conditionally. They are in the
+  // block, and the block goes on at the branch's target, whether it's taken or not.
+  Skip,
+  // The jump at the end of the instructions that a Skip branch skips, over a few that only run if
+  // the first branch was taken: the "else" part.
+  SkipElse,
   // The branch represents a loop with idempotent properties: if the condition is true, then the
   // emulation should skip directly to timing handling, as interrupts are the only thing that can
   // change the loop's effects.
@@ -62,6 +77,7 @@ struct CodeOp  // 16B
   bool canCauseException = false;
   bool skipLRStack = false;
   bool skip = false;  // followed BL-s for example
+  u8 skipCount = 0;   // for Skip and SkipElse: how many instructions there are before the target
   BitSet8 crWillBeRead;
   BitSet8 crWillBeWritten;
   BitSet8 crDiscardable;
@@ -146,6 +162,56 @@ struct CodeBlock
   Common::RangeSet<u32> m_physical_addresses;
 };
 
+// Reads the instructions that are looked at to compile a block, a cache line at a time: compiling
+// reads many of them more than once, and looking each one up in the emulated instruction cache
+// took a quarter of its time.
+class InstructionReader
+{
+public:
+  // Has to be called whenever the emulated CPU has run.
+  void Clear();
+  PowerPC::TryReadInstResult Read(u32 address);
+
+private:
+  static constexpr u32 LINE_SIZE = 32;
+  static constexpr u32 NO_LINE = 1;
+
+  struct Line
+  {
+    u32 address = NO_LINE;
+    PowerPC::TryReadInstResult first{};
+    std::array<u32, LINE_SIZE / sizeof(u32)> instructions{};
+  };
+  std::array<Line, 16> m_lines;
+};
+
+class BranchHistory;
+
+// What's known about where the code returns to, while going along it.
+class ReturnTracker
+{
+public:
+  void Call(u32 return_address);  // a call that's followed
+  // A return that's followed. Without a value, it's to whatever called the first function.
+  std::optional<u32> Return();
+  // Any other instruction, with the GPRs it writes.
+  void Update(UGeckoInstruction inst, u32 written_gprs);
+  // Whether LR may have something other than a return address.
+  bool IsLost() const { return m_is_lost; }
+  void SetLost() { m_is_lost = true; }
+  // How many of the functions that were called haven't returned yet.
+  std::size_t GetDepth() const { return m_count; }
+
+  static constexpr std::size_t MAX_DEPTH = 3;
+
+private:
+  std::array<u32, MAX_DEPTH> m_addresses{};
+  u8 m_count = 0;
+  bool m_is_lost = false;
+  // GPRs that have a return address: at first r0, which functions use for theirs.
+  u32 m_saved_addresses = 1;
+};
+
 class PPCAnalyzer
 {
 public:
@@ -195,7 +261,36 @@ public:
   void SetBranchFollowingEnabled(bool enabled) { m_enable_branch_following = enabled; }
   void SetFloatExceptionsEnabled(bool enabled) { m_enable_float_exceptions = enabled; }
   void SetDivByZeroExceptionsEnabled(bool enabled) { m_enable_div_by_zero_exceptions = enabled; }
+  // For JITs with little room for code. Blocks that go on as far as they can have most code in
+  // them several times, once for every path that leads there. With a threshold, they end where
+  // another path joins, if they have at least that many instructions, and before loops; and only
+  // calls of short functions and short jumps are followed. A block that starts in a short loop is
+  // the way around that loop instead. 0: no such limits.
+  void SetJoinThreshold(u32 instructions) { m_join_threshold = instructions; }
+  // For JITs that can run some instructions conditionally: says which ones. (See
+  // BranchAction::Skip. Only for use with a join threshold.)
+  using CanRunConditionally = bool (*)(UGeckoInstruction inst);
+  void SetShortSkips(CanRunConditionally function) { m_can_run_conditionally = function; }
+  // Whether a whole loop may become one block.
+  void SetLoops(bool enabled) { m_finds_loops = enabled; }
   u32 Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer, std::size_t block_size) const;
+  // For code that runs often: the block is the way that the program usually goes from there, as far
+  // as the history of its branches tells. That includes the functions it calls, if they're short
+  // that way. (Only for use with a join threshold.)
+  struct PathRules
+  {
+    const BranchHistory& history;
+    // Where other such blocks start. This one ends there if it's long enough by then, so that not
+    // every one of them has the same code.
+    const std::unordered_set<u32>& other_starts;
+    // Whether functions that get their return address back from the stack are expected to return to
+    // where they were called from.
+    bool trusts_returns;
+  };
+  u32 AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buffer,
+                       const PathRules& rules) const;
+  // For the rest of the block's compilation.
+  PowerPC::TryReadInstResult ReadInstruction(u32 address) const { return m_reader.Read(address); }
 
 private:
   enum class ReorderType
@@ -210,7 +305,54 @@ private:
                                ReorderType type) const;
   void ReorderInstructions(u32 instructions, CodeOp* code) const;
   void SetInstructionStats(CodeBlock* block, CodeOp* code, const GekkoOPInfo* opinfo) const;
+  void BeginBlock(u32 address, CodeBlock* block) const;
+  void AddInstruction(CodeBlock* block, CodeOp* op, u32 address, UGeckoInstruction inst) const;
+  void FinishBlock(CodeBlock* block, CodeOp* code, u32 instructions) const;
   bool IsBusyWaitLoop(CodeBlock* block, CodeOp* code, size_t instructions) const;
+  bool IsShortFunction(u32 address) const;
+
+  // The usual path from an address, before a block is made of it.
+  struct UsualPath
+  {
+    enum class End
+    {
+      Loops,    // leads back to where it starts
+      Returns,  // to the caller of the function
+      Leaves,   // whatever a block can't follow, or it's too long
+    };
+    End end = End::Leaves;
+    u32 instructions = 0;
+  };
+  UsualPath FindUsualPath(u32 start, u32 max_instructions, const PathRules& rules,
+                          std::size_t max_depth) const;
+  std::optional<u32> GetCallLength(u32 function, u32 caller, u32 max_instructions,
+                                   const PathRules& rules, std::size_t max_depth) const;
+
+  // How long the usual path may be, and functions along it that are called from elsewhere, too.
+  static constexpr u32 MAX_USUAL_PATH = 128;
+  static constexpr u32 MAX_COPIED_FUNCTION = 32;
+
+  static constexpr size_t MAX_LOOP_INSTRUCTIONS = 48;
+  // The way from the start of a block back to it.
+  struct LoopPath
+  {
+    // The instructions that lead back. None: the start isn't in a (short) loop.
+    Common::SmallVector<u32, MAX_LOOP_INSTRUCTIONS> addresses;
+    // The branches among them that have to be taken for that. At the others, the next instruction
+    // leads back.
+    Common::SmallVector<u32, MAX_LOOP_INSTRUCTIONS> followed;
+  };
+  // How many instructions there are up to the target of a branch that skips only a few which can
+  // run conditionally (the jump to the end of an else part counts, too), and how many are in the
+  // else part. Zero: it isn't such a branch.
+  struct ShortSkip
+  {
+    u8 count = 0;
+    u8 else_count = 0;
+  };
+  ShortSkip FindShortSkip(const CodeOp& branch, u32 block_start) const;
+  bool CanBeInLoop(u32 start) const;
+  LoopPath FindLoopPath(u32 start) const;
 
   // Options
   u32 m_options = 0;
@@ -219,6 +361,11 @@ private:
   bool m_enable_branch_following = false;
   bool m_enable_float_exceptions = false;
   bool m_enable_div_by_zero_exceptions = false;
+  u32 m_join_threshold = 0;
+  CanRunConditionally m_can_run_conditionally = nullptr;
+  bool m_finds_loops = true;
+
+  mutable InstructionReader m_reader;
 };
 
 void FindFunctions(const Core::CPUThreadGuard& guard, u32 startAddr, u32 endAddr,

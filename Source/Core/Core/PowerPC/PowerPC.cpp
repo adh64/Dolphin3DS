@@ -25,6 +25,9 @@
 #include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/GDBStub.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#ifdef __3DS__
+#include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
+#endif
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
@@ -52,6 +55,72 @@ void PairedSingle::SetPS1(double value)
   ps1 = std::bit_cast<u64>(value);
 }
 
+#ifdef __3DS__
+// Whether the CPU gets the same bits back by converting a double to a single and that to a double
+// again. (Not so for subnormal numbers, which count as 0 then, and for all NaNs but the usual one.)
+bool PairedSingles::IsSingle(u64 value)
+{
+  if ((value & 0x1FFFFFFF) != 0)
+    return false;
+  constexpr u32 LOWEST_EXPONENT = 1023 - 126;
+  constexpr u32 HIGHEST_EXPONENT = 1023 + 127;
+  const u32 exponent = static_cast<u32>(value >> 52) & 0x7FF;
+  if (exponent >= LOWEST_EXPONENT && exponent <= HIGHEST_EXPONENT)
+    return true;
+  const u64 without_sign = value & ~Common::DOUBLE_SIGN;
+  return without_sign == 0 || without_sign == Common::DOUBLE_EXP ||
+         value == std::bit_cast<u64>(PPC_NAN);
+}
+
+u64 PairedSingles::GetPS0(u32 index) const
+{
+  const Slot& slot = slots[index];
+  if (((doubles >> index) & 1) != 0)
+    return slot.ps0_double;
+  return ConvertToDouble(slot.ps0_single);
+}
+
+u64 PairedSingles::GetPS1(u32 index) const
+{
+  return ConvertToDouble(slots[index].ps1);
+}
+
+void PairedSingles::SetPS0(u32 index, u64 value)
+{
+  Slot& slot = slots[index];
+  if (IsSingle(value))
+  {
+    slot.ps0_single = ConvertToSingle(value);
+    doubles &= ~(1U << index);
+  }
+  else
+  {
+    slot.ps0_double = value;
+    doubles |= 1U << index;
+  }
+}
+
+void PairedSingles::SetPS1(u32 index, u64 value)
+{
+  u32 single = ConvertToSingle(value);
+  if (ConvertToDouble(single) != value)
+    single = std::bit_cast<u32>(static_cast<float>(std::bit_cast<double>(value)));
+  slots[index].ps1 = single;
+}
+
+void PairedSingles::MakePS0Double(u32 index)
+{
+  slots[index].ps0_double = GetPS0(index);
+  doubles |= 1U << index;
+}
+
+bool PairedSingles::MakePS0Single(u32 index)
+{
+  SetPS0(index, GetPS0(index));
+  return ((doubles >> index) & 1) == 0;
+}
+#endif
+
 static void InvalidateCacheThreadSafe(Core::System& system, u64 userdata, s64 cyclesLate)
 {
   system.GetPPCState().iCache.Invalidate(system.GetMemory(), system.GetJitInterface(),
@@ -67,6 +136,18 @@ PowerPCManager::PowerPCManager(Core::System& system)
 
 PowerPCManager::~PowerPCManager() = default;
 
+#ifdef __3DS__
+// Savestates have the values, not how they're stored.
+template <typename T, typename Stored, std::size_t N>
+static void DoRegisters(PointerWrap& p, Stored (&registers)[N])
+{
+  std::array<T, N> values;
+  std::ranges::copy(registers, values.begin());
+  p.DoArray(values);
+  std::ranges::copy(values, registers);
+}
+#endif
+
 void PowerPCManager::DoState(PointerWrap& p)
 {
   // some of this code has been disabled, because
@@ -81,10 +162,18 @@ void PowerPCManager::DoState(PointerWrap& p)
 
   const std::array<u32, 16> old_sr = m_ppc_state.sr;
 
+#ifdef __3DS__
+  DoRegisters<u32>(p, m_ppc_state.gpr);
+#else
   p.DoArray(m_ppc_state.gpr);
+#endif
   p.Do(m_ppc_state.pc);
   p.Do(m_ppc_state.npc);
+#ifdef __3DS__
+  DoRegisters<u64>(p, m_ppc_state.cr.fields);
+#else
   p.DoArray(m_ppc_state.cr.fields);
+#endif
   p.Do(m_ppc_state.msr);
   p.Do(m_ppc_state.fpscr);
   p.Do(m_ppc_state.Exceptions);
@@ -92,9 +181,27 @@ void PowerPCManager::DoState(PointerWrap& p)
   p.Do(m_ppc_state.xer_ca);
   p.Do(m_ppc_state.xer_so_ov);
   p.Do(m_ppc_state.xer_stringctrl);
+#ifdef __3DS__
+  for (u32 i = 0; i < PairedSingles::COUNT; ++i)
+  {
+    const auto ps = m_ppc_state.ps[i];
+    std::array<u64, 2> values = {ps.PS0AsU64(), ps.PS1AsU64()};
+    p.DoArray(values);
+    ps.SetBoth(values[0], values[1]);
+  }
+#else
   p.DoArray(m_ppc_state.ps);
+#endif
   p.DoArray(m_ppc_state.sr);
+#ifdef __3DS__
+  m_ppc_state.spr[SPR_LR] = LR(m_ppc_state);
+  m_ppc_state.spr[SPR_CTR] = CTR(m_ppc_state);
   p.DoArray(m_ppc_state.spr);
+  LR(m_ppc_state) = m_ppc_state.spr[SPR_LR];
+  CTR(m_ppc_state) = m_ppc_state.spr[SPR_CTR];
+#else
+  p.DoArray(m_ppc_state.spr);
+#endif
   p.DoArray(m_ppc_state.tlb);
   p.Do(m_ppc_state.pagetable_base);
   p.Do(m_ppc_state.pagetable_mask);
@@ -137,10 +244,18 @@ void PowerPCManager::DoState(PointerWrap& p)
 
 void PowerPCManager::ResetRegisters()
 {
+#ifdef __3DS__
+  m_ppc_state.ps = {};
+#else
   std::ranges::fill(m_ppc_state.ps, PairedSingle{});
+#endif
   std::ranges::fill(m_ppc_state.sr, 0U);
   std::ranges::fill(m_ppc_state.gpr, 0U);
   std::ranges::fill(m_ppc_state.spr, 0U);
+#ifdef __3DS__
+  LR(m_ppc_state) = 0;
+  CTR(m_ppc_state) = 0;
+#endif
 
   // Gamecube:
   // 0x00080200 = lonestar 2.0
@@ -218,6 +333,11 @@ void PowerPCManager::InitializeCPUCore(CPUCore cpu_core)
       WARN_LOG_FMT(POWERPC, "CPU core {} not available. Falling back to default.",
                    static_cast<int>(cpu_core));
       m_cpu_core_base = m_system.GetJitInterface().InitJitCore(DefaultCPUCore());
+#ifdef __3DS__
+      // The default (cached interpreter) can fail too when memory is short.
+      if (!m_cpu_core_base)
+        m_cpu_core_base = &interpreter;
+#endif
     }
     break;
   }
@@ -232,6 +352,8 @@ std::span<const CPUCore> AvailableCPUCores()
       CPUCore::JIT64,
 #elif defined(_M_ARM_64)
       CPUCore::JITARM64,
+#elif defined(__3DS__)
+      CPUCore::JITARM11,
 #endif
       CPUCore::CachedInterpreter,
       CPUCore::Interpreter,
@@ -670,15 +792,25 @@ bool PowerPCManager::CheckAndHandleBreakPoints()
   return false;
 }
 
-void PowerPCManager::MSRUpdated()
+static u32 GetFeatureFlagsFromMSR(UReg_MSR msr)
 {
   static_assert(UReg_MSR{}.DR.StartBit() == 4);
   static_assert(UReg_MSR{}.IR.StartBit() == 5);
   static_assert(FEATURE_FLAG_MSR_DR == 1 << 0);
   static_assert(FEATURE_FLAG_MSR_IR == 1 << 1);
 
+  u32 flags = (msr.Hex >> 4) & 0x3;
+#ifdef __3DS__
+  if (msr.FP)
+    flags |= FEATURE_FLAG_MSR_FP;
+#endif
+  return flags;
+}
+
+void PowerPCManager::MSRUpdated()
+{
   m_ppc_state.feature_flags = static_cast<CPUEmuFeatureFlags>(
-      (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) | ((m_ppc_state.msr.Hex >> 4) & 0x3));
+      (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) | GetFeatureFlagsFromMSR(m_ppc_state.msr));
 
   if (m_ppc_state.msr.DR && m_ppc_state.pagetable_update_pending)
     m_system.GetMMU().PageTableUpdated();
@@ -715,13 +847,8 @@ void MMCRUpdated(PowerPCState& ppc_state)
 
 void RecalculateAllFeatureFlags(PowerPCState& ppc_state)
 {
-  static_assert(UReg_MSR{}.DR.StartBit() == 4);
-  static_assert(UReg_MSR{}.IR.StartBit() == 5);
-  static_assert(FEATURE_FLAG_MSR_DR == 1 << 0);
-  static_assert(FEATURE_FLAG_MSR_IR == 1 << 1);
-
   const bool perfmon = ppc_state.spr[SPR_MMCR0] || ppc_state.spr[SPR_MMCR1];
-  ppc_state.feature_flags = static_cast<CPUEmuFeatureFlags>(((ppc_state.msr.Hex >> 4) & 0x3) |
+  ppc_state.feature_flags = static_cast<CPUEmuFeatureFlags>(GetFeatureFlagsFromMSR(ppc_state.msr) |
                                                             (perfmon ? FEATURE_FLAG_PERFMON : 0));
 }
 

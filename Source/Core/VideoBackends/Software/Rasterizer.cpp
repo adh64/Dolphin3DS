@@ -11,6 +11,9 @@
 #include "Common/CommonTypes.h"
 
 #include "VideoBackends/Software/NativeVertexFormat.h"
+#ifdef __3DS__
+#include "VideoBackends/Software/CTRGPU.h"
+#endif
 #include "VideoBackends/Software/SWEfbInterface.h"
 #include "VideoBackends/Software/Tev.h"
 #include "VideoCommon/BPFunctions.h"
@@ -102,6 +105,7 @@ static Slope TexSlopes[8][3];
 
 static Tev tev;
 static RasterBlock rasterBlock;
+static bool s_quad_shading = false;
 
 static std::vector<BPFunctions::ScissorRect> scissors;
 
@@ -117,6 +121,11 @@ void ScissorChanged()
   auto scissor_result = BPFunctions::ComputeScissorRects(bpmem.scissorTL, bpmem.scissorBR,
                                                          bpmem.scissorOffset, xfmem.viewport);
   scissors = std::move(scissor_result.rectangles);
+}
+
+std::span<const BPFunctions::ScissorRect> GetScissors()
+{
+  return scissors;
 }
 
 // Returns approximation of log2(f) in s28.4
@@ -146,11 +155,18 @@ void SetTevKonstColors()
   tev.SetKonstColors();
 }
 
-static void Draw(s32 x, s32 y, s32 xi, s32 yi)
+void SetQuadShading(bool enable)
+{
+  s_quad_shading = enable;
+}
+
+// Interpolated depth and the early depth test. False if the pixel is rejected.
+static bool EarlyDepth(s32 x, s32 y, s32* z_out)
 {
   INCSTAT(g_stats.this_frame.rasterized_pixels);
 
   s32 z = (s32)std::clamp<float>(ZSlope.GetValue(x, y), 0.0f, 16777215.0f);
+  *z_out = z;
 
   if (bpmem.GetEmulatedZ() == EmulatedZ::Early)
   {
@@ -160,11 +176,15 @@ static void Draw(s32 x, s32 y, s32 xi, s32 yi)
     {
       // early z
       if (!EfbInterface::ZCompare(x, y, z))
-        return;
+        return false;
     }
     EfbInterface::IncPerfCounterQuadCount(PQ_ZCOMP_OUTPUT_ZCOMPLOC);
   }
+  return true;
+}
 
+static void Shade(s32 x, s32 y, s32 z, s32 xi, s32 yi)
+{
   RasterBlockPixel& pixel = rasterBlock.Pixel[xi][yi];
 
   tev.Position[0] = x;
@@ -202,6 +222,60 @@ static void Draw(s32 x, s32 y, s32 xi, s32 yi)
   }
 
   tev.Draw();
+}
+
+static void Draw(s32 x, s32 y, s32 xi, s32 yi)
+{
+  s32 z;
+  if (EarlyDepth(x, y, &z))
+    Shade(x, y, z, xi, yi);
+}
+
+// Draws the covered pixels of the 2x2 quad at (x, y). Bit (yi * 2 + xi) of `mask` is set for
+// each covered pixel.
+static void DrawQuad(s32 x, s32 y, u32 mask)
+{
+  if (!s_quad_shading)
+  {
+    for (s32 i = 0; i < 4; i++)
+    {
+      if (mask & (1u << i))
+        Draw(x + (i & 1), y + (i >> 1), i & 1, i >> 1);
+    }
+    return;
+  }
+
+  s32 pixels[4][3];
+  s32 first = -1;
+  int count = 0;
+  for (s32 i = 0; i < 4; i++)
+  {
+    if (!(mask & (1u << i)))
+      continue;
+    const s32 px = x + (i & 1);
+    const s32 py = y + (i >> 1);
+    s32 z;
+    if (!EarlyDepth(px, py, &z))
+      continue;
+    if (first < 0)
+      first = i;
+    pixels[count][0] = px;
+    pixels[count][1] = py;
+    pixels[count][2] = z;
+    count++;
+  }
+  if (count == 0)
+    return;
+
+  tev.ExtraPixelCount = count - 1;
+  for (int i = 1; i < count; i++)
+  {
+    tev.ExtraPixels[i - 1][0] = pixels[i][0];
+    tev.ExtraPixels[i - 1][1] = pixels[i][1];
+    tev.ExtraPixels[i - 1][2] = pixels[i][2];
+  }
+  Shade(pixels[0][0], pixels[0][1], pixels[0][2], first & 1, first >> 1);
+  tev.ExtraPixelCount = 0;
 }
 
 static inline void CalculateLOD(s32* lodp, bool* linear, u32 texmap, u32 texcoord)
@@ -459,13 +533,8 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
       // We still need to check min/max x/y because of the scissor
       if (a == 0xF && b == 0xF && c == 0xF && x >= minx && x1_ < maxx && y >= miny && y1_ < maxy)
       {
-        for (s32 iy = 0; iy < BLOCK_SIZE; iy++)
-        {
-          for (s32 ix = 0; ix < BLOCK_SIZE; ix++)
-          {
-            Draw(x + ix, y + iy, ix, iy);
-          }
-        }
+        static_assert(BLOCK_SIZE == 2, "DrawQuad works on 2x2 blocks");
+        DrawQuad(x, y, 0xF);
       }
       else  // Partially covered block
       {
@@ -473,6 +542,7 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
         s32 CY2 = C2 + DX23 * y0 - DY23 * x0;
         s32 CY3 = C3 + DX31 * y0 - DY31 * x0;
 
+        u32 mask = 0;
         for (s32 iy = 0; iy < BLOCK_SIZE; iy++)
         {
           s32 CX1 = CY1;
@@ -486,7 +556,7 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
               // This check enforces the scissor rectangle, since it might not be aligned with the
               // blocks
               if (x + ix >= minx && x + ix < maxx && y + iy >= miny && y + iy < maxy)
-                Draw(x + ix, y + iy, ix, iy);
+                mask |= 1u << (iy * BLOCK_SIZE + ix);
             }
 
             CX1 -= FDY12;
@@ -498,6 +568,8 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
           CY2 += FDX23;
           CY3 += FDX31;
         }
+        if (mask)
+          DrawQuad(x, y, mask);
       }
     }
   }
@@ -507,6 +579,14 @@ void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v
                            const OutputVertexData* v2)
 {
   INCSTAT(g_stats.this_frame.num_triangles_drawn);
+
+#ifdef __3DS__
+  if (SW::CTRGPU::IsActive())
+  {
+    SW::CTRGPU::AddTriangle(v0, v1, v2);
+    return;
+  }
+#endif
 
   for (const auto& scissor : scissors)
     DrawTriangleFrontFace(v0, v1, v2, scissor);

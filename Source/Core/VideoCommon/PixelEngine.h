@@ -3,10 +3,13 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <mutex>
 
 #include "Common/BitField.h"
 #include "Common/CommonTypes.h"
+#include "Common/Event.h"
 
 class PointerWrap;
 
@@ -188,8 +191,38 @@ public:
 
   // gfx backend support
   void SetToken(const u16 token, const bool interrupt, int cycle_delay);
-  void SetFinish(int cycle_delay);
+  // Where the command is in the game's FIFO, if that's known.
+  void SetFinish(int cycle_delay, u32 fifo_address = NO_ADDRESS);
   AlphaReadMode GetAlphaReadMode() const { return m_alpha_read.read_mode; }
+
+  // A game can go on with its next frame while the video thread still draws the last one (see
+  // Fifo::FifoManager::OnIdle). It then gets the interrupt for the end of the frame before the
+  // video thread comes to the command for it.
+  static constexpr u32 NO_ADDRESS = 0xFFFFFFFF;
+
+  // The command that the video thread has yet to come to although the game has had the interrupt.
+  u32 GetEarlyFinish() const { return m_early_finish.load(std::memory_order_acquire); }
+
+  // For the CPU thread: raises the interrupt for the command at this address in the FIFO, this many
+  // bytes before the FIFO's end. Returns false if the video thread has come to it already, and then
+  // raises the interrupt itself.
+  bool SetFinishEarly(u32 fifo_address, u32 bytes_before_end);
+
+  // For the CPU thread: gives the video thread this long to come to the early finish. Returns
+  // whether it has.
+  bool WaitForEarlyFinish(std::chrono::milliseconds time);
+
+  // For the CPU thread, when there is nothing left in the FIFO.
+  void ForgetEarlyFinish();
+
+  // Whether the CPU thread has yet to handle a token or finish from the video thread.
+  bool IsEventRaised() const { return m_event_raised.load(std::memory_order_acquire); }
+
+  // How many of these commands the video thread has come to.
+  u32 GetFinishCount() const { return m_finish_count.load(std::memory_order_acquire); }
+
+  // For the video thread, once the game's FIFO doesn't count the commands that it has run any more.
+  void OnCommandsRead();
 
 private:
   void RaiseEvent(int cycles_into_future);
@@ -212,7 +245,14 @@ private:
   u16 m_token_pending = 0;
   bool m_token_interrupt_pending = false;
   bool m_finish_interrupt_pending = false;
-  bool m_event_raised = false;
+  std::atomic<bool> m_event_raised = false;
+
+  // Both change with m_token_finish_mutex locked. The second is the last finish that the video
+  // thread has come to, as long as the FIFO still counts it as unread.
+  std::atomic<u32> m_early_finish = NO_ADDRESS;
+  u32 m_passed_finish = NO_ADDRESS;
+  Common::Event m_early_finish_passed;
+  std::atomic<u32> m_finish_count = 0;
 
   bool m_signal_token_interrupt = false;
   bool m_signal_finish_interrupt = false;

@@ -14,6 +14,7 @@
 #include "Core/System.h"
 
 #include "VideoCommon/CPMemory.h"
+#include "VideoCommon/DirectDraw.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/GeometryShaderManager.h"
 #include "VideoCommon/PixelShaderManager.h"
@@ -233,11 +234,17 @@ void LoadXFReg(u16 base_address, u8 transfer_size, const u8* data)
     }
 
     XFMemWritten(xf_state_manager, xf_mem_transfer_size, xf_mem_base);
+    u32 changed_bits = 0;
     for (u32 i = 0; i < xf_mem_transfer_size; i++)
     {
-      ((u32*)&xfmem)[xf_mem_base + i] = Common::swap32(data);
+      const u32 value = Common::swap32(data);
+      u32& current = ((u32*)&xfmem)[xf_mem_base + i];
+      changed_bits |= current ^ value;
+      current = value;
       data += 4;
     }
+    if (changed_bits != 0)
+      DirectDraw::OnXFMemoryWrite(xf_mem_base, xf_mem_transfer_size);
   }
 
   // write to XF regs
@@ -248,7 +255,10 @@ void LoadXFReg(u16 base_address, u8 transfer_size, const u8* data)
       const u32 value = Common::swap32(data);
 
       XFRegWritten(system, xf_state_manager, address, value);
-      ((u32*)&xfmem)[address] = value;
+      u32& current = ((u32*)&xfmem)[address];
+      if (current != value)
+        DirectDraw::OnXFRegisterWrite(address);
+      current = value;
 
       data += 4;
     }
@@ -292,6 +302,7 @@ void LoadIndexedXF(CPArray array, u32 index, u16 address, u8 size)
   {
     for (u32 i = 0; i < size; ++i)
       currData[i] = Common::swap32(newData[i]);
+    DirectDraw::OnXFMemoryWrite(address, size);
   }
 }
 

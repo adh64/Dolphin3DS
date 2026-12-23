@@ -201,6 +201,8 @@ private:
 
   static constexpr u8 IPC_MAX_FDS = 0x18;
   std::map<std::string, std::shared_ptr<Device>, std::less<>> m_device_map;
+  // The devices from the map that may have to be updated.
+  std::vector<Device*> m_updated_devices;
   // TODO: make this fdmap per process.
   std::array<std::shared_ptr<Device>, IPC_MAX_FDS> m_fdmap;
 

@@ -23,7 +23,10 @@
 #include "VideoCommon/BPFunctions.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/BoundingBox.h"
+#include "VideoCommon/DirectDraw.h"
 #include "VideoCommon/Fifo.h"
+#include "VideoCommon/FrameSkip.h"
+#include "VideoCommon/FrameTrace.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/GeometryShaderManager.h"
 #include "VideoCommon/OpcodeDecoding.h"
@@ -93,6 +96,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   FlushPipeline();
 
   ((u32*)&bpmem)[bp.address] = bp.newvalue;
+  DirectDraw::OnBPWrite(bp.address);
 
   switch (bp.address)
   {
@@ -189,7 +193,13 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
       g_framebuffer_manager->RefreshPeekCache();
       auto& system = Core::System::GetInstance();
       if (!system.GetFifo().UseDeterministicGPUThread())
-        system.GetPixelEngine().SetFinish(cycles_into_future);  // may generate interrupt
+      {
+        // may generate interrupt
+        system.GetPixelEngine().SetFinish(
+            cycles_into_future, DirectDraw::s_bp_command ?
+                                    system.GetFifo().GetFifoAddress(DirectDraw::s_bp_command) :
+                                    PixelEngine::PixelEngineManager::NO_ADDRESS);
+      }
       DEBUG_LOG_FMT(VIDEO, "GXSetDrawDone SetPEFinish (value: {:#04X})", bp.newvalue & 0xFFFF);
       return;
     }
@@ -324,7 +334,14 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         framebuffer_copy_data.y_scale = 1.0;
         framebuffer_copy_data.copy_height = copy_height;
         auto resolved_data = g_texture_cache->ResolveFramebufferCopyData(framebuffer_copy_data);
-        g_texture_cache->CopyRenderTargetToTexture(std::ref(resolved_data));
+        const FrameSkip::PhaseScope phase(FrameSkip::Phase::Copies);
+        const bool to_ram = !DirectDraw::s_copy_efb || !DirectDraw::s_copy_efb(resolved_data);
+        FrameTrace::Add(FrameTrace::Event::EfbCopy, destAddr, to_ram);
+        if (to_ram)
+        {
+          g_texture_cache->CopyRenderTargetToTexture(std::ref(resolved_data));
+          Core::System::GetInstance().GetFifo().OnRamWrite();
+        }
       }
       else
       {
@@ -356,7 +373,29 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         framebuffer_copy_data.copy_height = height;
         auto resolved_data = g_texture_cache->ResolveFramebufferCopyData(framebuffer_copy_data);
 
-        g_texture_cache->CopyRenderTargetToTexture(std::ref(resolved_data));
+        FrameTrace::Add(FrameTrace::Event::XfbCopy, destAddr, !FrameSkip::IsSkipping());
+
+        // A skipped frame drew nothing, so its copy would only repeat the last drawn frame.
+        if (FrameSkip::IsSkipping())
+        {
+          FrameSkip::MarkXFBStale(destAddr);
+        }
+        else if (FrameSkip::s_gpu_renderer.load(std::memory_order_relaxed) &&
+                 FrameSkip::s_present_efb)
+        {
+          // The GPU renderer shows the EFB directly.
+          const FrameSkip::PhaseScope phase(FrameSkip::Phase::Copies);
+          FrameSkip::s_present_efb(srcRect.left, srcRect.top, srcRect.right, srcRect.bottom);
+        }
+        else
+        {
+          const FrameSkip::PhaseScope phase(FrameSkip::Phase::Copies);
+          g_texture_cache->CopyRenderTargetToTexture(std::ref(resolved_data));
+          FrameSkip::MarkXFBFresh(destAddr);
+        }
+        // Decides whether the next frame is drawn, before the clear below: a clear that starts a
+        // skipped frame is left out, so the EFB keeps the last drawn frame for the next XFB copy.
+        FrameSkip::OnXFBCopy();
 
         auto& system = Core::System::GetInstance();
 
@@ -392,7 +431,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     }
 
     // Clear the rectangular region after copying it.
-    if (PE_copy.clear)
+    if (PE_copy.clear && !FrameSkip::IsSkipping())
     {
       const bool color_enable = bpmem.blendmode.color_update != 0;
       const bool alpha_enable = bpmem.blendmode.alpha_update != 0;
@@ -1380,6 +1419,7 @@ void BPReload()
   // restore anything that goes straight to the renderer.
   // let's not risk actually replaying any writes.
   // note that PixelShaderManager is already covered since it has its own DoState.
+  DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
   SetGenerationMode();
   BPFunctions::SetScissorAndViewport(g_framebuffer_manager.get(), bpmem.scissorTL, bpmem.scissorBR,
                                      bpmem.scissorOffset, xfmem.viewport);

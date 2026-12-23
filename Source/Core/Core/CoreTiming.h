@@ -135,6 +135,7 @@ public:
 
   // Pretend that the main CPU has executed enough cycles to reach the next event.
   void Idle();
+  void TraceIdle();
 
   // Clear all pending events. This should ONLY be done on exit or state load.
   void ClearPendingEvents();
@@ -197,6 +198,7 @@ private:
   float m_last_oc_factor = 0.0f;
 
   s64 m_idled_cycles = 0;
+  s64 m_last_idle_end = 0;
   u32 m_fake_dec_start_value = 0;
   u64 m_fake_dec_start_ticks = 0;
 

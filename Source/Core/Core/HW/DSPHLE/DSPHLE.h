@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <thread>
 
 #include "Common/CommonTypes.h"
+#include "Common/Event.h"
 #include "Core/DSPEmulator.h"
 #include "Core/HW/DSP.h"
 #include "Core/HW/DSPHLE/MailHandler.h"
@@ -13,6 +16,10 @@
 namespace Core
 {
 class System;
+}
+namespace CoreTiming
+{
+struct EventType;
 }
 class PointerWrap;
 
@@ -51,10 +58,23 @@ public:
   void SetUCode(u32 crc);
   void SwapUCode(u32 crc);
 
+  // For what takes long, such as mixing the game's sounds. A real DSP does that beside the CPU. If
+  // this system has a core to spare, `work` runs on a thread of its own, too: it may only use the
+  // ucode's own state and the emulated memory, and send mails. The game gets those when that much
+  // of the emulated time has passed or before its next mail to the DSP. Then `finish` runs on the
+  // CPU thread.
+  void RunBesideCPU(std::function<void()> work, std::function<void()> finish, int microseconds);
+
   Core::System& GetSystem() const { return m_system; }
 
 private:
   void SendMailToDSP(u32 mail);
+
+  void WorkThread();
+  // Waits for the work, sends its mails and runs its `finish`.
+  void FinishWork();
+  // Waits for the work. That's all: the DSP is reset before it could finish.
+  void DropWork();
 
   // Fake mailbox utility
   struct DSPState
@@ -78,6 +98,13 @@ private:
   DSP::UDSPControl m_dsp_control;
   u64 m_control_reg_init_code_clear_time = 0;
   CMailHandler m_mail_handler;
+
+  std::function<void()> m_work;
+  std::function<void()> m_finish_work;  // Only set while there is work.
+  CoreTiming::EventType* m_event_type_finish_work = nullptr;
+  std::thread m_work_thread;
+  Common::Event m_work_ready;
+  Common::Event m_work_done;
 
   Core::System& m_system;
 };

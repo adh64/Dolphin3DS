@@ -524,7 +524,7 @@ void FifoPlayer::WriteFifo(const u8* data, u32 start, u32 end)
 
     u32 burstEnd = std::min(written + 255, lastBurstEnd);
 
-    std::copy(data + written, data + burstEnd, ppc_state.gather_pipe_ptr);
+    std::copy(data + written, data + burstEnd, static_cast<u8*>(ppc_state.gather_pipe_ptr));
     ppc_state.gather_pipe_ptr += burstEnd - written;
     written = burstEnd;
 

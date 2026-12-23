@@ -68,7 +68,13 @@ private:
 
   class MixerFifo final
   {
+#ifdef __3DS__
+    // 64 granules hold 170-256 ms of audio, above the 80 ms default buffer. 256 made the 12
+    // mixer FIFOs take 6.6 MB of the 3DS heap.
+    static constexpr std::size_t MAX_GRANULE_QUEUE_SIZE = 64;
+#else
     static constexpr std::size_t MAX_GRANULE_QUEUE_SIZE = 256;
+#endif
     static constexpr std::size_t GRANULE_QUEUE_MASK = MAX_GRANULE_QUEUE_SIZE - 1;
 
     struct StereoPair final

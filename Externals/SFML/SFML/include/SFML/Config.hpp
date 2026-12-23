@@ -38,7 +38,12 @@
 // Identify the operating system
 // see https://sourceforge.net/p/predef/wiki/Home/
 ////////////////////////////////////////////////////////////
-#if defined(_WIN32)
+#if defined(__3DS__)
+
+// Nintendo 3DS homebrew (devkitARM + libctru BSD sockets)
+#define SFML_SYSTEM_NINTENDO_3DS
+
+#elif defined(_WIN32)
 
 // Windows
 #define SFML_SYSTEM_WINDOWS

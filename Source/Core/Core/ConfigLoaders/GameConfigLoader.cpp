@@ -203,6 +203,16 @@ public:
       LoadFromSystemSection(layer, section);
     }
 
+#ifdef __3DS__
+    // Dolphin turns dual core off for about a hundred games, most of which run without it on a PC.
+    // Here, it's needed to get anywhere near full speed. Settings in the user's own files count.
+    if (layer->GetLayer() == Config::LayerType::GlobalGame &&
+        Config::Get(Config::MAIN_ALWAYS_DUAL_CORE))
+    {
+      layer->DeleteKey(Config::MAIN_CPU_THREAD.GetLocation());
+    }
+#endif
+
     LoadControllerConfig(layer);
   }
 

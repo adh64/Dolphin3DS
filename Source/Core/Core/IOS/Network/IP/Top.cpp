@@ -42,9 +42,11 @@
 
 #else
 #include <arpa/inet.h>
+#ifndef __3DS__
 #include <ifaddrs.h>
-#include <netinet/in.h>
 #include <resolv.h>
+#endif
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -66,6 +68,10 @@ auto format_as(addrinfo hints)
 
 namespace IOS::HLE
 {
+// Size of the BSD sockaddr::sa_data payload, which is what IOS' socket ABI uses. Not every host
+// declares sa_data with a fixed size (libctru uses a flexible array member).
+constexpr size_t SOCKADDR_DATA_SIZE = 14;
+
 enum SOResultCode : s32
 {
   SO_ERROR_INVALID_REQUEST = -51,
@@ -411,6 +417,23 @@ static std::optional<DefaultInterface> GetSystemDefaultInterface()
     routing_table = {{0, 0, 0, gateway}};
   if (addr || netmask || gateway)
     return DefaultInterface{addr, netmask, gateway, routing_table};
+#elif defined(__3DS__)
+  // libctru's soc:U only reports the console's own IPv4 address. Assume a /24 network with the
+  // router at .1, which is what nearly every home Wi-Fi setup uses.
+  const long host_id = gethostid();
+  if (host_id == 0 || host_id == -1)
+    return std::nullopt;
+  in_addr addr;
+  addr.s_addr = static_cast<in_addr_t>(host_id);
+  in_addr netmask;
+  netmask.s_addr = htonl(0xFFFFFF00);
+  in_addr broadcast;
+  broadcast.s_addr = addr.s_addr | ~netmask.s_addr;
+  in_addr gateway;
+  gateway.s_addr = (addr.s_addr & netmask.s_addr) | htonl(1);
+  if (routing_table.empty())
+    routing_table = {{0, {}, {}, gateway}};
+  return DefaultInterface{addr, netmask, broadcast, routing_table};
 #else
   // Assume that the address that is used to access the Internet corresponds
   // to the default interface.
@@ -751,12 +774,13 @@ IPCReply NetIPTopDevice::HandleGetSockNameRequest(const IOCtlRequest& request)
 
   request.Log(GetDeviceName(), Common::Log::LogType::IOS_WC24);
 
-  sockaddr sa{};
-  socklen_t sa_len = sizeof(sa);
+  sockaddr_storage sa_storage{};
+  sockaddr& sa = reinterpret_cast<sockaddr&>(sa_storage);
+  socklen_t sa_len = sizeof(sa_storage);
   const int ret =
       getsockname(GetEmulationKernel().GetSocketManager()->GetHostSocket(fd), &sa, &sa_len);
 
-  if (request.buffer_out_size < 2 + sizeof(sa.sa_data))
+  if (request.buffer_out_size < 2 + SOCKADDR_DATA_SIZE)
     WARN_LOG_FMT(IOS_NET, "IOCTL_SO_GETSOCKNAME output buffer is too small. Truncating");
 
   if (request.buffer_out_size > 0)
@@ -766,7 +790,7 @@ IPCReply NetIPTopDevice::HandleGetSockNameRequest(const IOCtlRequest& request)
   if (request.buffer_out_size > 2)
   {
     memory.CopyToEmu(request.buffer_out + 2, &sa.sa_data,
-                     std::min<size_t>(sizeof(sa.sa_data), request.buffer_out_size - 2));
+                     std::min<size_t>(SOCKADDR_DATA_SIZE, request.buffer_out_size - 2));
   }
 
   return IPCReply(ret);
@@ -779,12 +803,13 @@ IPCReply NetIPTopDevice::HandleGetPeerNameRequest(const IOCtlRequest& request)
 
   u32 fd = memory.Read_U32(request.buffer_in);
 
-  sockaddr sa{};
-  socklen_t sa_len = sizeof(sa);
+  sockaddr_storage sa_storage{};
+  sockaddr& sa = reinterpret_cast<sockaddr&>(sa_storage);
+  socklen_t sa_len = sizeof(sa_storage);
   const int ret =
       getpeername(GetEmulationKernel().GetSocketManager()->GetHostSocket(fd), &sa, &sa_len);
 
-  if (request.buffer_out_size < 2 + sizeof(sa.sa_data))
+  if (request.buffer_out_size < 2 + SOCKADDR_DATA_SIZE)
     WARN_LOG_FMT(IOS_NET, "IOCTL_SO_GETPEERNAME output buffer is too small. Truncating");
 
   if (request.buffer_out_size > 0)
@@ -794,7 +819,7 @@ IPCReply NetIPTopDevice::HandleGetPeerNameRequest(const IOCtlRequest& request)
   if (request.buffer_out_size > 2)
   {
     memory.CopyToEmu(request.buffer_out + 2, &sa.sa_data,
-                     std::min<size_t>(sizeof(sa.sa_data), request.buffer_out_size - 2));
+                     std::min<size_t>(SOCKADDR_DATA_SIZE, request.buffer_out_size - 2));
   }
 
   INFO_LOG_FMT(IOS_NET, "IOCTL_SO_GETPEERNAME({:x})", fd);
@@ -1323,7 +1348,7 @@ IPCReply NetIPTopDevice::HandleGetAddressInfoRequest(const IOCtlVRequest& reques
         memory.Write_U8(result_iter->ai_addrlen & 0xFF, sockoffset);
         memory.Write_U8(result_iter->ai_addr->sa_family & 0xFF, sockoffset + 0x01);
         memory.CopyToEmu(sockoffset + 0x2, result_iter->ai_addr->sa_data,
-                         sizeof(result_iter->ai_addr->sa_data));
+                         SOCKADDR_DATA_SIZE);
         sockoffset += 0x1C;
       }
       else

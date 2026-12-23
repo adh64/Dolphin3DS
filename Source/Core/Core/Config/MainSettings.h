@@ -20,6 +20,7 @@
 #define BACKEND_OPENAL "OpenAL"
 #define BACKEND_OPENSLES "OpenSLES"
 #define BACKEND_WASAPI _trans("WASAPI (Exclusive Mode)")
+#define BACKEND_NDSP "NDSP"
 
 namespace PowerPC
 {
@@ -54,6 +55,11 @@ namespace Config
 extern const Info<bool> MAIN_SKIP_IPL;
 extern const Info<PowerPC::CPUCore> MAIN_CPU_CORE;
 extern const Info<bool> MAIN_JIT_FOLLOW_BRANCH;
+#ifdef __3DS__
+// Let JitArm11 rely on what the PowerPC EABI says about registers when a function returns.
+extern const Info<bool> MAIN_JIT_CALLING_CONVENTION;
+extern const Info<bool> MAIN_JIT_COMPATIBLE;
+#endif
 extern const Info<bool> MAIN_FASTMEM;
 extern const Info<bool> MAIN_PAGE_TABLE_FASTMEM;
 extern const Info<bool> MAIN_FASTMEM_ARENA;
@@ -67,8 +73,14 @@ extern const Info<bool> MAIN_CORRECT_TIME_DRIFT;
 extern const Info<bool> MAIN_RUSH_FRAME_PRESENTATION;
 extern const Info<bool> MAIN_SMOOTH_EARLY_PRESENTATION;
 extern const Info<bool> MAIN_CPU_THREAD;
+#ifdef __3DS__
+// Ignore Dolphin's own game settings where they turn dual core off.
+extern const Info<bool> MAIN_ALWAYS_DUAL_CORE;
+#endif
 extern const Info<bool> MAIN_LOAD_GAME_INTO_MEMORY;
 extern const Info<bool> MAIN_SYNC_ON_SKIP_IDLE;
+// In dual core mode, let a game start its next frame while the video thread finishes the last one.
+extern const Info<bool> MAIN_GAME_AHEAD_OF_VIDEO;
 extern const Info<std::string> MAIN_DEFAULT_ISO;
 extern const Info<bool> MAIN_ENABLE_CHEATS;
 extern const Info<int> MAIN_GC_LANGUAGE;

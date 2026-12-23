@@ -28,6 +28,10 @@
 #include "Core/PowerPC/JitArm64/Jit.h"
 #endif
 
+#ifdef __3DS__
+#include "Core/PowerPC/JitArm11/JitArm11.h"
+#endif
+
 JitInterface::JitInterface(Core::System& system) : m_system(system)
 {
 }
@@ -57,6 +61,11 @@ CPUCoreBase* JitInterface::InitJitCore(PowerPC::CPUCore core)
 #ifdef _M_ARM_64
   case PowerPC::CPUCore::JITARM64:
     m_jit = std::make_unique<JitArm64>(m_system);
+    break;
+#endif
+#ifdef __3DS__
+  case PowerPC::CPUCore::JITARM11:
+    m_jit = std::make_unique<JitArm11>(m_system);
     break;
 #endif
   case PowerPC::CPUCore::CachedInterpreter:
@@ -118,7 +127,24 @@ static std::string_view GetDescription(const CPUEmuFeatureFlags flags)
 {
   static constexpr std::array<std::string_view, (FEATURE_FLAG_END_OF_ENUMERATION - 1) << 1>
       descriptions = {
-          "", "DR", "IR", "DR|IR", "PERFMON", "DR|PERFMON", "IR|PERFMON", "DR|IR|PERFMON",
+          "",
+          "DR",
+          "IR",
+          "DR|IR",
+          "PERFMON",
+          "DR|PERFMON",
+          "IR|PERFMON",
+          "DR|IR|PERFMON",
+#ifdef __3DS__
+          "FP",
+          "DR|FP",
+          "IR|FP",
+          "DR|IR|FP",
+          "PERFMON|FP",
+          "DR|PERFMON|FP",
+          "IR|PERFMON|FP",
+          "DR|IR|PERFMON|FP",
+#endif
       };
   return descriptions[flags];
 }

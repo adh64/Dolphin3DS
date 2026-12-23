@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -18,6 +19,7 @@
 #include "Core/HW/WiimoteEmu/Dynamics.h"
 #include "Core/HW/WiimoteEmu/ExtensionPort.h"
 #include "Core/HW/WiimoteEmu/I2CBus.h"
+#include "Core/HW/WiimoteEmu/MotionInputs.h"
 #include "Core/HW/WiimoteEmu/MotionPlus.h"
 #include "Core/HW/WiimoteEmu/Speaker.h"
 
@@ -187,6 +189,8 @@ private:
   // This is the region exposed over bluetooth:
   static constexpr int EEPROM_FREE_SIZE = 0x1700;
 
+  // Everything that a movement of the remote changes: accelerometer, camera and MotionPlus.
+  void BuildDesiredMotion(DesiredWiimoteState* target_state, SensorBarState sensor_bar_state);
   void StepDynamics();
   void UpdateButtonsStatus(const DesiredWiimoteState& target_state);
   void BuildDesiredWiimoteState(DesiredWiimoteState* target_state, SensorBarState sensor_bar_state);
@@ -346,5 +350,9 @@ private:
   PositionalState m_shake_state;
 
   IMUCursorState m_imu_cursor_state;
+
+  MotionInputs m_motion_inputs;
+  // The result while the remote is at rest, otherwise nothing.
+  std::unique_ptr<DesiredWiimoteState> m_state_at_rest;
 };
 }  // namespace WiimoteEmu

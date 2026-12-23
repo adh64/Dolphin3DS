@@ -72,6 +72,29 @@ public:
     m_may_sleep.Set();
   }
 
+  // Wait for a complete payload run after the last Wakeup() call, or for another reason to go on.
+  // The worker calls WakeWaiter() after each change that can be such a reason.
+  template <typename Predicate>
+  void WaitUnless(Predicate has_reason_to_go_on)
+  {
+    // already done
+    if (IsDone())
+      return;
+
+    std::lock_guard<std::mutex> lk(m_wait_lock);
+
+    while (!IsDone())
+    {
+      if (has_reason_to_go_on())
+        return;
+      m_done_event.Wait();
+    }
+
+    m_may_sleep.Set();
+  }
+
+  void WakeWaiter() { m_done_event.Set(); }
+
   // Wait for a complete payload run after the last Wakeup() call.
   // This version will call a yield function every 100ms.
   // If stopped, this returns immediately.

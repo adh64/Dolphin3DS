@@ -11,6 +11,10 @@ if(ENABLE_NOGUI)
   add_subdirectory(DolphinNoGUI)
 endif()
 
+if(NINTENDO_3DS)
+  add_subdirectory(Dolphin3DS)
+endif()
+
 if(ENABLE_CLI_TOOL)
   add_subdirectory(DolphinTool)
 endif()

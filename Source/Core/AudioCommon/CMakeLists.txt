@@ -38,6 +38,13 @@ if(ANDROID)
   endif()
 endif()
 
+if(NINTENDO_3DS)
+  target_sources(audiocommon PRIVATE
+    NDSPStream.cpp
+    NDSPStream.h
+  )
+endif()
+
 if(WIN32)
   target_sources(audiocommon PRIVATE
     # Dolphin loads openal32.dll at runtime

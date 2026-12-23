@@ -43,6 +43,9 @@ constexpr u32 m_os = OS_ALL | OS_OPENBSD;
 constexpr u32 m_os = OS_ALL | OS_NETBSD;
 #elif __HAIKU__
 constexpr u32 m_os = OS_ALL | OS_HAIKU;
+#elif defined(__3DS__)
+// No known driver bugs apply to the Citro3D backend.
+constexpr u32 m_os = OS_ALL;
 #endif
 
 static API m_api = API_OPENGL;

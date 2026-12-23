@@ -76,6 +76,10 @@ public:
   void DecrementerSet();
   u32 GetFakeDecrementer() const;
 
+  // These make the next update of the video interface or the audio DMA happen at another time.
+  void RescheduleVI(u64 ticks);
+  void RescheduleAudioDMA(u64 ticks);
+
   void TimeBaseSet();
   u64 GetFakeTimeBase() const;
   // Custom RTC
@@ -108,6 +112,8 @@ private:
 
   // Custom RTC
   s64 m_localtime_rtc_offset = 0;
+
+  void Reschedule(CoreTiming::EventType* event_type, u64 ticks);
 
   CoreTiming::EventType* m_event_type_decrementer = nullptr;
   CoreTiming::EventType* m_event_type_vi = nullptr;

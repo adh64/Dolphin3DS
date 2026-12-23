@@ -66,6 +66,8 @@ static void CreateDumpPath(std::string path)
 {
   if (!path.empty())
     File::SetUserPath(D_DUMP_IDX, std::move(path));
+#ifndef __3DS__
+  // Dolphin3DS dumps nothing by default, so it doesn't fill the SD card with empty folders.
   File::CreateFullPath(File::GetUserPath(D_DUMPAUDIO_IDX));
   File::CreateFullPath(File::GetUserPath(D_DUMPDSP_IDX));
   File::CreateFullPath(File::GetUserPath(D_DUMPSSL_IDX));
@@ -75,6 +77,7 @@ static void CreateDumpPath(std::string path)
   File::CreateFullPath(File::GetUserPath(D_DUMPDEBUG_IDX));
   File::CreateFullPath(File::GetUserPath(D_DUMPDEBUG_BRANCHWATCH_IDX));
   File::CreateFullPath(File::GetUserPath(D_DUMPDEBUG_JITBLOCKS_IDX));
+#endif
 }
 
 static void CreateLoadPath(std::string path)

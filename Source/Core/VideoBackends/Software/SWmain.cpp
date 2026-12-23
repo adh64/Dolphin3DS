@@ -9,8 +9,14 @@
 
 #include "Common/Common.h"
 #include "Common/CommonTypes.h"
+#include "Core/Config/GraphicsSettings.h"
 
 #include "VideoBackends/Software/Clipper.h"
+#ifdef __3DS__
+#include "VideoBackends/Software/CTRGPU.h"
+#include "VideoCommon/DirectDraw.h"
+#include "VideoCommon/FrameSkip.h"
+#endif
 #include "VideoBackends/Software/Rasterizer.h"
 #include "VideoBackends/Software/SWBoundingBox.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
@@ -97,6 +103,13 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
 
   Clipper::Init();
   Rasterizer::Init();
+  Rasterizer::SetQuadShading(Config::Get(Config::GFX_SW_QUAD_SHADING));
+#ifdef __3DS__
+  FrameSkip::s_present_efb = [](int left, int top, int right, int bottom) {
+    SW::CTRGPU::PresentEfb(MathUtil::Rectangle<int>(left, top, right, bottom));
+  };
+  DirectDraw::s_copy_efb = SW::CTRGPU::CopyEfb;
+#endif
 
   return InitializeShared(std::make_unique<SWGfx>(std::move(window)),
                           std::make_unique<SWVertexLoader>(), std::make_unique<PerfQuery>(),
@@ -106,6 +119,11 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
 
 void VideoSoftware::Shutdown()
 {
+#ifdef __3DS__
+  FrameSkip::s_present_efb = nullptr;
+  DirectDraw::s_copy_efb = nullptr;
+  SW::CTRGPU::Shutdown();
+#endif
   ShutdownShared();
 }
 }  // namespace SW

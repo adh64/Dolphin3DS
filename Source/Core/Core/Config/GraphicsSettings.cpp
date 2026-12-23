@@ -124,6 +124,19 @@ const Info<TriState> GFX_MTL_USE_PRESENT_DRAWABLE{
     {System::GFX, "Settings", "MTLUsePresentDrawable"}, TriState::Auto};
 
 const Info<bool> GFX_SW_DUMP_OBJECTS{{System::GFX, "Settings", "SWDumpObjects"}, false};
+#ifdef __3DS__
+const Info<bool> GFX_SW_QUAD_SHADING{{System::GFX, "Settings", "SWQuadShading"}, true};
+#else
+const Info<bool> GFX_SW_QUAD_SHADING{{System::GFX, "Settings", "SWQuadShading"}, false};
+#endif
+// 3DS: draw the software pipeline's triangles with the 3DS GPU.
+#ifdef __3DS__
+const Info<bool> GFX_SW_USE_GPU{{System::GFX, "Settings", "SWUseGPU"}, true};
+#else
+const Info<bool> GFX_SW_USE_GPU{{System::GFX, "Settings", "SWUseGPU"}, false};
+#endif
+// Whether that GPU also transforms the vertices, instead of getting finished triangles.
+const Info<bool> GFX_SW_GPU_VERTICES{{System::GFX, "Settings", "SWGpuVertices"}, true};
 const Info<bool> GFX_SW_DUMP_TEV_STAGES{{System::GFX, "Settings", "SWDumpTevStages"}, false};
 const Info<bool> GFX_SW_DUMP_TEV_TEX_FETCHES{{System::GFX, "Settings", "SWDumpTevTexFetches"},
                                              false};

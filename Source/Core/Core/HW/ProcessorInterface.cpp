@@ -182,9 +182,16 @@ void ProcessorInterfaceManager::UpdateException()
 {
   auto& ppc_state = m_system.GetPPCState();
   if ((m_interrupt_cause & m_interrupt_mask) != 0)
+  {
     ppc_state.Exceptions |= EXCEPTION_EXTERNAL_INT;
+    // The CPU looks at it at the end of the timing slice, which can be a long one.
+    constexpr int MAX_DELAY = 20000;
+    m_system.GetCoreTiming().ForceExceptionCheck(MAX_DELAY);
+  }
   else
+  {
     ppc_state.Exceptions &= ~EXCEPTION_EXTERNAL_INT;
+  }
 }
 
 static const char* Debug_GetInterruptName(u32 cause_mask)

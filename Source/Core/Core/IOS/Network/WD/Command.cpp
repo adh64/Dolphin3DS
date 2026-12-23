@@ -80,7 +80,6 @@ NetWDCommandDevice::NetWDCommandDevice(EmulationKernel& ios, const std::string& 
 
 void NetWDCommandDevice::Update()
 {
-  Device::Update();
   ProcessRecvRequests();
   HandleStateChange();
 }

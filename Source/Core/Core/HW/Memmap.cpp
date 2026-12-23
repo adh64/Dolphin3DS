@@ -144,6 +144,43 @@ void MemoryManager::Init()
     region.active = true;
     mem_size += region.size;
   }
+
+#ifdef __3DS__
+  // MEM1 is padded from 24 MiB to a power of two (32 MiB) so that addresses can be masked, but
+  // nothing legitimately uses the padding. To save 8 MiB, place MEM1 right before the region that
+  // follows it (MEM2 on Wii, fake VMEM on GameCube) and let the padding overlap that region's start
+  // instead of allocating it. The L1 cache goes first.
+  {
+    PhysicalMemoryRegion& ram = m_physical_regions[0];
+    PhysicalMemoryRegion& l1_cache = m_physical_regions[1];
+    PhysicalMemoryRegion* const after_ram =
+        m_physical_regions[3].active ? &m_physical_regions[3] :
+        m_physical_regions[2].active ? &m_physical_regions[2] :
+                                       nullptr;
+    const u32 padding = GetRamSize() - GetRamSizeReal();
+
+    mem_size = 0;
+    l1_cache.shm_position = mem_size;
+    mem_size += l1_cache.size;
+    ram.shm_position = mem_size;
+    if (after_ram && after_ram->size >= padding)
+    {
+      mem_size += GetRamSizeReal();
+      after_ram->shm_position = mem_size;
+      mem_size += after_ram->size;
+    }
+    else
+    {
+      mem_size += ram.size;
+      if (after_ram)
+      {
+        after_ram->shm_position = mem_size;
+        mem_size += after_ram->size;
+      }
+    }
+  }
+#endif
+
   m_arena.GrabSHMSegment(mem_size, "dolphin-emu");
 
   m_physical_page_mappings.fill(nullptr);

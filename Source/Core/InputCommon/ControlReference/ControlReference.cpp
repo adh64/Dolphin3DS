@@ -44,7 +44,7 @@ ParseStatus ControlReference::GetParseStatus() const
   return m_parse_status;
 }
 
-std::string ControlReference::GetExpression() const
+const std::string& ControlReference::GetExpression() const
 {
   return m_expression;
 }

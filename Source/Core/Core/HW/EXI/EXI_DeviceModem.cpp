@@ -8,6 +8,11 @@
 #include <memory>
 #include <string>
 
+#ifdef __3DS__
+// libctru only declares htonl()/ntohl() in <arpa/inet.h>.
+#include <arpa/inet.h>
+#endif
+
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"

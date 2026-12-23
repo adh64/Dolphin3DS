@@ -437,7 +437,7 @@ static bool ParseDDSHeader(File::IOFile& file, DDSLoadInfo* info)
     }
 
     info->first_mip_row_length =
-        std::max(header.dwPitchOrLinearSize / info->bytes_per_block, 1u) * info->block_size;
+        std::max<u32>(header.dwPitchOrLinearSize / info->bytes_per_block, 1u) * info->block_size;
     info->first_mip_size = static_cast<size_t>(info->first_mip_row_length / info->block_size) *
                            info->block_size * blocks_high;
   }

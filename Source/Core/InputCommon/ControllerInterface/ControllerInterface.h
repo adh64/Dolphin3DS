@@ -38,6 +38,9 @@
 #if defined(HAVE_HIDAPI)
 #define CIFACE_USE_STEAMDECK
 #endif
+#if defined(__3DS__)
+#define CIFACE_USE_CTR
+#endif
 
 namespace ciface
 {

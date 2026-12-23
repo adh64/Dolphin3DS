@@ -43,10 +43,26 @@ const Info<bool> MAIN_SKIP_IPL{{System::Main, "Core", "SkipIPL"}, true};
 const Info<PowerPC::CPUCore> MAIN_CPU_CORE{{System::Main, "Core", "CPUCore"},
                                            PowerPC::DefaultCPUCore()};
 const Info<bool> MAIN_JIT_FOLLOW_BRANCH{{System::Main, "Core", "JITFollowBranch"}, true};
-const Info<bool> MAIN_FASTMEM{{System::Main, "Core", "Fastmem"}, true};
+#ifdef __3DS__
+const Info<bool> MAIN_JIT_CALLING_CONVENTION{{System::Main, "Core", "JITCallingConvention"}, true};
+// The JIT does without everything that depends on how programs usually are.
+const Info<bool> MAIN_JIT_COMPATIBLE{{System::Main, "Core", "JITCompatible"}, false};
+#endif
+#ifdef __3DS__
+// The 3DS cannot reserve the multi-GiB fastmem address space.
+constexpr bool DEFAULT_FASTMEM = false;
+// Its CPU has no fused multiply-add. Getting the last bit right takes double precision and several
+// more instructions each time.
+constexpr bool DEFAULT_ACCURATE_FMADDS = false;
+#else
+constexpr bool DEFAULT_FASTMEM = true;
+constexpr bool DEFAULT_ACCURATE_FMADDS = true;
+#endif
+const Info<bool> MAIN_FASTMEM{{System::Main, "Core", "Fastmem"}, DEFAULT_FASTMEM};
 const Info<bool> MAIN_PAGE_TABLE_FASTMEM{{System::Main, "Core", "PageTableFastmem"}, true};
-const Info<bool> MAIN_FASTMEM_ARENA{{System::Main, "Core", "FastmemArena"}, true};
-const Info<bool> MAIN_LARGE_ENTRY_POINTS_MAP{{System::Main, "Core", "LargeEntryPointsMap"}, true};
+const Info<bool> MAIN_FASTMEM_ARENA{{System::Main, "Core", "FastmemArena"}, DEFAULT_FASTMEM};
+const Info<bool> MAIN_LARGE_ENTRY_POINTS_MAP{{System::Main, "Core", "LargeEntryPointsMap"},
+                                             DEFAULT_FASTMEM};
 const Info<bool> MAIN_ACCURATE_CPU_CACHE{{System::Main, "Core", "AccurateCPUCache"}, false};
 const Info<bool> MAIN_DSP_HLE{{System::Main, "Core", "DSPHLE"}, true};
 const Info<int> MAIN_MAX_FALLBACK{{System::Main, "Core", "MaxFallback"}, 100};
@@ -63,8 +79,18 @@ constexpr bool DEFAULT_CPU_THREAD = true;
 constexpr bool DEFAULT_CPU_THREAD = false;
 #endif
 const Info<bool> MAIN_CPU_THREAD{{System::Main, "Core", "CPUThread"}, DEFAULT_CPU_THREAD};
+#ifdef __3DS__
+const Info<bool> MAIN_ALWAYS_DUAL_CORE{{System::Main, "Core", "AlwaysDualCore"}, true};
+#endif
 const Info<bool> MAIN_LOAD_GAME_INTO_MEMORY{{System::Main, "Core", "LoadGameIntoMemory"}, false};
 const Info<bool> MAIN_SYNC_ON_SKIP_IDLE{{System::Main, "Core", "SyncOnSkipIdle"}, true};
+#ifdef __3DS__
+constexpr bool DEFAULT_GAME_AHEAD_OF_VIDEO = true;
+#else
+constexpr bool DEFAULT_GAME_AHEAD_OF_VIDEO = false;
+#endif
+const Info<bool> MAIN_GAME_AHEAD_OF_VIDEO{{System::Main, "Core", "GameAheadOfVideo"},
+                                          DEFAULT_GAME_AHEAD_OF_VIDEO};
 const Info<std::string> MAIN_DEFAULT_ISO{{System::Main, "Core", "DefaultISO"}, ""};
 const Info<bool> MAIN_ENABLE_CHEATS{{System::Main, "Core", "EnableCheats"}, false};
 const Info<int> MAIN_GC_LANGUAGE{{System::Main, "Core", "SelectedLanguage"}, 0};
@@ -237,7 +263,8 @@ const Info<bool> MAIN_DIVIDE_BY_ZERO_EXCEPTIONS{{System::Main, "Core", "DivByZer
                                                 false};
 const Info<bool> MAIN_FPRF{{System::Main, "Core", "FPRF"}, false};
 const Info<bool> MAIN_ACCURATE_NANS{{System::Main, "Core", "AccurateNaNs"}, false};
-const Info<bool> MAIN_ACCURATE_FMADDS{{System::Main, "Core", "AccurateFmadds"}, true};
+const Info<bool> MAIN_ACCURATE_FMADDS{{System::Main, "Core", "AccurateFmadds"},
+                                      DEFAULT_ACCURATE_FMADDS};
 const Info<bool> MAIN_DISABLE_ICACHE{{System::Main, "Core", "DisableICache"}, false};
 const Info<float> MAIN_EMULATION_SPEED{{System::Main, "Core", "EmulationSpeed"}, 1.0f};
 #if defined(ANDROID)
@@ -538,7 +565,12 @@ const Info<bool> MAIN_MOVIE_SHOW_OSD{{System::Main, "Movie", "ShowMovieWindow"},
 
 // Main.Input
 
+#ifdef __3DS__
+// The 3DS has no window focus to lose: never gate input on it.
+const Info<bool> MAIN_INPUT_BACKGROUND_INPUT{{System::Main, "Input", "BackgroundInput"}, true};
+#else
 const Info<bool> MAIN_INPUT_BACKGROUND_INPUT{{System::Main, "Input", "BackgroundInput"}, false};
+#endif
 
 // Main.SDL_Hints
 

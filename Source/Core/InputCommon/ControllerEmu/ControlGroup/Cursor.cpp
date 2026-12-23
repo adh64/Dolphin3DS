@@ -112,14 +112,15 @@ Cursor::StateData Cursor::UpdateState(Cursor::ReshapeData input)
   // TODO: Using system time is ugly.
   // Kill this after state is moved into wiimote rather than this class.
   const auto now = Clock::now();
-  const auto ms_since_update =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_update).count();
+  // There may have been no updates for a long time (see ChangesOverTime).
+  const auto ms_since_update = std::min<s64>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_update).count(), 100);
   m_last_update = now;
 
   const double max_step = STEP_PER_SEC / 1000.0 * ms_since_update;
 
   // Relative input:
-  if (m_relative_setting.GetValue() ^ (controls[6]->GetState<bool>()))
+  if (IsInputRelative())
   {
     // Recenter:
     if (controls[5]->GetState<bool>())
@@ -189,6 +190,16 @@ ControlState Cursor::GetVerticalOffset() const
 void Cursor::SetRelativeInput(bool value)
 {
   m_relative_setting.SetValue(value);
+}
+
+bool Cursor::IsInputRelative() const
+{
+  return m_relative_setting.GetValue() ^ (controls[6]->GetState<bool>());
+}
+
+bool Cursor::ChangesOverTime() const
+{
+  return IsInputRelative() || m_autohide_setting.GetValue();
 }
 
 bool Cursor::StateData::IsVisible() const

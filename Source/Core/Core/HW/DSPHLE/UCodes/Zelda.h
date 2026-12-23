@@ -31,6 +31,7 @@ public:
   void PrepareFrame();
   void AddVoice(u16 voice_id);
   void FinalizeFrame();
+  bool IsFramePrepared() const { return m_prepared; }
 
   void SetFlags(u32 flags) { m_flags = flags; }
   void SetSineTable(std::array<s16, 0x80>&& sine_table) { m_sine_table = sine_table; }
@@ -291,7 +292,12 @@ private:
   {
     return m_rendering_curr_frame != m_rendering_requested_frames;
   }
+  // Voices that a frame has.
+  u16 GetNumberOfVoices() const;
   void RenderAudio();
+  // What RenderAudio() starts. The first one runs beside the CPU thread if possible.
+  void RenderFrames();
+  void FinishRendering();
 
   // Main object handling audio rendering logic and state.
   ZeldaAudioRenderer m_renderer;

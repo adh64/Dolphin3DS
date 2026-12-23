@@ -371,6 +371,8 @@ public:
   Quaternion() = default;
   Quaternion(float w, float x, float y, float z);
 
+  bool operator==(const Quaternion&) const = default;
+
   float Norm() const;
   Quaternion Normalized() const;
   Quaternion Conjugate() const;

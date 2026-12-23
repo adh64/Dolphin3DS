@@ -23,7 +23,9 @@
 #include "VideoCommon/CPMemory.h"
 #include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/DataReader.h"
+#include "VideoCommon/DirectDraw.h"
 #include "VideoCommon/Fifo.h"
+#include "VideoCommon/FrameSkip.h"
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/VertexLoaderBase.h"
 #include "VideoCommon/VertexLoaderManager.h"
@@ -82,6 +84,10 @@ public:
       else if (sub_command == ARRAY_BASE)
       {
         VertexLoaderManager::g_bases_dirty = true;
+      }
+      else if (sub_command == ARRAY_STRIDE)
+      {
+        DirectDraw::OnArrayStrideWrite(GetCPState(), command, value);
       }
 
       INCSTAT(g_stats.this_frame.num_cp_loads);
@@ -229,6 +235,7 @@ public:
     ASSERT(size >= 1);
     if constexpr (!is_preprocess)
     {
+      ++m_commands;
       // Display lists get added directly into the FIFO stream since this same callback is used to
       // process them.
       if (g_record_fifo_data && static_cast<Opcode>(data[0]) != Opcode::GX_CMD_CALL_DL)
@@ -253,18 +260,33 @@ public:
   }
 
   u32 m_cycles = 0;
+  u32 m_commands = 0;
   bool m_in_display_list = false;
 };
 
 template <bool is_preprocess>
 u8* RunFifo(DataReader src, u32* cycles)
 {
+  if constexpr (!is_preprocess)
+  {
+    if (DirectDraw::TakesCommands())
+    {
+      u32 direct_cycles = 0;
+      src.Skip(DirectDraw::RunCommands(src.GetPointer(), static_cast<u32>(src.size()),
+                                       &direct_cycles));
+      if (cycles != nullptr)
+        *cycles = direct_cycles;
+      return src.GetPointer();
+    }
+  }
+
   using CallbackT = RunCallback<is_preprocess>;
   auto callback = CallbackT{};
   u32 size = Run(src.GetPointer(), static_cast<u32>(src.size()), callback);
 
   if (cycles != nullptr)
     *cycles = callback.m_cycles;
+  FrameSkip::Count(FrameSkip::s_commands, callback.m_commands);
 
   src.Skip(size);
   return src.GetPointer();

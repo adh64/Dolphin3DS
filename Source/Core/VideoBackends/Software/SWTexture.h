@@ -33,7 +33,12 @@ public:
   u8* GetData(u32 layer, u32 level);
 
 private:
-  std::vector<std::vector<std::vector<u8>>> m_data;
+  // Each level is allocated the first time something reads or writes it. VideoCommon creates
+  // several EFB-sized textures (and a 10 MiB EFB encoding texture) that the software renderer
+  // never touches, because it keeps its own EFB; on the 3DS those alone cost ~19 MiB.
+  std::vector<u8>& LevelData(u32 layer, u32 level) const;
+
+  mutable std::vector<std::vector<std::vector<u8>>> m_data;
 };
 
 class SWStagingTexture final : public AbstractStagingTexture
@@ -55,7 +60,13 @@ public:
 
   void SetMapStride(size_t stride) { m_map_stride = stride; }
 
+  // Makes sure at least `bytes` bytes are allocated and mapped. The EFB copy encoder uses this
+  // to allocate only what one copy needs (~1.3 MiB at most) instead of the whole 10 MiB config.
+  void Reserve(size_t bytes);
+
 private:
+  u8* Data();
+
   std::vector<u8> m_data;
 };
 

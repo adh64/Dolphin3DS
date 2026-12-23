@@ -16,6 +16,8 @@ public:
   virtual ~Accelerator() = default;
 
   u16 ReadSample(const s16* coefs);
+  // The same as calling ReadSample() count times, but much faster for the usual formats.
+  void ReadSamples(const s16* coefs, s16* samples, u32 count);
   // Zelda ucode reads ARAM through 0xffd3.
   u16 ReadRaw();
   void WriteRaw(u16 value);
@@ -47,7 +49,12 @@ protected:
   virtual void OnSampleReadEndException() = 0;
   virtual u8 ReadMemory(u32 address) = 0;
   virtual void WriteMemory(u32 address, u8 value) = 0;
+  // What ReadMemory() returns for a range of addresses, if that's in one piece in the host's memory.
+  virtual const u8* GetMemoryRange(u32 address, u32 size) { return nullptr; }
   u16 GetCurrentSample();
+  u32 ReadPlainSamples(const s16* coefs, s16* samples, u32 count);
+  u32 ReadPlainADPCM(const s16* coefs, s16* samples, u32 count);
+  u32 ReadPlainPCM(const s16* coefs, s16* samples, u32 count);
 
   // DSP accelerator registers.
   u32 m_start_address = 0;

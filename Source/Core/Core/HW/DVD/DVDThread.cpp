@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,12 @@
 #include "DiscIO/Enums.h"
 #include "DiscIO/Volume.h"
 
+#include "VideoCommon/FrameTrace.h"
+
+#ifdef __3DS__
+#include "Common/CTR/CpuProfile.h"
+#endif
+
 namespace DVD
 {
 DVDThread::DVDThread(Core::System& system) : m_system(system)
@@ -40,6 +47,11 @@ DVDThread::~DVDThread() = default;
 void DVDThread::Start()
 {
   m_finish_read = m_system.GetCoreTiming().RegisterEvent("FinishReadDVDThread", GlobalFinishRead);
+#ifdef __3DS__
+  m_finish_late_reads =
+      m_system.GetCoreTiming().RegisterEvent("FinishLateReads", GlobalFinishLateReads);
+  m_late_reads.clear();
+#endif
 
   // This is reset on every launch for determinism, but it doesn't matter
   // much, because this will never get exposed to the emulated game.
@@ -73,6 +85,9 @@ void DVDThread::DoState(PointerWrap& p)
 
   p.Do(m_result_map);
   p.Do(m_next_id);
+#ifdef __3DS__
+  p.Do(m_late_reads);
+#endif
 
   // m_disc isn't savestated (because it points to files on the
   // local system). Instead, we check that the status of the disc
@@ -213,6 +228,7 @@ void DVDThread::StartReadInternal(bool copy_to_ram, u32 output_address, u64 dvd_
 
   request.time_started_ticks = core_timing.GetTicks();
   request.realtime_started_us = Common::Timer::NowUs();
+  FrameTrace::Add(FrameTrace::Event::DiscRead, length);
 
   m_dvd_thread.Push(std::move(request));
   core_timing.ScheduleEvent(ticks_until_completion, m_finish_read, id);
@@ -220,8 +236,82 @@ void DVDThread::StartReadInternal(bool copy_to_ram, u32 output_address, u64 dvd_
 
 void DVDThread::GlobalFinishRead(Core::System& system, u64 id, s64 cycles_late)
 {
-  system.GetDVDThread().FinishRead(id, cycles_late);
+  auto& dvd_thread = system.GetDVDThread();
+#ifdef __3DS__
+  if (dvd_thread.Postpone(id))
+    return;
+#endif
+  dvd_thread.FinishRead(id, cycles_late);
 }
+
+#ifdef __3DS__
+// The game's drive is meant to be fast, so the data is often not there yet when the game should get
+// it. Rather than wait for it, let the game do whatever else it has to do. Once there's nothing
+// left, CoreTiming waits after all (WaitForLateRead).
+//
+// Returns false if there's no need to.
+bool DVDThread::Postpone(u64 id)
+{
+  // Only the last part of a read tells the game that it's finished, so reads stay in order.
+  if (m_late_reads.empty() && HasResult(id))
+    return false;
+
+  m_late_reads.push_back(id);
+  if (m_late_reads.size() == 1)
+    ScheduleLateReads();
+  return true;
+}
+
+void DVDThread::ScheduleLateReads()
+{
+  // Looks again every quarter of a millisecond.
+  constexpr u32 LOOKS_PER_SECOND = 4000;
+  m_system.GetCoreTiming().ScheduleEvent(
+      m_system.GetSystemTimers().GetTicksPerSecond() / LOOKS_PER_SECOND, m_finish_late_reads);
+}
+
+void DVDThread::GlobalFinishLateReads(Core::System& system, u64 userdata, s64 cycles_late)
+{
+  system.GetDVDThread().FinishLateReads(cycles_late);
+}
+
+void DVDThread::FinishLateReads(s64 cycles_late)
+{
+  while (!m_late_reads.empty() && HasResult(m_late_reads.front()))
+  {
+    const u64 id = m_late_reads.front();
+    m_late_reads.pop_front();
+    FinishRead(id, cycles_late);
+  }
+  if (!m_late_reads.empty())
+    ScheduleLateReads();
+}
+
+bool DVDThread::HasResult(u64 id)
+{
+  ReadResult result;
+  while (m_result_queue.Pop(result))
+    m_result_map.emplace(result.first.id, std::move(result));
+  return m_result_map.contains(id);
+}
+
+void DVDThread::WaitForLateRead()
+{
+  if (m_late_reads.empty())
+    return;
+
+  if (HasResult(m_late_reads.front()))
+    return;
+
+  const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Events,
+                                             reinterpret_cast<uintptr_t>(m_finish_late_reads));
+  FrameTrace::Add(FrameTrace::Event::WaitForDisc);
+  do
+    m_result_queue.WaitForData();
+  while (!HasResult(m_late_reads.front()));
+  FrameTrace::Add(FrameTrace::Event::GoOn);
+}
+#endif
 
 void DVDThread::FinishRead(u64 id, s64 cycles_late)
 {
@@ -258,6 +348,7 @@ void DVDThread::FinishRead(u64 id, s64 cycles_late)
 
   const ReadRequest& request = result.first;
   const std::vector<u8>& buffer = result.second;
+  FrameTrace::Add(FrameTrace::Event::DiscReadDone, request.length);
 
   DEBUG_LOG_FMT(DVDINTERFACE,
                 "Disc has been read. Real time: {} us. "
@@ -270,6 +361,26 @@ void DVDThread::FinishRead(u64 id, s64 cycles_late)
 
   auto& dvd_interface = m_system.GetDVDInterface();
   DVD::DIInterruptType interrupt;
+#ifdef __3DS__
+  if (request.read_direct)
+  {
+    if (!request.read_ok)
+    {
+      PanicAlertFmtT("The disc could not be read (at {0:#x} - {1:#x}).", request.dvd_offset,
+                     request.dvd_offset + request.length);
+      dvd_interface.SetDriveError(DVD::DriveError::ReadError);
+      interrupt = DVD::DIInterruptType::DEINT;
+      dvd_interface.FinishExecutingCommand(request.reply_type, interrupt, cycles_late, {});
+      return;
+    }
+    // The data is already in emulated RAM.
+    const u8* const data =
+        m_system.GetMemory().GetPointerForRange(request.output_address, request.length);
+    dvd_interface.FinishExecutingCommand(request.reply_type, DVD::DIInterruptType::TCINT,
+                                         cycles_late, std::span<const u8>(data, request.length));
+    return;
+  }
+#endif
   if (buffer.size() != request.length)
   {
     PanicAlertFmtT("The disc could not be read (at {0:#x} - {1:#x}).", request.dvd_offset,
@@ -296,6 +407,27 @@ void DVDThread::FinishRead(u64 id, s64 cycles_late)
 void DVDThread::ProcessReadRequest(ReadRequest&& request)
 {
   m_file_logger.Log(*m_disc, request.partition, request.dvd_offset);
+
+#ifdef __3DS__
+  // Big reads into emulated RAM go straight there. The game doesn't touch the destination before
+  // the read completes, so writing it early is safe, and it saves a host buffer as big as the
+  // read (and the heap fragmentation those leave behind).
+  constexpr u32 DIRECT_READ_MIN = 64 * 1024;
+  if (request.copy_to_ram && request.length >= DIRECT_READ_MIN)
+  {
+    u8* const destination =
+        m_system.GetMemory().GetPointerForRange(request.output_address, request.length);
+    if (destination)
+    {
+      request.read_direct = true;
+      request.read_ok =
+          m_disc->Read(request.dvd_offset, request.length, destination, request.partition);
+      request.realtime_done_us = Common::Timer::NowUs();
+      m_result_queue.Push(ReadResult(std::move(request), {}));
+      return;
+    }
+  }
+#endif
 
   std::vector<u8> buffer(request.length);
   if (!m_disc->Read(request.dvd_offset, request.length, buffer.data(), request.partition))

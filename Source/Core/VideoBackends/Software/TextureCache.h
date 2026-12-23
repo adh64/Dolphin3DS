@@ -3,6 +3,9 @@
 #include <memory>
 #include "VideoBackends/Software/SWTexture.h"
 #include "VideoBackends/Software/TextureEncoder.h"
+#ifdef __3DS__
+#include "VideoBackends/Software/CTRGPU.h"
+#endif
 #include "VideoCommon/TextureCacheBase.h"
 
 namespace SW
@@ -16,6 +19,10 @@ protected:
                float y_scale, float gamma, bool clamp_top, bool clamp_bottom,
                const std::array<u32, 3>& filter_coefficients) override
   {
+#ifdef __3DS__
+    if (SW::CTRGPU::IsActive())
+      SW::CTRGPU::ReadbackEfb(src_rect, params.depth);
+#endif
     TextureEncoder::Encode(dst, params, native_width, bytes_per_row, num_blocks_y, memory_stride,
                            src_rect, scale_by_half, y_scale, gamma);
   }

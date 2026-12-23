@@ -548,9 +548,11 @@ void Tev::Draw()
     return;
 
   // z texture
-  if (bpmem.ztex2.op != ZTexOp::Disabled)
+  const bool use_ztex = bpmem.ztex2.op != ZTexOp::Disabled;
+  u32 ztex = 0;
+  if (use_ztex)
   {
-    u32 ztex = bpmem.ztex1.bias;
+    ztex = bpmem.ztex1.bias;
     switch (bpmem.ztex2.type)
     {
     case ZTexFormat::U8:
@@ -566,11 +568,16 @@ void Tev::Draw()
       PanicAlertFmt("Invalid ztex format {}", bpmem.ztex2.type);
     }
 
-    if (bpmem.ztex2.op == ZTexOp::Add)
-      ztex += Position[2];
-
-    Position[2] = ztex & 0x00ffffff;
   }
+  const auto apply_ztex = [&](s32 z) -> s32 {
+    if (!use_ztex)
+      return z;
+    u32 value = ztex;
+    if (bpmem.ztex2.op == ZTexOp::Add)
+      value += z;
+    return static_cast<s32>(value & 0x00ffffff);
+  };
+  Position[2] = apply_ztex(Position[2]);
 
   // fog
   if (bpmem.fog.c_proj_fsel.fsel != FogType::Off)
@@ -660,12 +667,32 @@ void Tev::Draw()
     output[BLU_C] = (output[BLU_C] * invFog + fogInt * bpmem.fog.color.b) >> 8;
   }
 
+  if (ExtraPixelCount == 0)
+  {
+    WritePixel(Position[0], Position[1], Position[2], output);
+    return;
+  }
+
+  // Quad shading: the same color for the other covered pixels of the quad.
+  for (int i = 0; i <= ExtraPixelCount; ++i)
+  {
+    u8 color[4] = {output[0], output[1], output[2], output[3]};
+    if (i == 0)
+      WritePixel(Position[0], Position[1], Position[2], color);
+    else
+      WritePixel(ExtraPixels[i - 1][0], ExtraPixels[i - 1][1], apply_ztex(ExtraPixels[i - 1][2]),
+                 color);
+  }
+}
+
+void Tev::WritePixel(s32 x, s32 y, s32 z, u8* color)
+{
   if (bpmem.GetEmulatedZ() == EmulatedZ::Late)
   {
     // TODO: Check against hw if these values get incremented even if depth testing is disabled
     EfbInterface::IncPerfCounterQuadCount(PQ_ZCOMP_INPUT);
 
-    if (!EfbInterface::ZCompare(Position[0], Position[1], Position[2]))
+    if (!EfbInterface::ZCompare(x, y, z))
       return;
 
     EfbInterface::IncPerfCounterQuadCount(PQ_ZCOMP_OUTPUT);
@@ -673,13 +700,13 @@ void Tev::Draw()
 
   // The GC/Wii GPU rasterizes in 2x2 pixel groups, so bounding box values will be rounded to the
   // extents of these groups, rather than the exact pixel.
-  BBoxManager::Update(static_cast<u16>(Position[0] & ~1), static_cast<u16>(Position[0] | 1),
-                      static_cast<u16>(Position[1] & ~1), static_cast<u16>(Position[1] | 1));
+  BBoxManager::Update(static_cast<u16>(x & ~1), static_cast<u16>(x | 1), static_cast<u16>(y & ~1),
+                      static_cast<u16>(y | 1));
 
   INCSTAT(g_stats.this_frame.tev_pixels_out);
   EfbInterface::IncPerfCounterQuadCount(PQ_BLEND_INPUT);
 
-  EfbInterface::BlendTev(Position[0], Position[1], output);
+  EfbInterface::BlendTev(x, y, color);
 }
 
 void Tev::SetKonstColors()

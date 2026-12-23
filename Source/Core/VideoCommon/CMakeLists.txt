@@ -55,6 +55,8 @@ add_library(videocommon
   CPUCull.cpp
   CPUCull.h
   CPUCullImpl.h
+  DirectCommands.cpp
+  DirectDraw.h
   DriverDetails.cpp
   DriverDetails.h
   EFBInterface.cpp
@@ -68,6 +70,8 @@ add_library(videocommon
   FrameDumper.cpp
   FrameDumper.h
   FrameDumpFFMpeg.h
+  FrameSkip.h
+  FrameTrace.h
   FreeLookCamera.cpp
   FreeLookCamera.h
   GeometryShaderGen.cpp
@@ -111,6 +115,7 @@ add_library(videocommon
   HiresTextures.h
   IndexGenerator.cpp
   IndexGenerator.h
+  LateReadCheck.h
   LightingShaderGen.cpp
   LightingShaderGen.h
   LookUpTables.h
@@ -237,16 +242,19 @@ add_library(videocommon
 target_link_libraries(videocommon
 PUBLIC
   core
-  glslang::glslang
 PRIVATE
   fmt::fmt
   spng::spng
   xxhash::xxhash
   imgui
   implot
-  glslang::SPIRV
   tinygltf
 )
+
+# glslang provides the include-handler interface used by post-processing and custom shader
+# assets. On the 3DS (fixed-function PICA200, no GLSL/SPIR-V) nothing calls into the compiler, so
+# the linker drops it, but the headers are still needed.
+target_link_libraries(videocommon PUBLIC glslang::glslang PRIVATE glslang::SPIRV)
 
 if(_M_X86_64)
   target_sources(videocommon PRIVATE

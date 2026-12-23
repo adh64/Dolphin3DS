@@ -182,8 +182,12 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
 
   for (auto [range_start, range_end] : block.physical_addresses)
   {
+#ifdef __3DS__
+    SetValidBlockRange(range_start, range_end);
+#else
     valid_block.SetBits(range_start / VALID_BLOCK_CACHE_LINE_SIZE,
                         Common::DivideRoundingUp(range_end, VALID_BLOCK_CACHE_LINE_SIZE));
+#endif
 
     for (u32 i = range_start & BLOCK_RANGE_MAP_MASK; i < range_end; i += BLOCK_RANGE_SIZE)
       block_range_map[i].insert(&block);
@@ -321,10 +325,17 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
   bool destroy_block = true;
   if (length == 32 && (physical_address & 0x1fu) == 0)
   {
+#ifdef __3DS__
+    if (!TestValidBlockLine(physical_address))
+      destroy_block = false;
+    else
+      ClearValidBlockLine(physical_address);
+#else
     if (!valid_block.TestBit(physical_address / VALID_BLOCK_CACHE_LINE_SIZE))
       destroy_block = false;
     else
       valid_block.ClearBit(physical_address / VALID_BLOCK_CACHE_LINE_SIZE);
+#endif
   }
   else if (length > 32)
   {
@@ -333,7 +344,12 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
     // cleared regions.
     const u32 covered_block_start = (physical_address + 0x1f) / VALID_BLOCK_CACHE_LINE_SIZE;
     const u32 covered_block_end = (physical_address + length) / VALID_BLOCK_CACHE_LINE_SIZE;
+#ifdef __3DS__
+    ClearValidBlockLines(u64(covered_block_start) * VALID_BLOCK_CACHE_LINE_SIZE,
+                         u64(covered_block_end) * VALID_BLOCK_CACHE_LINE_SIZE);
+#else
     valid_block.ClearBits(covered_block_start, covered_block_end);
+#endif
   }
 
   if (destroy_block)
@@ -429,6 +445,83 @@ void JitBaseBlockCache::EraseSingleBlock(const JitBlock& block)
   DestroyBlock(mutable_block);
   block_map.erase(block_map_iter);  // The original JitBlock reference is now dangling.
 }
+
+#ifdef __3DS__
+namespace
+{
+struct ValidBlockRegion
+{
+  u32 start;
+  u32 end;
+  u32 first_line;
+};
+
+constexpr u32 LINE_SIZE = 32;
+constexpr std::array<ValidBlockRegion, 4> VALID_BLOCK_REGIONS{{
+    // MEM1 (24 MiB) and its padding.
+    {0x00000000, JitBaseBlockCache::VALID_BLOCK_MEM1_SIZE, 0},
+    // MEM2 (64 MiB, Wii).
+    {0x10000000, 0x10000000 + JitBaseBlockCache::VALID_BLOCK_MEM2_SIZE,
+     JitBaseBlockCache::VALID_BLOCK_MEM1_SIZE / LINE_SIZE},
+    // Fake VMEM, for games that need the MMU but run without it.
+    {0x7E000000, 0x80000000, (0x02000000 + 0x04000000) / LINE_SIZE},
+    // Locked L1 cache.
+    {0xE0000000, 0xE0040000, (0x02000000 + 0x04000000 + 0x02000000) / LINE_SIZE},
+}};
+constexpr u32 SHARED_FIRST_LINE = (0x02000000 + 0x04000000 + 0x02000000 + 0x40000) / LINE_SIZE;
+constexpr u32 SHARED_LINES = 2048;
+
+const ValidBlockRegion* FindValidBlockRegion(u32 physical_address)
+{
+  for (const ValidBlockRegion& region : VALID_BLOCK_REGIONS)
+  {
+    if (physical_address >= region.start && physical_address < region.end)
+      return &region;
+  }
+  return nullptr;
+}
+
+u32 ValidBlockLine(u32 physical_address)
+{
+  if (const ValidBlockRegion* region = FindValidBlockRegion(physical_address))
+    return region->first_line + (physical_address - region->start) / LINE_SIZE;
+  return SHARED_FIRST_LINE + (physical_address / LINE_SIZE) % SHARED_LINES;
+}
+}  // namespace
+
+void JitBaseBlockCache::SetValidBlockRange(u32 start, u32 end)
+{
+  static_assert(VALID_BLOCK_CACHE_LINE_SIZE == LINE_SIZE);
+  static_assert(VALID_BLOCK_LINES == SHARED_FIRST_LINE + SHARED_LINES);
+  for (u64 address = start & ~(LINE_SIZE - 1); address < end; address += LINE_SIZE)
+    valid_block.SetBit(ValidBlockLine(static_cast<u32>(address)));
+}
+
+bool JitBaseBlockCache::TestValidBlockLine(u32 physical_address) const
+{
+  return valid_block.TestBit(ValidBlockLine(physical_address));
+}
+
+void JitBaseBlockCache::ClearValidBlockLine(u32 physical_address)
+{
+  // Shared bits stand for many addresses, so they stay set.
+  if (FindValidBlockRegion(physical_address))
+    valid_block.ClearBit(ValidBlockLine(physical_address));
+}
+
+void JitBaseBlockCache::ClearValidBlockLines(u64 start, u64 end)
+{
+  for (const ValidBlockRegion& region : VALID_BLOCK_REGIONS)
+  {
+    const u64 clipped_start = std::max<u64>(start, region.start);
+    const u64 clipped_end = std::min<u64>(end, region.end);
+    if (clipped_start >= clipped_end)
+      continue;
+    valid_block.ClearBits(region.first_line + (clipped_start - region.start) / LINE_SIZE,
+                          region.first_line + (clipped_end - region.start) / LINE_SIZE);
+  }
+}
+#endif
 
 const u32* JitBaseBlockCache::GetBlockBitSet() const
 {
@@ -584,6 +677,11 @@ size_t JitBaseBlockCache::FastLookupIndexForAddress(u32 address, u32 feature_fla
   }
   else
   {
+#ifdef __3DS__
+    // Blocks come here because they share a place in JitArm11's table: not in this one, too.
+    return ((address >> 2) * 0x9E3779B1U >> 16) & FAST_BLOCK_MAP_FALLBACK_MASK;
+#else
     return (address >> 2) & FAST_BLOCK_MAP_FALLBACK_MASK;
+#endif
   }
 }

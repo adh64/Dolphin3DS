@@ -1,0 +1,48 @@
+; Dolphin3DS GPU renderer: vertex shader for the game's vertices.
+; Positions and texture coordinates arrive as the game stored them (only their bytes are swapped).
+; The CPU has put the GameCube's scales, matrices, projection and viewport together in `transform`
+; and `coords`, so that one matrix takes a position to clip space and two rows take a texture
+; coordinate to the 3DS' (u, v).
+
+.fvec transform[4]
+.fvec coords[6]
+
+.constf consts(0.0, 1.0, 0.003921568627, 0.0)
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+
+.alias inpos v0
+.alias inclr v1
+.alias intc0 v2
+.alias intc1 v3
+.alias intc2 v4
+
+.entry draw
+.proc draw
+	mov r0.xyz, inpos
+	mov r0.w, consts.y
+	dp4 outpos.x, transform[0], r0
+	dp4 outpos.y, transform[1], r0
+	dp4 outpos.z, transform[2], r0
+	dp4 outpos.w, transform[3], r0
+	mul outclr, consts.zzzz, inclr
+	; (u, v, 0, 1)
+	mov r1, consts.xxxy
+	mov r1.xy, intc0
+	dp4 outtc0.x, coords[0], r1
+	dp4 outtc0.y, coords[1], r1
+	mov outtc0.zw, consts.xxxx
+	mov r1.xy, intc1
+	dp4 outtc1.x, coords[2], r1
+	dp4 outtc1.y, coords[3], r1
+	mov outtc1.zw, consts.xxxx
+	mov r1.xy, intc2
+	dp4 outtc2.x, coords[4], r1
+	dp4 outtc2.y, coords[5], r1
+	mov outtc2.zw, consts.xxxx
+	end
+.end

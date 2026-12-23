@@ -12,6 +12,9 @@
 #include <cstring>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#ifdef __3DS__
+#include <arpa/inet.h>
+#endif
 #else
 #include <winsock2.h>
 #endif

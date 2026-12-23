@@ -18,7 +18,11 @@ typedef SSIZE_T ssize_t;
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#ifdef __3DS__
+#include "Common/CTR/SocketCompat.h"
+#else
 #include <sys/un.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -1047,7 +1051,14 @@ void ProcessCommands(bool loop_until_continue)
 static void InitGeneric(int domain, const sockaddr* server_addr, socklen_t server_addrlen,
                         sockaddr* client_addr, socklen_t* client_addrlen);
 
-#ifndef _WIN32
+#if defined(__3DS__)
+void InitLocal(const char* socket)
+{
+  // Horizon has no AF_UNIX sockets; use the TCP port option instead.
+  ERROR_LOG_FMT(GDB_STUB, "GDB stub: local (UNIX) sockets are not available on the 3DS ({})",
+                socket);
+}
+#elif !defined(_WIN32)
 void InitLocal(const char* socket)
 {
   unlink(socket);

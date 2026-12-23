@@ -242,6 +242,14 @@ void Interpreter::mfspr(Interpreter& interpreter, UGeckoInstruction inst)
     return;
   }
 
+#ifdef __3DS__
+  if (index == SPR_LR || index == SPR_CTR)
+  {
+    ppc_state.gpr[inst.RD] = index == SPR_LR ? LR(ppc_state) : CTR(ppc_state);
+    return;
+  }
+#endif
+
   switch (index)
   {
   case SPR_DEC:
@@ -313,6 +321,14 @@ void Interpreter::mtspr(Interpreter& interpreter, UGeckoInstruction inst)
     GenerateProgramException(ppc_state, ProgramExceptionCause::PrivilegedInstruction);
     return;
   }
+
+#ifdef __3DS__
+  if (index == SPR_LR || index == SPR_CTR)
+  {
+    (index == SPR_LR ? LR(ppc_state) : CTR(ppc_state)) = ppc_state.gpr[inst.RD];
+    return;
+  }
+#endif
 
   const u32 old_value = ppc_state.spr[index];
   ppc_state.spr[index] = ppc_state.gpr[inst.RD];
