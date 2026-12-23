@@ -4,9 +4,9 @@
 
 """Shows what Boost saw in a game, from a dolphin.log.
 
-After each tap on SELECT, the log has "Drawing code, data:" lines with everything that was recorded.
-This looks for the functions that can be skipped again, with the source code as it is now, and lists
-them in a tree of all calls. Build the tests first (make jit).
+The first few times that Boost watches a game, it writes "Drawing code, data:" lines with everything
+that it has seen to the log. This looks for the functions that can be skipped again, with the source
+code as it is now, and lists them in a tree of all calls. Build the tests first (make jit).
 """
 
 import argparse

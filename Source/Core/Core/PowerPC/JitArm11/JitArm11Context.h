@@ -58,8 +58,13 @@ struct alignas(32) JitArm11Context
   const u8* exit = nullptr;
   // Where the entries that calls leave on the stack begin (see JitArm11::EmitCallExit).
   const void* return_stack = nullptr;
-  // Nobody will see the frame that the game is drawing (see DrawCode::Skipper).
-  bool skips_drawing = false;
+  // For calls that don't matter while a frame isn't shown (see JitArm11_DrawCode.cpp). In such a
+  // frame, this is HIDDEN_FRAME. In others, it's the stack pointer at the outermost one of these
+  // calls, which may have returned already, or 0.
+  BigEndian<u32> outer_draw_call{};
+  static constexpr u32 HIDDEN_FRAME = 0xFFFFFFFF;
+  // The last calls through pointers, or nullptr if nothing is ever left out.
+  BigEndian<const void*> pointer_calls{};
   BigEndian<u32> integer_high_word{};  // of the results of fctiw and fctiwz
   float one = 0;                       // for s30: the ps1 that psq_l loads with W = 1
   // 2^-scale for psq_l; psq_st uses it backwards.

@@ -25,13 +25,17 @@ public:
   CommandReader(CallRecord& record, const CPState& state, GetMemory get_memory);
 
   // The innermost call sends these bytes.
-  void Add(const u8* data, u32 size)
+  void Add(const u8* data, u32 size);
+  // The same without the data. Returns false if it matters what that is. Most of the time, it's
+  // some part of a vertex.
+  bool AddToCommand(u32 size)
   {
-    // Most of them are vertices.
-    if (m_size >= MAX_HEADER && size < m_command_size - m_size && m_record.GetCall() == m_last_call)
-      m_size += size;
-    else
-      AddBytes(data, size);
+    if (m_size < MAX_HEADER || size >= m_command_size - m_size || m_record.GetCall() != m_last_call)
+    {
+      return false;
+    }
+    m_size += size;
+    return true;
   }
 
   // Whether the last command makes a frame visible.
@@ -54,7 +58,6 @@ private:
   // The part of a command that says what it is, and how long.
   static constexpr u32 MAX_HEADER = 9;
 
-  void AddBytes(const u8* data, u32 size);
   // Returns 0 if there aren't enough bytes to tell.
   u32 GetCommandSize(const u8* header, u32 size);
   // The command has been sent by this call and those that it has made.

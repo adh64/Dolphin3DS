@@ -189,6 +189,10 @@ public:
 
   const u32* GetBlockBitSet() const;
 #ifdef __3DS__
+  // OnCodeChange() is called as well when one of these lines is invalidated the next time, even if
+  // there are no blocks with it.
+  void WatchCode(u32 address, u32 length);
+
   // The bit set begins with the lines of MEM1 and its padding. Those of MEM2 follow.
   static constexpr u32 VALID_BLOCK_MEM1_SIZE = 0x02000000;
   static constexpr u32 VALID_BLOCK_MEM2_SIZE = 0x04000000;
@@ -196,6 +200,8 @@ public:
 
 protected:
   virtual void DestroyBlock(JitBlock& block);
+  // After code was invalidated that there may have been blocks with. This is an effective address.
+  virtual void OnCodeChange(u32 address, u32 length) {}
 
   JitBase& m_jit;
 

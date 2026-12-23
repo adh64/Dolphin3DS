@@ -258,8 +258,6 @@ void JitArm11::WatchPath()
   const u32 start = m_ppc_state.pc;
   for (u32 i = 0; i < WATCHED_INSTRUCTIONS; ++i)
   {
-    if (SkipDrawFunction())
-      continue;
     const u32 address = m_ppc_state.pc;
     const auto instruction = m_mmu.TryReadInstruction(address);
     m_ppc_state.downcount -= interpreter.SingleStepInner();
@@ -269,7 +267,10 @@ void JitArm11::WatchPath()
     if (inst.OPCD == 18 && inst.LK)
       m_branch_history.AddCall(m_ppc_state.pc, address);
     if (m_ppc_state.pc != address + 4)
+    {
       CheckInterpretedCall(address);
+      CheckInterpretedDrawCall(address);
+    }
     // bc, bclr and bcctr, unless they're always taken.
     const bool is_branch =
         inst.OPCD == 16 || (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528));
@@ -300,22 +301,13 @@ void JitArm11::InterpretBlock()
 {
   const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
   const u32 start = m_ppc_state.pc;
-  if (!SkipDrawFunction())
+  const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
+  if (m_ppc_state.pc != address + 4)
   {
-    const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
-    if (m_ppc_state.pc != address + 4)
-      CheckInterpretedCall(address);
+    CheckInterpretedCall(address);
+    CheckInterpretedDrawCall(address);
   }
   AddStep(Step::Interpret, start);
-}
-
-bool JitArm11::SkipDrawFunction()
-{
-  if (!m_context.skips_drawing || !m_skipper.IsUnchanged(m_ppc_state.pc))
-    return false;
-  m_ppc_state.pc = m_ppc_state.npc = LR(m_ppc_state) & ~3;
-  --m_ppc_state.downcount;
-  return true;
 }
 
 // Finds the blocks that the samples are in.

@@ -146,6 +146,7 @@ public:
   void DestroyBlock(JitBlock& block) override;
 
 private:
+  void OnCodeChange(u32 address, u32 length) override;
   void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
   void WriteDestroyBlock(const JitBlock& block) override;
 
@@ -232,7 +233,8 @@ public:
   const u8* RepairFormats(u32 address);
   void OnSummaryOverflow();
   // Called by the hook in the function that ends a frame (see DrawCode::Skipper).
-  void OnFrameEnd() { m_context.skips_drawing = m_skipper.OnFrameEnd(); }
+  void OnFrameEnd();
+  bool CheckPointerCall(u32 function, u32 tag);
 
   // --- What instructions do (JitArm11_Analysis.cpp) ---
 
@@ -353,7 +355,6 @@ private:
   void InterpretBlock();
   // The program is at a function that only draws, and the frame won't be seen: goes back to where
   // it was called from.
-  bool SkipDrawFunction();
 
   // A game spends most of its time in a few hundred blocks. Those are compiled a second time, with
   // more effort: each becomes the way that the program usually goes from there. To know that, the
@@ -1062,9 +1063,8 @@ private:
   void EmitFPUUnavailable(u32 pc, u32 cycles);  // ends the block
   void WriteCheckBreakpoint(u32 address);
   void WriteHLECall(u32 address, u32 hook_index);
-  // At the start of a function that only draws: goes back if the frame won't be seen.
-  void EmitDrawCodeCheck(u32 address);
   bool HandleFunctionHooking(u32 address);
+  void EmitDrawCallCheck(u32 function, u32 return_address, u32 cycles);
   void FallBackToInterpreter(const PPCAnalyst::CodeOp& op, bool check_exceptions);
   void EmitInterpreterCall(UGeckoInstruction inst, const GekkoOPInfo* info);
   void StorePC(u32 pc, u32 npc);
@@ -1593,7 +1593,29 @@ private:
   // Since the last report, too, by the blocks' address and feature flags.
   std::map<std::pair<u32, CPUEmuFeatureFlags>, BlockSamples> m_block_samples;
   CallTree m_call_tree;
+
+  // --- Drawing code that isn't needed (JitArm11_DrawCode.cpp) ---
+
+  // Calls through pointers, by hashes of the function's address and the return address.
+  struct PointerCall
+  {
+    PowerPC::BigEndian<u32> function_and_kind;  // DrawCode::CallKind
+    PowerPC::BigEndian<u32> tag;                // of the return address
+  };
+  static constexpr u32 POINTER_CALL_BITS = 11;
+  static constexpr u32 POINTER_CALL_TAG_SHIFT = 5;
+
+  void GenerateCallDispatcher();
+  PointerCall& GetPointerCall(u32 function, u32 tag);
+  void ForgetPointerCalls();
+  void OnCodeChange(u32 address, u32 length);
+  void CheckInterpretedDrawCall(u32 address);
+  bool CheckCall(DrawCode::CallKind kind, u32 return_address, u32 function, bool through_pointer);
+  void DoubtCallers(u32 return_address, u32 function);
+  void UpdateSkipper();
+
   DrawCode::Skipper m_skipper;
+  std::array<PointerCall, 1U << POINTER_CALL_BITS> m_pointer_calls;
   // What the last report has said about the time.
   std::array<u32, Common::CTR::CpuProfile::NUM_ACTIVITIES> m_reported_activities{};
   std::map<std::pair<u32, u32>, u32> m_reported_details;  // by activity and detail

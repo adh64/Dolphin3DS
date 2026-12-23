@@ -39,7 +39,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `jit-programs-*` | C and C++ programs from GCC and Clang with different settings, and random ones from [Csmith](https://github.com/csmith-project/csmith). They run with Dolphin's interpreter and with the real JIT, whose ARM11 code runs in a small simulator. Registers and memory have to be the same |
 | `jit-system-*` | A small operating system with threads, interrupts, timers and exceptions, written the way the GameCube's is. It checks itself |
 | `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers. Some programs have many accesses to arrays, with addresses that come from an index or from pointers that move. In others, functions with stack frames call each other |
-| `jit-frames` | [Boost](../../docs/How-It-Works.md#boost) with a small game that draws the way real ones do. The functions that only draw have to be skipped, none of the others may be, and everything else in the game has to stay as it was |
+| `jit-frames` | [Boost](../../docs/How-It-Works.md#boost) with two small games that draw the way real ones do. The functions that only draw have to be skipped, none of the others may be, and everything else in the games has to stay as it was. In the one with several scenes, Boost also has to notice the objects that it doesn't know yet. The second time that they run, it already knows them |
 | `jit-waits` | Loops in which a game waits for an interrupt, in different ways. The JIT has to skip that time, but not in loops that do something meanwhile |
 | `jit-formats` | Loops with matrices and vectors that get NaNs, tiny numbers or doubles at first, where single floats are usual. The JIT must never leave them to the interpreter, and has to be as fast as ever once the numbers are usual again |
 | `jit-time` | The time base register |
@@ -73,7 +73,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | --- | --- |
 | `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it. With `MIN=1`, it's reduced to the instructions that matter first. The settings have to be those of the test that failed: `ABI=1`, `IRQ=997`, `ARRAYS=50` and so on |
 | `jit ELF` | `WATCH=80001234` lists what writes to this address, `TRACEPC=1` every jump. `SHOW=1` prints what the program says |
-| `jit frames ELF` | `SHOW=1` prints which functions were called from where and why they can or can't be skipped, `LOG=file` writes Dolphin's log, `LEARN=ticks` is when the game gets watched |
+| `jit frames ELF` | `SHOW=1` prints which functions were called from where and why they can or can't be skipped, `LOG=file` writes Dolphin's log, `LEARN=ticks` is when Boost is switched on |
 | `jit waits ELF` | `KIND=n` runs only one of the loops, `SHOW=1` prints how much of the time was skipped in each, `PATHS=1` the way through each hot block |
 | `jit formats ELF` | `SHOW=1` prints how fast the loops are with each kind of numbers |
 | `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |

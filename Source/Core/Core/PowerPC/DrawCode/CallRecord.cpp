@@ -25,16 +25,20 @@ CallRecord::CallRecord(const MemoryAreas& memory)
   set_area(0, 0, memory.mem1, memory.mem1_size);
   set_area(1, MEM2_START, memory.mem2, memory.mem2_size);
   set_area(2, LOCKED_CACHE_START, memory.locked_cache, memory.locked_cache_size);
-  set_area(3, STATE_START, m_state_words.data(), sizeof(m_state_words));
+  set_area(STATE_AREA, STATE_START, m_state_words.data(), sizeof(m_state_words));
 
   m_paths.reserve(MAX_PATHS);
   m_paths.emplace_back();
   m_path_table.resize(PATH_TABLE_SIZE);
   m_paths_of_calls.reserve(MAX_CALLS);
   m_paths_of_calls.push_back(NO_PATH);
+  m_call_sites.reserve(MAX_CALL_SITES);
+  m_call_site_table.resize(CALL_SITE_TABLE_SIZE);
   m_uses.reserve(MAX_USES);
   m_use_table.resize(USE_TABLE_SIZE);
   m_rewrites.resize(REWRITE_TABLE_SIZE);
+  m_old_writers.reserve(MAX_OLD_WRITERS);
+  m_old_writer_table.resize(OLD_WRITER_TABLE_SIZE);
 }
 
 std::string CallRecord::DescribeSize() const
@@ -42,9 +46,9 @@ std::string CallRecord::DescribeSize() const
   size_t writes = 0;
   for (const Thread& thread : m_threads)
     writes = std::max(writes, thread.writes.capacity());
-  return fmt::format("{} calls, {} paths, {} uses, {} pages, {} writes, {} threads",
-                     m_paths_of_calls.size(), m_paths.size(), m_uses.size(), m_num_pages, writes,
-                     m_num_threads);
+  return fmt::format("{} calls from {} places, {} paths, {} uses, {} pages, {} writes, {} threads",
+                     m_paths_of_calls.size(), m_call_sites.size(), m_paths.size(), m_uses.size(),
+                     m_num_pages, writes, m_num_threads);
 }
 
 u32* CallRecord::GetWriter(Word word)
@@ -121,6 +125,11 @@ void CallRecord::SelectCall()
 {
   m_call = &m_thread->calls.back();
   m_path = &m_paths[m_call->path];
+  m_number = m_call->number;
+  m_caller = m_thread->calls.size() > 1 ? (m_call - 1)->number : 0;
+  m_register_writers = m_thread->register_writers.data();
+  m_own_stack = m_thread->stack.start / 4;
+  m_own_stack_words = std::max(m_call->stack_pointer / 4, m_own_stack) - m_own_stack;
 }
 
 u32 CallRecord::AddNumber(u16 path)
@@ -161,21 +170,44 @@ u16 CallRecord::GetPath(u16 parent, u32 function, u8 thread)
   return m_path_table[slot];
 }
 
-void CallRecord::Call(u32 function, u32 return_address, u32 stack_pointer, bool interrupts_on)
+void CallRecord::AddCallSite(const CallSite& site)
+{
+  u32 slot = (site.return_address / 4 + site.path * 0x9E3779B1U) % CALL_SITE_TABLE_SIZE;
+  for (; m_call_site_table[slot] != 0; slot = (slot + 1) % CALL_SITE_TABLE_SIZE)
+  {
+    const CallSite& other = m_call_sites[m_call_site_table[slot] - 1];
+    if (other.return_address == site.return_address && other.path == site.path)
+      return;
+  }
+  if (m_call_sites.size() == MAX_CALL_SITES)
+    return;
+  m_call_sites.push_back(site);
+  m_call_site_table[slot] = static_cast<u16>(m_call_sites.size());
+}
+
+void CallRecord::Call(const NewCall& new_call)
 {
   if (m_thread->calls.size() == MAX_DEPTH)
     return;
   m_call->calls_others = true;
   RunningCall call;
-  call.path = GetPath(m_call->path, function, m_path->thread);
+  call.path = GetPath(m_call->path, new_call.function, m_path->thread);
   call.number = AddNumber(call.path);
-  call.return_address = return_address;
-  call.stack_pointer = stack_pointer;
+  call.return_address = new_call.return_address;
+  call.stack_pointer = new_call.stack_pointer;
   call.first_write = static_cast<u32>(m_thread->writes.size());
-  call.interrupts_on = interrupts_on;
+  call.interrupts_on = new_call.interrupts_on;
   m_thread->calls.push_back(call);
   SelectCall();
   ++m_path->calls;
+  // Most of the time, it's the same as before.
+  if (m_path->return_address != call.return_address && m_is_recording)
+  {
+    m_path->return_address = call.return_address;
+    AddCallSite({.return_address = call.return_address,
+                 .path = call.path,
+                 .through_pointer = new_call.through_pointer});
+  }
 }
 
 void CallRecord::Return(bool interrupts_on)
@@ -211,14 +243,17 @@ void CallRecord::KeepChanges(const RunningCall& call, u32 caller)
   for (u32 i = call.first_write; i < writes.size(); ++i)
   {
     const WordWrite write = writes[i];
-    u32* const writer = FindWriter(write.word);
+    const Area& area = *FindArea(write.word);
+    const u32 offset = write.word - area.start;
+    u32* const writer = area.pages[offset / PAGE_WORDS] + offset % PAGE_WORDS;
     const u32 number = *writer & NUMBER_MASK;
     // Another thread may have written there since then.
     if (number < call.number)
       continue;
-    if (GetValue(write.word) == write.old_value)
+    if (area.values[offset] == write.old_value)
     {
-      m_rewrites[GetRewriteIndex(write.word)] = {write.word, number};
+      if (!IsSplit(*writer))
+        m_rewrites[GetRewriteIndex(write.word)] = {write.word, number};
       *writer = write.old_writer;
     }
     else if ((write.old_writer & NUMBER_MASK) < caller)
@@ -257,7 +292,7 @@ void CallRecord::ShareCommand(u32 number)
   use.to = m_paths_of_calls[number];
   use.kind = UseKind::SameCommand;
   use.reader_pc = m_pc;
-  AddUse(use, true);
+  AddUse(use, FindUse(use), true);
 }
 
 void CallRecord::AddSideEffect(SideEffect side_effect)
@@ -291,6 +326,7 @@ void CallRecord::StartFrame()
       m_paths[call.path].flags |= call.flags | IS_OPEN;
     }
   }
+  SelectCall();
 }
 
 // Only the calls that are still running when the first frame begins are of interest.
@@ -332,12 +368,77 @@ void CallRecord::MarkChanges()
 
 // --- What instructions do ---
 
-void CallRecord::Write(Word word)
+void CallRecord::Write(Word word, u32 bytes)
 {
   u32 no_writer = 0;
   u32* const writer = m_is_recording ? GetWriter(word) : &no_writer;
-  if (writer)
+  if (!writer)
+    return;
+  if (bytes == ALL_BYTES)
     Write(word, writer);
+  else
+    WriteBytes(word, writer, bytes);
+}
+
+void CallRecord::WriteBytes(Word word, u32* writer, u32 bytes)
+{
+  if (word == m_call->last_read)
+    m_call->last_update = word;
+  if (!m_is_recording)
+    return;
+
+  const u32 old_writer = *writer;
+  const u32 old_number = old_writer & NUMBER_MASK;
+  const u32 old_other_bytes = old_writer >> OTHER_BYTES_SHIFT & ALL_BYTES;
+  u32 other_bytes = 0;
+  if (old_number == m_number)
+  {
+    other_bytes = old_other_bytes & ~bytes;
+    if (other_bytes == 0 && old_other_bytes != 0)
+      RemoveOldWriters(word);
+  }
+  // (Nobody knows who has written the word before the first frame. And what others have left in the
+  // call's own part of the stack means nothing.)
+  else if (old_writer != 0 && (old_number > m_number || !IsBelowStackPointer(word)))
+  {
+    other_bytes = ALL_BYTES & ~bytes;
+    if (const u32 old_bytes = other_bytes & ~old_other_bytes;
+        old_bytes != 0 && !AddOldWriter(word, old_writer, old_bytes))
+    {
+      // Then it's as if this call needed them.
+      UseSplitWord(word, old_writer, other_bytes);
+      other_bytes = 0;
+    }
+  }
+  *writer = m_number | other_bytes << OTHER_BYTES_SHIFT | (old_writer & MARKS);
+  if (old_number < m_number && !IsOnStack(word))
+    AddWrite(word, old_writer);
+}
+
+bool CallRecord::AddOldWriter(Word word, u32 writer, u32 bytes)
+{
+  if (m_old_writers.size() == MAX_OLD_WRITERS)
+    return false;
+  u16& last = m_old_writer_table[GetOldWriterIndex(word)];
+  m_old_writers.push_back({.word = word,
+                           .writer = writer,
+                           .next_number = m_number,
+                           .older = last,
+                           .bytes = static_cast<u8>(bytes)});
+  last = static_cast<u16>(m_old_writers.size());
+  return true;
+}
+
+// Most of the time, a call that writes single bytes doesn't stop before the end of a word. So this
+// keeps the list short.
+void CallRecord::RemoveOldWriters(Word word)
+{
+  while (!m_old_writers.empty() && m_old_writers.back().word == word &&
+         m_old_writers.back().next_number == m_number)
+  {
+    m_old_writer_table[GetOldWriterIndex(word)] = m_old_writers.back().older;
+    m_old_writers.pop_back();
+  }
 }
 
 // The first time that the call writes there.
@@ -355,14 +456,14 @@ void CallRecord::UseFormat(u32 index)
 {
   const Word word = STATE_START + NUM_GQRS + index;
   const u32* const writer = FindWriter(word);
-  if (writer && *writer != 0 && (*writer & NUMBER_MASK) != m_call->number)
+  if (writer && *writer != 0 && (*writer & NUMBER_MASK) != m_number)
     UseWord(word, *writer, UseKind::VertexFormat);
 }
 
-void CallRecord::UseWord(Word word, u32 writer, UseKind kind)
+bool CallRecord::UseWord(Word word, u32 writer, UseKind kind)
 {
   if (word - m_ignored_start < m_ignored_words)
-    return;
+    return false;
   const u32 number = writer & NUMBER_MASK;
   if (IsOnStack(word))
   {
@@ -371,11 +472,11 @@ void CallRecord::UseWord(Word word, u32 writer, UseKind kind)
     size_t owner = calls.size() - 1;
     while (owner > 0 && calls[owner].stack_pointer / 4 <= word)
       --owner;
-    if (number < calls[owner].number)
-      return;
+    if (number < calls[owner].number && (writer & MOVED) == 0)
+      return false;
   }
   if (std::ranges::find(m_random_seeds, word) != m_random_seeds.end())
-    return;
+    return false;
 
   const Rewrite& rewrite = m_rewrites[GetRewriteIndex(word)];
   const u32 also = rewrite.word == word && rewrite.number > number ? rewrite.number : 0;
@@ -384,23 +485,41 @@ void CallRecord::UseWord(Word word, u32 writer, UseKind kind)
   {
     kind = UseKind::GameState;
   }
-  AddUse(number, also, kind, word);
+  return AddUse(number, also, kind, word);
 }
 
-void CallRecord::AddUse(u32 writer, u32 also, UseKind kind, Word word)
+bool CallRecord::UseSplitWord(Word word, u32 writer, u32 bytes)
+{
+  u32 other_bytes = writer >> OTHER_BYTES_SHIFT & ALL_BYTES;
+  bool is_new = (bytes & ~other_bytes) != 0 && IsUse(word, writer) && UseWord(word, writer);
+  other_bytes &= bytes;
+  for (u32 i = m_old_writer_table[GetOldWriterIndex(word)]; i != 0 && other_bytes != 0;
+       i = m_old_writers[i - 1].older)
+  {
+    const OldWriter& old = m_old_writers[i - 1];
+    if (old.word != word || (old.bytes & other_bytes) == 0)
+      continue;
+    other_bytes &= ~old.bytes;
+    // Whether it changes from frame to frame is only known for the whole word.
+    const u32 old_writer = (old.writer & ~MARKS) | (writer & MARKS);
+    is_new |= IsUse(word, old_writer) && UseWord(word, old_writer);
+  }
+  return is_new;
+}
+
+bool CallRecord::AddUse(u32 writer, u32 also, UseKind kind, Word word)
 {
   if (!m_is_recording)
-    return;
+    return false;
   // Most of the time, a call uses more than one thing from another one.
-  static_assert(MAX_CALLS <= 1U << 20);
+  static_assert(MAX_CALLS <= NUMBER_MASK + 1);
   const u64 key =
-      u64{writer} | u64{also} << 20 | u64{m_call->number} << 40 | u64{static_cast<u8>(kind)} << 60;
-  u64& last_use = m_last_uses[(writer ^ also ^ m_call->number * 7) % LAST_USES_SIZE];
+      u64{writer} | u64{also} << 20 | u64{m_number} << 40 | u64{static_cast<u8>(kind)} << 60;
+  u64& last_use = m_last_uses[(writer ^ also ^ m_number * 7) % LAST_USES_SIZE];
   if (last_use == key)
-    return;
+    return false;
   last_use = key;
 
-  // Which running call was the other one a part of?
   Use use;
   use.from = m_paths_of_calls[writer];
   use.to = m_call->path;
@@ -408,27 +527,46 @@ void CallRecord::AddUse(u32 writer, u32 also, UseKind kind, Word word)
   use.kind = kind;
   use.word = word;
   use.reader_pc = m_pc;
+  // Without its callers, the innermost call wouldn't happen.
+  const std::vector<RunningCall>& calls = m_thread->calls;
+  const Path& from = m_paths[use.from];
+  const bool is_same_thread = from.thread == m_path->thread;
+  if (is_same_thread && from.depth < calls.size() && calls[from.depth].number == writer)
+    return false;
+  u16* const slot = FindUse(use);
+  if (*slot != 0)
+    return false;
+
+  // Which running call was the other one a part of?
   int common_depth = -1;
-  if (m_paths[use.from].thread == m_path->thread)
+  if (is_same_thread)
   {
-    const std::vector<RunningCall>& calls = m_thread->calls;
     common_depth = static_cast<int>(calls.size()) - 1;
-    while (common_depth > 0 && calls[common_depth].number > writer)
+    while (common_depth >= 0 && calls[common_depth].number > writer)
       --common_depth;
-    // Without the other call, this one wouldn't happen.
-    if (calls[common_depth].number == writer)
-      return;
-    if (calls[common_depth].number > writer)
-      common_depth = -1;
   }
   // The outermost call that has ended since then. Its flags include those of all calls in it.
-  const Path* part = &m_paths[use.from];
+  const Path* part = &from;
   while (part->depth > common_depth + 1 && (m_paths[part->parent].flags & IS_OPEN) == 0)
     part = &m_paths[part->parent];
-  AddUse(use, (part->flags & SENDS_COMMANDS) != 0);
+  return AddUse(use, slot, (part->flags & SENDS_COMMANDS) != 0);
 }
 
-void CallRecord::AddUse(const Use& use, bool is_important)
+bool CallRecord::AddUse(const Use& use, u16* slot, bool is_important)
+{
+  if (*slot != 0)
+    return false;
+  if (m_uses.size() >= (is_important ? MAX_USES : MAX_OTHER_USES))
+  {
+    m_failed |= is_important;
+    return false;
+  }
+  m_uses.push_back(use);
+  *slot = static_cast<u16>(m_uses.size());
+  return true;
+}
+
+u16* CallRecord::FindUse(const Use& use)
 {
   const u64 key = u64{use.from} | u64{use.to} << 16 | u64{use.also} << 32 |
                   u64{static_cast<u8>(use.kind)} << 48;
@@ -439,15 +577,9 @@ void CallRecord::AddUse(const Use& use, bool is_important)
     if (other.from == use.from && other.to == use.to && other.also == use.also &&
         other.kind == use.kind)
     {
-      return;
+      break;
     }
   }
-  if (m_uses.size() >= (is_important ? MAX_USES : MAX_OTHER_USES))
-  {
-    m_failed |= is_important;
-    return;
-  }
-  m_uses.push_back(use);
-  m_use_table[slot] = static_cast<u16>(m_uses.size());
+  return &m_use_table[slot];
 }
 }  // namespace DrawCode

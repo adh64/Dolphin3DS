@@ -104,15 +104,17 @@ JIT_CORE := $(addprefix Core/, CPUThreadConfigCallback Config/MainSettings CoreT
     JitCommon/JitBase JitCommon/JitCache JitInterface MMU PPCAnalyst PPCCache PPCSymbolDB PPCTables \
     PowerPC) \
   $(addprefix Core/PowerPC/DrawCode/, CallRecord CommandReader DrawFunctions FrameRecorder \
-    FrameRecorder_Plain RecordDump Skipper) \
+    FrameRecorder_Plain GameKnowledge RecordDump Skipper) \
   $(addprefix Core/PowerPC/Interpreter/Interpreter, _Branch _Integer _LoadStore \
     _LoadStorePaired _Paired _SystemRegisters _Tables) Core/PowerPC/Interpreter/Interpreter
-# (JitArm11Memory.cpp is the part for the 3DS's memory. harness.cpp has its own.)
+# (JitArm11Memory.cpp is the part for the 3DS's memory. harness.cpp has its own. And system.cpp has a
+# clock that goes with the game.)
 JIT_FILES := $(patsubst $(CORE)/%.cpp,%,$(filter-out %/JitArm11Memory.cpp, \
   $(wildcard $(CORE)/Core/PowerPC/JitArm11/*.cpp)))
 $(eval $(call program,jit,$(JIT_CORE) $(JIT_FILES) $(VERTEX_LOADER) patched/Core/HW/Memmap \
   patched/Core/PowerPC/Interpreter/Interpreter_FloatingPoint ./jit/harness ./jit/system, \
-  -I$(JIT_PATCHED) $(FLAGS_32) $(ON_3DS) -D_FILE_OFFSET_BITS=64 -fno-exceptions,$(LINK_32),$(COMMON_OBJECTS)))
+  -I$(JIT_PATCHED) $(FLAGS_32) $(ON_3DS) -D_FILE_OFFSET_BITS=64 -fno-exceptions,$(LINK_32), \
+  $(filter-out %/Timer.o,$(COMMON_OBJECTS))))
 $(objects-jit): | $(JIT_HEADERS)
 
 # The PowerPC programs that it runs.

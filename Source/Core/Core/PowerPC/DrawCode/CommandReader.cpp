@@ -29,7 +29,7 @@ CommandReader::CommandReader(CallRecord& record, const CPState& state, GetMemory
   }
 }
 
-void CommandReader::AddBytes(const u8* data, u32 size)
+void CommandReader::Add(const u8* data, u32 size)
 {
   const u32 call = m_record.GetCall();
   m_is_frame_end = false;

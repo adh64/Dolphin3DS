@@ -162,6 +162,11 @@ void JitArm11BlockCache::WriteLinkBlock(const JitBlock::LinkData& source, const 
   m_arm11.LinkExit(source, dest);
 }
 
+void JitArm11BlockCache::OnCodeChange(u32 address, u32 length)
+{
+  m_arm11.OnCodeChange(address, length);
+}
+
 void JitArm11BlockCache::WriteDestroyBlock(const JitBlock& block)
 {
   m_arm11.DestroyBlockEntry(block);
@@ -222,7 +227,8 @@ bool JitArm11::Init()
   m_context.mark = {};
   m_context.slice_end = nullptr;
   m_context.exit = nullptr;
-  m_context.skips_drawing = false;
+  m_context.outer_draw_call = 0;
+  m_context.pointer_calls = nullptr;
   CpuProfile::s_mark = &m_context.mark;
   m_context.one = 1.0f;
   m_context.integer_high_word = 0xFFF80000;
@@ -405,10 +411,7 @@ void JitArm11::GenerateAsmRoutines()
   STR(LR, PPC_REG, CTX_OFF(slice_end));
   B(store_pc);
 
-  // A call to R0. R1 = the tag of its return address, whose code is where the BL came from.
-  m_dispatch_call = GetCodePtr();
-  PUSH((1U << 1) | LR_BIT);
-  B(m_dispatch_indirect);
+  GenerateCallDispatcher();
 
   // Something a block was compiled for turned out not to be so. Called with BL, after which there
   // is a SpeculationExit, with the guest registers in PowerPCState.
@@ -500,16 +503,10 @@ void JitArm11::Run()
       CpuProfile::UpdateCounters();
     if (s_profile_requested.load(std::memory_order_relaxed))
       LogProfile();
-    if (DrawCode::Skipper::IsRequested())
-    {
-      m_context.skips_drawing = false;
-      m_skipper.Learn();
-      m_clear_requested = true;
-    }
-    else if (m_context.skips_drawing && !m_skipper.IsFrameRecent())
-    {
-      m_context.skips_drawing = false;
-    }
+    if (m_context.outer_draw_call == JitArm11Context::HIDDEN_FRAME && !m_skipper.IsFrameRecent())
+      m_context.outer_draw_call = 0;
+    if (m_skipper.NeedsUpdate())
+      UpdateSkipper();
   }
 }
 
@@ -751,6 +748,8 @@ void JitArm11::Jit(u32 address)
   m_is_hot = IsHot(address);
   if (m_is_hot)
     ++m_compiled_hot_blocks;
+  else
+    m_skipper.OnNewBlock();
   CodeRing* const ring = m_is_hot ? &m_hot_code : &m_usual_code;
 
   // Nearly all blocks fit into the first of these, and any into the second.
@@ -1399,27 +1398,8 @@ void JitArm11::WriteHLECall(u32 address, u32 hook_index)
   m_gqr_checked = 0;
 }
 
-void JitArm11::EmitDrawCodeCheck(u32 address)
-{
-  LDRB(R0, PPC_REG, CTX_OFF(skips_drawing));
-  CMP(R0, Operand2::Imm(0));
-  const SlowBranch skip = BranchToSlow(CC_NE);
-  AddFarCode(skip.branch, [this, regs = skip.regs, compares = m_compares, address,
-                           cycles = js.downcountAmount]() mutable {
-    EmitPendingCompares(compares, regs);
-    EmitBranchToRegister(&regs, GUEST_LR, false, address, cycles, LIVE_ALL);
-  });
-}
-
 bool JitArm11::HandleFunctionHooking(u32 address)
 {
-  if (m_skipper.HasFunction(address))
-  {
-    if (m_skipper.IsUnchanged(address))
-      EmitDrawCodeCheck(address);
-    return false;
-  }
-
   const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
   if (!result)
     return false;

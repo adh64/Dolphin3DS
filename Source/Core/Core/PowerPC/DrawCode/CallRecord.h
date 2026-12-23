@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <memory>
@@ -42,10 +43,6 @@ public:
   static constexpr u32 CTR = 35;
   static constexpr u32 CARRY = 36;
   static constexpr u32 NUM_REGISTERS = 37;
-  // In lists of registers, these stand for none: nobody writes the first one, and nobody reads the
-  // second one.
-  static constexpr u32 READS_NOTHING = NUM_REGISTERS;
-  static constexpr u32 WRITES_NOTHING = NUM_REGISTERS + 1;
 
   // How a call uses another one.
   enum class UseKind : u8
@@ -89,6 +86,8 @@ public:
     u32 instructions = 0;  // without the functions that this one calls
     u32 calls = 0;
     u32 side_effect_pc = 0;
+    // Of the last call.
+    u32 return_address = 0;
     u16 parent = 0;
     u8 depth = 0;  // how many functions are above it
     u8 thread = 0;
@@ -97,6 +96,15 @@ public:
   };
   // The first one stands for nothing at all.
   static constexpr u16 NO_PATH = 0;
+
+  // One of the instructions that these calls came from.
+  struct CallSite
+  {
+    u32 return_address = 0;
+    u16 path = NO_PATH;
+    // It can call other functions as well.
+    bool through_pointer = false;
+  };
 
   struct Use
   {
@@ -147,8 +155,15 @@ public:
 
   // --- Calls ---
 
-  // `stack_pointer` is a physical address.
-  void Call(u32 function, u32 return_address, u32 stack_pointer, bool interrupts_on);
+  struct NewCall
+  {
+    u32 function = 0;
+    u32 return_address = 0;
+    u32 stack_pointer = 0;  // a physical address
+    bool through_pointer = false;
+    bool interrupts_on = false;
+  };
+  void Call(const NewCall& call);
   // Ends the calls that the program has returned from, now that it's at this address.
   void ReturnTo(u32 address, u32 stack_pointer, bool interrupts_on)
   {
@@ -160,7 +175,7 @@ public:
     }
   }
   // The number of the innermost call.
-  u32 GetCall() const { return m_call->number; }
+  u32 GetCall() const { return m_number; }
   u16 GetPath() const { return m_call->path; }
 
   // Before this, only the calls are of interest. It's also for the start of each frame after the
@@ -174,6 +189,16 @@ public:
   u32 GetPC() const { return m_pc; }
   // The innermost call has run this many more.
   void CountInstructions(u32 count) { m_path->instructions += count; }
+
+  // Bit n stands for the byte n of a word. This returns which bytes of the word at word_address
+  // are among those from the other address on.
+  static constexpr u32 ALL_BYTES = 0xF;
+  static constexpr u32 GetBytes(u32 word_address, u32 address, u32 size)
+  {
+    const u32 first = std::max(address, word_address) - word_address;
+    const u32 end = std::min<u32>(address + size - word_address, sizeof(u32));
+    return ALL_BYTES >> (sizeof(u32) - end) & ALL_BYTES << first;
+  }
 
   // Who has written the words of a page of memory. That's only good for reading: where nobody has
   // written yet, it's always the same page with nothing in it.
@@ -191,26 +216,41 @@ public:
     return m_is_recording ? GetWriter(first_word) : m_no_writers.data();
   }
   u32 GetNumPages() const { return m_num_pages; }
+  // Who has written one of the GQRs.
+  u32 GetStateWriter(u32 index) const
+  {
+    const u32* const page = m_areas[STATE_AREA].pages[0];
+    return page ? page[index] : 0;
+  }
 
-  void Read(Word word)
+  void Read(Word word, u32 bytes = ALL_BYTES)
   {
     const u32* const writer = FindWriter(word);
-    Read(word, writer ? *writer : 0);
+    if (writer && IsSplit(*writer))
+      UseSplitWord(word, *writer, bytes);
+    else if (writer && IsUse(word, *writer))
+      UseWord(word, *writer);
+    NoteRead(word);
   }
-  // For those who know the writer already.
-  void Read(Word word, u32 writer)
+  // Whether it matters who has written something that the innermost call reads. If that's its
+  // caller, it doesn't: without that one, this call wouldn't happen either.
+  bool IsUse(Word word, u32 writer) const
   {
-    m_call->last_read = word;
     const u32 number = writer & NUMBER_MASK;
     // (Whatever other calls have left in its part of the stack before it began means nothing.)
-    if (number != m_call->number && writer != 0 &&
-        (number > m_call->number || !IsBelowStackPointer(word)))
-    {
-      UseWord(word, writer);
-    }
+    return number != m_number && number != m_caller && writer != 0 &&
+           (number > m_number || (writer & MOVED) != 0 || !IsBelowStackPointer(word));
   }
+  // Returns whether nobody knew yet that this function uses something of the other one.
+  bool UseWord(Word word, u32 writer, UseKind kind = UseKind::Memory);
+  // Some of the bytes are from another call than the rest.
+  static bool IsSplit(u32 writer) { return (writer & OTHER_BYTES) != 0; }
+  bool UseSplitWord(Word word, u32 writer, u32 bytes);
+  // The last word that the instruction reads.
+  void NoteRead(Word word) { m_call->last_read = word; }
   // Before the word changes.
-  void Write(Word word);
+  void Write(Word word, u32 bytes = ALL_BYTES);
+  void WriteBytes(Word word, u32* writer, u32 bytes);
   void Write(Word word, u32* writer)
   {
     if (word == m_call->last_read)
@@ -218,55 +258,30 @@ public:
     if (!m_is_recording)
       return;
     const u32 old_writer = *writer;
-    *writer = m_call->number | (old_writer & MARKS);
-    if ((old_writer & NUMBER_MASK) < m_call->number && !IsOnStack(word))
+    *writer = m_number | (old_writer & MARKS);
+    if ((old_writer & NUMBER_MASK) < m_number && !IsOnStack(word))
       AddWrite(word, old_writer);
   }
 
-  void ReadRegister(u32 reg)
+  // The same for registers. ReadRegister() isn't needed if this isn't a use.
+  bool IsUse(u32 reg) const
   {
-    const u32 writer = m_thread->register_writers[reg];
-    if (writer != 0 && writer != m_call->number)
-      AddUse(writer, 0, UseKind::Register, reg);
+    const u32 writer = m_register_writers[reg];
+    return writer != 0 && writer != m_number && writer != m_caller;
   }
-  void WriteRegister(u32 reg) { m_thread->register_writers[reg] = m_call->number; }
-  // The same for several at once.
-  using RegisterList = std::array<u8, 3>;
-  void ReadRegisters(const RegisterList& registers)
+  bool ReadRegister(u32 reg)
   {
-    const std::array<u32, NUM_REGISTERS + 2>& writers = m_thread->register_writers;
-    const u32 call = m_call->number;
-    const auto read = [&](u32 reg) {
-      const u32 writer = writers[reg];
-      if (writer != 0 && writer != call)
-        AddUse(writer, 0, UseKind::Register, reg);
-    };
-    read(registers[0]);
-    read(registers[1]);
-    read(registers[2]);
+    return IsUse(reg) && AddUse(m_register_writers[reg], 0, UseKind::Register, reg);
   }
-  void WriteRegisters(const RegisterList& registers)
-  {
-    std::array<u32, NUM_REGISTERS + 2>& writers = m_thread->register_writers;
-    const u32 call = m_call->number;
-    writers[registers[0]] = call;
-    writers[registers[1]] = call;
-    writers[registers[2]] = call;
-  }
+  void WriteRegister(u32 reg) { m_register_writers[reg] = m_number; }
   // A register that's only moved to the function's own part of the stack or back isn't used yet.
-  bool IsBelowStackPointer(Word word) const
-  {
-    return word >= m_thread->stack.start / 4 && word < m_call->stack_pointer / 4;
-  }
+  bool IsBelowStackPointer(Word word) const { return word - m_own_stack < m_own_stack_words; }
   void MoveToStack(u32 reg, u32* writer)
   {
     if (m_is_recording)
-      *writer = m_thread->register_writers[reg];
+      *writer = m_register_writers[reg] | MOVED;
   }
-  void MoveFromStack(u32 reg, u32 writer)
-  {
-    m_thread->register_writers[reg] = writer & NUMBER_MASK;
-  }
+  void MoveFromStack(u32 reg, u32 writer) { m_register_writers[reg] = writer & NUMBER_MASK; }
 
   void SetStateWord(u32 index, u32 value)
   {
@@ -299,6 +314,10 @@ public:
 
   const std::vector<Path>& GetPaths() const { return m_paths; }
   const std::vector<Use>& GetUses() const { return m_uses; }
+  // Only those in recorded frames. If there are too many of them, some are missing.
+  const std::vector<CallSite>& GetCallSites() const { return m_call_sites; }
+  // Of the last one, if the instruction wasn't known when it was added.
+  void SetLastReader(u32 pc) { m_uses.back().reader_pc = pc; }
   // How much there is, for the log.
   std::string DescribeSize() const;
 
@@ -308,19 +327,28 @@ private:
   static constexpr u32 CHANGED = 1U << 31;
   static constexpr u32 CHANGED_AGAIN = 1U << 30;
   static constexpr u32 MARKS = CHANGED | CHANGED_AGAIN;
-  static constexpr u32 NUMBER_MASK = ~MARKS;
+  // On the stack: someone has moved a register there that this call had written.
+  static constexpr u32 MOVED = 1U << 29;
+  // The bytes that this call hasn't written. For those, m_old_writers knows more.
+  static constexpr u32 OTHER_BYTES_SHIFT = 24;
+  static constexpr u32 OTHER_BYTES = ALL_BYTES << OTHER_BYTES_SHIFT;
+  static constexpr u32 NUMBER_MASK = (1U << 20) - 1;
 
   static constexpr u32 PAGES_PER_BLOCK = 64;
   static constexpr u32 MAX_PAGES = 1024;
   static constexpr u32 MAX_PATHS = 24 * 1024;
   static constexpr u32 PATH_TABLE_SIZE = 64 * 1024;
   static constexpr u32 MAX_CALLS = 512 * 1024;
+  static constexpr u32 MAX_CALL_SITES = 32 * 1024;
+  static constexpr u32 CALL_SITE_TABLE_SIZE = 64 * 1024;
   static constexpr u32 MAX_WRITES = 128 * 1024;
   static constexpr u32 MAX_USES = 60 * 1024;
   // What functions without graphics commands leave behind is less interesting.
   static constexpr u32 MAX_OTHER_USES = 44 * 1024;
   static constexpr u32 USE_TABLE_SIZE = 128 * 1024;
   static constexpr u32 REWRITE_TABLE_SIZE = 16 * 1024;
+  static constexpr u32 MAX_OLD_WRITERS = 8 * 1024;
+  static constexpr u32 OLD_WRITER_TABLE_SIZE = 4 * 1024;
   static constexpr u32 LAST_USES_SIZE = 256;
   static constexpr u32 MAX_DEPTH = 200;
 
@@ -354,7 +382,7 @@ private:
     Stack stack;
     std::vector<RunningCall> calls;
     std::vector<WordWrite> writes;
-    std::array<u32, NUM_REGISTERS + 2> register_writers{};
+    std::array<u32, NUM_REGISTERS> register_writers{};
   };
 
   struct Area
@@ -370,6 +398,19 @@ private:
   {
     Word word = 0;
     u32 number = 0;
+  };
+
+  // The one that had written a word before another call wrote a part of it.
+  struct OldWriter
+  {
+    Word word = 0;
+    u32 writer = 0;
+    // The other one.
+    u32 next_number = 0;
+    // The one before that whose word has the same place in the table.
+    u16 older = 0;
+    // Those that are left.
+    u8 bytes = 0;
   };
 
   Area* FindArea(Word word)
@@ -405,9 +446,11 @@ private:
     return word >= m_thread->stack.start / 4 && word < m_thread->stack.end / 4;
   }
   static u32 GetRewriteIndex(Word word) { return word * 0x9E3779B1U / (1U << 18); }
+  static u32 GetOldWriterIndex(Word word) { return word % OLD_WRITER_TABLE_SIZE; }
 
   u32 AddNumber(u16 path);
   u16 GetPath(u16 parent, u32 function, u8 thread);
+  void AddCallSite(const CallSite& site);
   void SelectCall();
   void Return(bool interrupts_on);
   void KeepChanges(const RunningCall& call, u32 caller);
@@ -415,15 +458,36 @@ private:
   void ForgetCalls();
 
   void AddWrite(Word word, u32 old_writer);
-  void UseWord(Word word, u32 writer, UseKind kind = UseKind::Memory);
-  void AddUse(u32 writer, u32 also, UseKind kind, Word word);
-  void AddUse(const Use& use, bool is_important);
+  // Returns false if there's no room.
+  bool AddOldWriter(Word word, u32 writer, u32 bytes);
+  // The innermost call has written all of the word now.
+  void RemoveOldWriters(Word word);
+  // These return whether it's a new one.
+  bool AddUse(u32 writer, u32 also, UseKind kind, Word word);
+  bool AddUse(const Use& use, u16* slot, bool is_important);
+  // Where it is in m_use_table, or where it would be.
+  u16* FindUse(const Use& use);
 
+  // The current thread and its innermost call.
+  Thread* m_thread = nullptr;
+  RunningCall* m_call = nullptr;
+  Path* m_path = nullptr;
+  // What nearly every instruction needs of them: the numbers of the call and of its caller, who
+  // has written the registers, and the call's own part of the stack, with everything below it.
+  u32 m_number = 0;
+  u32 m_caller = 0;
+  u32* m_register_writers = nullptr;
+  Word m_own_stack = 0;
+  u32 m_own_stack_words = 0;
+  u32 m_pc = 0;
+  bool m_is_recording = false;
+  bool m_failed = false;
+
+  static constexpr u32 STATE_AREA = 3;
   std::array<Area, 4> m_areas;
   std::array<u32, NUM_STATE_WORDS> m_state_words{};
   std::vector<std::unique_ptr<u32[]>> m_page_blocks;
   u32 m_num_pages = 0;
-  std::array<u32, PAGE_WORDS> m_no_writers{};
 
   std::vector<Path> m_paths;
   std::vector<u16> m_path_table;
@@ -434,21 +498,22 @@ private:
   std::array<Thread, MAX_THREADS> m_threads;
   u32 m_num_threads = 0;
 
+  std::vector<CallSite> m_call_sites;
+  std::vector<u16> m_call_site_table;
+
   std::vector<Use> m_uses;
   std::vector<u16> m_use_table;
   std::array<u64, LAST_USES_SIZE> m_last_uses{};
   std::vector<Rewrite> m_rewrites;
+  // In the order in which they were added.
+  std::vector<OldWriter> m_old_writers;
+  // The last one for each word: its index + 1, or 0.
+  std::vector<u16> m_old_writer_table;
 
   Word m_ignored_start = 0;
   u32 m_ignored_words = 0;
   std::vector<Word> m_random_seeds;
 
-  // The current thread and its innermost call.
-  Thread* m_thread = nullptr;
-  RunningCall* m_call = nullptr;
-  Path* m_path = nullptr;
-  u32 m_pc = 0;
-  bool m_is_recording = false;
-  bool m_failed = false;
+  std::array<u32, PAGE_WORDS> m_no_writers{};
 };
 }  // namespace DrawCode

@@ -66,9 +66,11 @@ u64 GetVolatileRegisters(const JitArm11::LiveSet& set)
 }  // namespace
 
 FrameRecorder::FrameRecorder(Core::System& system)
-    : m_system(system), m_ppc_state(system.GetPPCState()),
-      m_dbat_table(system.GetMMU().GetDBATTable()), m_instructions(INSTRUCTION_CACHE_SIZE),
-      m_plain_instructions(NUM_LINES * LINE_INSTRUCTIONS), m_line_addresses(NUM_LINES, NO_ADDRESS)
+    : m_system(system), m_interpreter(system.GetInterpreter()),
+      m_command_processor(system.GetCommandProcessor()), m_gp_fifo(system.GetGPFifo()),
+      m_ppc_state(system.GetPPCState()), m_dbat_table(system.GetMMU().GetDBATTable()),
+      m_instructions(INSTRUCTION_CACHE_SIZE), m_plain_blocks(NUM_PLAIN_BLOCKS),
+      m_plain_ops(NUM_PLAIN_OPS), m_code_lines(NUM_CODE_LINES, NO_ADDRESS)
 {
   auto& memory = system.GetMemory();
   m_record = std::make_unique<CallRecord>(CallRecord::MemoryAreas{
@@ -88,13 +90,12 @@ const char* FrameRecorder::Run()
   // No game takes a second for a frame.
   const u64 last_tick = core_timing.GetTicks() + m_system.GetSystemTimers().GetTicksPerSecond();
   // The game stands still for this long at most.
-  constexpr u64 MAX_TIME_MS = 15'000;
+  constexpr u64 MAX_TIME_MS = 8'000;
   const u64 start = Common::Timer::NowMs();
 
-  m_system.GetGPFifo().FastCheckGatherPipe();
+  m_gp_fifo.FastCheckGatherPipe();
   SelectOSThread();
-  while (!m_error && !m_record->HasFailed() && m_num_frame_ends <= NUM_FRAMES &&
-         Common::Timer::NowMs() - start < MAX_TIME_MS)
+  while (!m_is_done && !m_record->HasFailed() && Common::Timer::NowMs() - start < MAX_TIME_MS)
   {
     if (*state != CPU::State::Running)
       return "the game was stopped";
@@ -294,9 +295,12 @@ const FrameRecorder::Instruction& FrameRecorder::Decode(u32 address, u32 hex)
   default:
     break;
   }
-  // Only some registers are of interest.
-  if (op.moved_register != NO_REGISTER && (((op.reads | op.writes) >> op.moved_register) & 1) == 0)
+  // Only some registers are of interest, and compilers save them relative to the stack pointer.
+  if (op.moved_register != NO_REGISTER &&
+      (inst.RA != 1 || (((op.reads | op.writes) >> op.moved_register) & 1) == 0))
+  {
     op.moved_register = NO_REGISTER;
+  }
   return op;
 }
 
@@ -306,7 +310,7 @@ bool FrameRecorder::RunInstruction()
   const u8* const code = GetMemory(m_ppc_state.msr.IR ? GetPhysicalAddress(address) : address);
   if (!code)
   {
-    m_error = "the game uses virtual memory";
+    Fail("the game uses virtual memory");
     return true;
   }
   const Instruction& op = Decode(address, Common::swap32(code));
@@ -318,7 +322,7 @@ bool FrameRecorder::RunInstruction()
   if (HLE::HasHook(address, sizeof(UGeckoInstruction)))
   {
     // This runs the hook, and the instruction too unless the hook replaces the function.
-    m_system.GetInterpreter().RunUntilJump(1);
+    m_interpreter.RunUntilJump(1);
   }
   else
   {
@@ -328,7 +332,7 @@ bool FrameRecorder::RunInstruction()
       BeforeSpecial(op.inst);
     for (; reads != 0; reads &= reads - 1)
       m_record->ReadRegister(std::countr_zero(reads));
-    m_ppc_state.downcount -= m_system.GetInterpreter().RunInstruction(op.inst);
+    m_ppc_state.downcount -= m_interpreter.RunInstruction(op.inst);
     if (m_sends_data)
     {
       m_sends_data = false;
@@ -397,14 +401,14 @@ void FrameRecorder::OnMemoryAccess(const Instruction& op, u64* reads, u64* write
     }
     if (is_load)
     {
-      m_last_reads[m_num_reads++ % m_last_reads.size()] = first;
+      NoteLastRead(first);
       for (CallRecord::Word word = first; word <= last; ++word)
-        m_record->Read(word);
+        m_record->Read(word, CallRecord::GetBytes(word * 4, physical_address, size));
       return;
     }
     m_loop.has_changed_memory |= !is_own_stack;
     for (CallRecord::Word word = first; word <= last; ++word)
-      m_record->Write(word);
+      m_record->Write(word, CallRecord::GetBytes(word * 4, physical_address, size));
     return;
   }
 
@@ -415,7 +419,7 @@ void FrameRecorder::OnMemoryAccess(const Instruction& op, u64* reads, u64* write
   if ((physical_address & ~0xFFF) == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)
   {
     // (If the instruction itself emptied the pipe, the data would be gone.)
-    m_system.GetGPFifo().FastCheckGatherPipe();
+    m_gp_fifo.FastCheckGatherPipe();
     m_sends_data = true;
     m_pipe_size = static_cast<u32>(m_ppc_state.gather_pipe_ptr - m_ppc_state.gather_pipe_base_ptr);
   }
@@ -450,12 +454,12 @@ void FrameRecorder::BeforeSpecial(UGeckoInstruction inst)
       m_record->AddSideEffect(CallRecord::SideEffect::SystemRegister);
       // It might be one that says where the memory is.
       ForgetPages();
-      std::ranges::fill(m_line_addresses, NO_ADDRESS);
+      ForgetBlocks();
     }
     break;
   }
   case 982:  // icbi
-    ForgetLine((inst.RA != 0 ? u32{m_ppc_state.gpr[inst.RA]} : 0) + m_ppc_state.gpr[inst.RB]);
+    ForgetCode((inst.RA != 0 ? u32{m_ppc_state.gpr[inst.RA]} : 0) + m_ppc_state.gpr[inst.RB]);
     break;
   default:  // mtsr, mtsrin
     m_record->AddSideEffect(CallRecord::SideEffect::SystemRegister);
@@ -502,7 +506,13 @@ void FrameRecorder::OnJump(UGeckoInstruction inst, u32 address)
   if (is_branch && inst.LK)
   {
     if (!SavesRegisters(target))
-      m_record->Call(target, address + 4, GetStackPointer(), m_ppc_state.msr.EE);
+    {
+      m_record->Call({.function = target,
+                      .return_address = address + 4,
+                      .stack_pointer = GetStackPointer(),
+                      .through_pointer = !is_direct,
+                      .interrupts_on = m_ppc_state.msr.EE != 0});
+    }
     return;
   }
   m_record->ReturnTo(target, GetStackPointer(), m_ppc_state.msr.EE);
@@ -613,7 +623,7 @@ void FrameRecorder::OnInterrupt()
 {
   if (m_num_interrupts == MAX_INTERRUPTS)
   {
-    m_error = "there are too many interrupts at once";
+    Fail("there are too many interrupts at once");
     return;
   }
   const CallRecord::Stack stack = m_record->GetStack();
@@ -670,7 +680,7 @@ void FrameRecorder::OnReturnFromInterrupt(u32 address)
 // The last instruction has put this into the gather pipe.
 void FrameRecorder::OnGraphicsData(const u8* data, u32 size)
 {
-  if (!m_system.GetCommandProcessor().IsLinkedToGatherPipe())
+  if (!m_command_processor.IsLinkedToGatherPipe())
   {
     m_record->AddSideEffect(CallRecord::SideEffect::DisplayList);
   }
@@ -678,14 +688,14 @@ void FrameRecorder::OnGraphicsData(const u8* data, u32 size)
   {
     m_reader->Add(data, size);
     if (m_reader->HasFailed())
-      m_error = "the graphics commands make no sense";
+      Fail("the graphics commands make no sense");
     else if (m_reader->IsFrameEnd())
       OnFrameEnd();
   }
   else if (IsCopyToScreen(data, size))
   {
     // From here on, it's known where each command starts.
-    m_system.GetGPFifo().FastCheckGatherPipe();
+    m_gp_fifo.FastCheckGatherPipe();
     m_system.GetFifo().FlushGpu(FrameSkip::CpuWait::InStep);
     IgnoreLibraryState();
     for (u32 i = 0; i < CallRecord::NUM_GQRS; ++i)
@@ -733,12 +743,13 @@ void FrameRecorder::OnFrameEnd()
   // (At first, the functions that were running already aren't known.)
   const u16 path = m_record->GetPath();
   if (m_num_frame_ends > 1 && path != m_frame_end_path)
-    m_error = "the frames end in different functions";
+    Fail("the frames end in different functions");
   m_frame_end_path = path;
   CountInstructions(m_record->GetPC() + 4);
   m_record->StartFrame();
   ForgetPages();
   ++m_num_frame_ends;
+  m_is_done |= m_num_frame_ends > NUM_FRAMES;
 }
 
 // The one that has sent the command may have done so for something that isn't the end of a frame as
