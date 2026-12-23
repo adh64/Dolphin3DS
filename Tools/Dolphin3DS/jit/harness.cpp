@@ -7,10 +7,13 @@
 //   jit ELF...                      programs of guest-programs, which end by themselves
 //   jit self ROUNDS SEED ELF...     programs that check themselves, with interrupts at random times
 //   jit fuzz SEED COUNT             random programs; with COUNT = 1, it shows the program
+//   jit waits ELF...                programs that wait for interrupts
+//   jit formats ELF...              programs with NaNs and doubles where singles are usual
 //   jit time COUNT SEED             the time base register
 //   jit frames ELF...               a small game whose drawing code can be skipped
 //   jit functions FILE [PERCENT]    what can be skipped in a game (draw-code.py writes the file)
 //   jit hot LOG [ADDRESS...]        compiles the blocks of a game that dolphin.log lists
+//   jit game SEED COUNT LOG...      runs a game's functions, as far as dolphin.log lists them
 //
 // README.md lists the most useful settings (environment variables).
 #include <array>
@@ -335,7 +338,7 @@ struct HarnessAccess
     if constexpr (requires { j.m_context.time_scale; })  // (Older ones have the interpreter do it.)
       j.m_context.time_scale = 0;
   }
-  static size_t HotBlocks(JitArm11& j) { return j.m_hot_blocks.size(); }
+  static const std::unordered_set<u32>& HotBlocks(JitArm11& j) { return j.m_hot_blocks; }
   static std::string DescribeCalls(JitArm11& j) { return j.m_call_tree.Describe(); }
   static void LogProfile(JitArm11& j) { j.LogProfile(); }
   // What it learned about a program elsewhere.
@@ -450,6 +453,7 @@ struct HarnessAccess
         j.m_branch_history.Add(op->address, taken ? op->branchTo : op->address + 4);
     }
   }
+  static void RetryFormatsAfter(JitArm11& j, u64 ticks) { j.m_format_retry_ticks = ticks; }
   static bool IsInHotRing(JitArm11& j, const JitBlock& b)
   {
     return b.near_begin >= j.m_hot_code.begin && b.near_begin < j.m_hot_code.end;
@@ -599,8 +603,15 @@ static void SimFail(ArmSimulator& sim, const char* what, u32 v)
   _exit(!strcmp(g_phase, "interpreter") ? WRONG_PROGRAM : 3);
 }
 
+namespace GameCode
+{
+static bool OnFirstWrite(const void* address);
+}
+
 static void OnSegv(int, siginfo_t* info, void* uc)
 {
+  if (GameCode::OnFirstWrite(info->si_addr))
+    return;
   const auto* c = static_cast<ucontext_t*>(uc);
   fprintf(stderr, "SIGSEGV at %p (eip %08x)\n", info->si_addr, (u32)c->uc_mcontext.gregs[REG_EIP]);
   SimFail(g_sim, "host segfault", (u32)(uintptr_t)info->si_addr);
@@ -656,6 +667,7 @@ static void ResetStatistics()
   for (u64& t : g_sim.sready)
     t = 0;
   g_sim.now = 0;
+  g_sim.fills.clear();
   g_sim.c_stall = g_sim.c_branch = g_sim.c_icache = g_sim.c_dcache = 0;
   g_sim.good_returns = g_sim.bad_returns = 0;
   g_sim.l1i.misses = g_sim.l1d.misses = 0;
@@ -664,8 +676,12 @@ static void ResetStatistics()
   g_call_targets.clear();
 }
 
+static void (*g_on_poll)() = nullptr;
+
 static void PollEvent(Core::System& system, u64, s64)
 {
+  if (g_on_poll)
+    g_on_poll();
   ChangeFormats();
   if (g_warm_until && !strcmp(g_phase, "jit") && system.GetCoreTiming().GetTicks() > g_warm_until)
   {
@@ -752,6 +768,26 @@ static double g_fp_tolerance = 0;
 static bool g_abi_compare = false;
 static bool g_abi = false;
 
+// Whether two doubles are NaNs that would be the same one as singles. For instructions that compute
+// with singles, the JIT only keeps the bits that a single has.
+static bool IsSameNaN(u64 a, u64 b)
+{
+  constexpr u64 INFINITE = 0x7FF0000000000000;
+  constexpr u64 QUIET = 0x0008000000000000;
+  return (a & ~Common::DOUBLE_SIGN) > INFINITE && (b & ~Common::DOUBLE_SIGN) > INFINITE &&
+         ((a ^ b) & ~QUIET) >> 29 == 0;
+}
+// Whether this byte belongs to one, wherever that starts.
+static bool IsInSameNaN(const std::vector<u8>& a, const std::vector<u8>& b, size_t index)
+{
+  for (size_t start = index < 8 ? 0 : index - 7; start <= index && start + 8 <= a.size(); ++start)
+  {
+    if (IsSameNaN(Common::swap64(&a[start]), Common::swap64(&b[start])))
+      return true;
+  }
+  return false;
+}
+
 static std::string Compare(const Snapshot& ref, const Snapshot& jit, bool check_ram = true)
 {
   std::string diff;
@@ -791,9 +827,9 @@ static std::string Compare(const Snapshot& ref, const Snapshot& jit, bool check_
       if (ref.gather[i] != jit.gather[i])
       {
         // Same exceptions as for memory, but here nothing is aligned: only small differences count.
-        if (g_fp_tolerance || (ref.gather[i] ^ jit.gather[i]) == 0x40 ||
-            (ref.gather[i] ^ jit.gather[i]) == 0x08 || (ref.gather[i] & 0x7F) == 0 ||
-            (jit.gather[i] & 0x7F) == 0)
+        if (g_fp_tolerance || IsInSameNaN(ref.gather, jit.gather, i) ||
+            (ref.gather[i] ^ jit.gather[i]) == 0x40 || (ref.gather[i] ^ jit.gather[i]) == 0x08 ||
+            (ref.gather[i] & 0x7F) == 0 || (jit.gather[i] & 0x7F) == 0)
           continue;
         snprintf(buf, sizeof buf, "  gather pipe byte %zu: interpreter %02x jit %02x\n", i,
                  ref.gather[i], jit.gather[i]);
@@ -831,8 +867,9 @@ static std::string Compare(const Snapshot& ref, const Snapshot& jit, bool check_
         continue;  // the interrupt handler only keeps ps0
       if (x == y || (g_fp_tolerance && Near(x, y, g_fp_tolerance)))
         continue;
-      if ((x ^ y) == 0x0008000000000000ull && (x & 0x7FF0000000000000ull) == 0x7FF0000000000000ull)
-        continue;  // on the PC, functions that return doubles make NaNs quiet
+      // (On the PC, functions that return doubles make NaNs quiet.)
+      if (IsSameNaN(x, y))
+        continue;
       const auto same_single = [](u32 p, u32 q) {
         return p == q || ((p ^ q) == 0x80000000 && (p & 0x7FFFFFFF) > 0x7F800000);
       };
@@ -1003,8 +1040,10 @@ static void InitSystem()
   g_sim.returns_64 = [](u32 t) {
     using namespace JitArm11Helpers;
     return t == (u32)(uintptr_t)&ReadU64Helper || t == (u32)(uintptr_t)&ReciprocalPairHelper ||
+           t == (u32)(uintptr_t)&ReciprocalPairOfDoubleHelper ||
            t == (u32)(uintptr_t)&ReciprocalSquareRootHelper ||
-           t == (u32)(uintptr_t)&ReciprocalSquareRootPairHelper;
+           t == (u32)(uintptr_t)&ReciprocalSquareRootPairHelper ||
+           t == (u32)(uintptr_t)&ReciprocalSquareRootPairOfDoubleHelper;
   };
   // Subnormal numbers count as 0, as in the 3DS's RunFast mode.
   __builtin_ia32_ldmxcsr(__builtin_ia32_stmxcsr() | 0x8040);
@@ -1018,6 +1057,16 @@ static void InitSystem()
   g_ppc = &system.GetPPCState();
   system.GetCoreTiming().Init();
   Config::Init();
+  if (getenv("LOG"))
+  {
+    using namespace Common::Log;
+    Config::SetCurrent(LOGGER_VERBOSITY, LogLevel::LWARNING);
+    LogManager::Init();
+    LogManager& log = *LogManager::GetInstance();
+    log.EnableListener(LogListener::CONSOLE_LISTENER, true);
+    for (int type = 0; type <= static_cast<int>(LAST_LOG_TYPE); ++type)
+      log.SetEnable(static_cast<LogType>(type), true);
+  }
   if (!getenv("ACC"))
     Config::SetCurrent(Config::MAIN_ACCURATE_FMADDS, false);
   Config::SetCurrent(Config::MAIN_JIT_CALLING_CONVENTION, g_abi);
@@ -1178,7 +1227,7 @@ int RunElf(const char* path, bool jit_only)
       printf("  %.4f %s\n", rows[i].first / t, rows[i].second.c_str());
   }
   if (getenv("TIERS"))
-    printf("  %zu hot blocks\n", HarnessAccess::HotBlocks(*g_jit));
+    printf("  %zu hot blocks\n", HarnessAccess::HotBlocks(*g_jit).size());
   if (const char* report = getenv("REPORT"))  // for HotMain
   {
     g_report = fopen(report, "w");
@@ -1432,9 +1481,9 @@ static std::vector<Report> ReadReports(FILE* f)
 
 // Compiles the blocks of the "Profile:" lines in a dolphin.log as if a game had come to them, and
 // writes their code to HOTDIR/hot_<address>.bin. LAST=1 leaves out all reports but the last one.
-// With TICKS=n, runs each for about that long. SETUP="r24=80500000 r30=1000 80bd4f58:80600000 ..."
-// sets registers and words. With ROUNDS=n, the JIT remembers that the program went along its loops
-// that often.
+// PATHS=1 prints the way through each of them. With TICKS=n, runs each for about that long.
+// SETUP="r24=80500000 r30=1000 80bd4f58:80600000 ..." sets registers and words. With ROUNDS=n, the
+// JIT remembers that the program went along its loops that often.
 static int HotMain(int argc, char** argv)
 {
   FILE* f = fopen(argv[1], "r");
@@ -1468,7 +1517,7 @@ static int HotMain(int argc, char** argv)
       continue;
     init.Restore();
     g_jit->ClearCache();
-    if (head.ends_with("FPU off"))
+    if (head.find(", FPU off") != std::string::npos)
     {
       g_ppc->msr.FP = 0;
       g_system->GetPowerPC().MSRUpdated();
@@ -1547,11 +1596,23 @@ static int HotMain(int argc, char** argv)
                    b.originalSize, u32(b.near_end - b.near_begin),
                    b.far_begin ? u32(b.far_begin - b.near_begin) : 0);
         });
+    if (getenv("PATHS"))
+      printf(" %s\n", HarnessAccess::DescribePath(*g_jit, address).c_str());
   }
   return 0;
 }
 
 int FuzzMain(int argc, char** argv);
+static int GameMain(int argc, char** argv);
+static int FormatsMain(int argc, char** argv);
+// A call of C++, with the state at the time.
+static void TraceCall(uint32_t target)
+{
+  printf("call %08x (r0-r3 %08x %08x %08x %08x): pc %08x msr %08x srr0 %08x srr1 %08x "
+         "exceptions %x\n",
+         target, g_sim.r[0], g_sim.r[1], g_sim.r[2], g_sim.r[3], g_ppc->pc, g_ppc->msr.Hex,
+         g_ppc->spr[26], g_ppc->spr[27], g_ppc->Exceptions);
+}
 
 // Programs that check themselves (guest/os.c), with interrupts at other times in each round. With
 // INTERPRETER=1, by the interpreter. SHOW=1 prints what they say.
@@ -1601,6 +1662,63 @@ static int SelfMain(int argc, char** argv)
   }
   printf("self: %u rounds from seed %u, %u failures, %llu interrupts\n", count, first_seed,
          failures, (unsigned long long)interrupts);
+  return failures != 0;
+}
+
+// Programs that wait for interrupts in different ways (see waits.c). The JIT has to find out when
+// they do nothing else, and to skip that time. KIND=n runs only one of the ways, SHOW=1 prints the
+// result of each, and PATHS=1 the way through every block that became hot.
+static int WaitsMain(int argc, char** argv)
+{
+  constexpr u32 MIN_IDLE_PERCENT = 80;
+  const char* const only_kind = getenv("KIND");
+  g_irq_period = 20'000;
+  u32 runs = 0, failures = 0;
+  for (int i = 1; i < argc; ++i)
+  {
+    for (u32 kind = only_kind ? atoi(only_kind) : 0;; ++kind)
+    {
+      g_jit->ClearCache();
+      memset(g_ram, 0, RAM_SIZE);
+      InitGuest(0x0000A032);
+      u32 entry;
+      if (!LoadElf(argv[i], &entry))
+        return 2;
+      WriteGuest32(0x80002FF8, kind);
+      g_ppc->pc = g_ppc->npc = entry;
+      g_ppc->gpr[1] = 0x81700000;
+      const auto& timing = g_system->GetCoreTiming();
+      g_max_ticks = timing.GetTicks() + 60'000'000;
+      const u64 idle_before = timing.GetIdleTicks();
+      const u64 ticks = RunCore(true);
+      const u64 idle = timing.GetIdleTicks() - idle_before;
+      if (!g_timeout && ReadGuest32(0x80002FFC) == 0)
+        break;
+      ++runs;
+      const bool is_skippable = g_ram[0x3000] == '1';
+      const u64 percent = idle * 100 / ticks;
+      // (After its end, the program waits for the test to notice.)
+      const bool is_right =
+          !g_timeout && (is_skippable ? percent >= MIN_IDLE_PERCENT : percent == 0);
+      failures += !is_right;
+      if (!is_right || getenv("SHOW"))
+      {
+        printf("%s, kind %u: %s, %llu%% of %llu ticks were skipped%s\n", argv[i], kind,
+               is_right ? "ok" : "wrong", (unsigned long long)percent, (unsigned long long)ticks,
+               g_timeout ? ", STUCK" : "");
+      }
+      if (getenv("PATHS"))
+      {
+        for (const u32 address : HarnessAccess::HotBlocks(*g_jit))
+        {
+          printf("  %08x: %s\n", address, HarnessAccess::DescribePath(*g_jit, address).c_str());
+        }
+      }
+      if (only_kind)
+        break;
+    }
+  }
+  printf("waits: %u runs, %u failures\n", runs, failures);
   return failures != 0;
 }
 
@@ -1705,13 +1823,8 @@ int main(int argc, char** argv)
     g_sim.profile = ProfileInsn;
   if (getenv("CALLS"))
     g_sim.on_call = [](uint32_t target) { ++g_call_targets[target]; };
-  if (getenv("TRACECALLS"))  // every call of C++, with the state at the time
-    g_sim.on_call = [](uint32_t target) {
-      printf("call %08x (r0-r3 %08x %08x %08x %08x): pc %08x msr %08x srr0 %08x srr1 %08x "
-             "exceptions %x\n",
-             target, g_sim.r[0], g_sim.r[1], g_sim.r[2], g_sim.r[3], g_ppc->pc, g_ppc->msr.Hex,
-             g_ppc->spr[26], g_ppc->spr[27], g_ppc->Exceptions);
-    };
+  if (getenv("TRACECALLS"))
+    g_sim.on_call = TraceCall;
   if (getenv("HOTPC"))
     g_pc_costs.resize(g_region_size / 4);
   setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -1747,9 +1860,27 @@ int main(int argc, char** argv)
     fflush(stdout);
     _exit(rc);
   }
+  if (argc > 4 && !strcmp(argv[1], "game"))
+  {
+    const int rc = GameMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
   if (argc > 4 && !strcmp(argv[1], "self"))
   {
     const int rc = SelfMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (argc > 2 && !strcmp(argv[1], "waits"))
+  {
+    const int rc = WaitsMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (argc > 2 && !strcmp(argv[1], "formats"))
+  {
+    const int rc = FormatsMain(argc - 1, argv + 1);
     fflush(stdout);
     _exit(rc);
   }
@@ -1773,4 +1904,6 @@ int main(int argc, char** argv)
   _exit(rc);
 }
 
+#include "formats.inc"
 #include "fuzz.inc"
+#include "game.inc"

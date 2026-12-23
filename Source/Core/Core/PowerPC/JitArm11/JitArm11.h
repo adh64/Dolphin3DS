@@ -104,11 +104,14 @@ void WriteU64Helper(PowerPC::MMU* mmu, u32 address, u32 low, u32 high);
 u32 ConvertToSingleHelper(u32 low, u32 high);
 u32 ConvertToSingleFTZHelper(u32 low, u32 high);
 // The estimate instructions. Values are passed as their bits: singles (two for paired ones), or
-// the words of a double.
+// the words of a double. "OfDouble": where ps0 is a double instead of a single.
 u32 ReciprocalHelper(u32 value);
+u32 ReciprocalOfDoubleHelper(u32 low, u32 high);
 u64 ReciprocalPairHelper(u32 ps0, u32 ps1);
+u64 ReciprocalPairOfDoubleHelper(u32 ps0_low, u32 ps0_high, u32 ps1);
 u64 ReciprocalSquareRootHelper(u32 low, u32 high);
 u64 ReciprocalSquareRootPairHelper(u32 ps0, u32 ps1);
+u64 ReciprocalSquareRootPairOfDoubleHelper(u32 ps0_low, u32 ps0_high, u32 ps1);
 }  // namespace JitArm11Helpers
 
 class JitArm11CodeBlock : public Common::CodeBlock<Arm11Gen::Arm11Emitter, false>
@@ -201,6 +204,7 @@ public:
 
   void EraseSingleBlock(const JitBlock& block) override;
   std::vector<MemoryStats> GetMemoryStats() const override;
+  std::string DescribeLastSteps() const override;
 
   std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const override;
   std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const override;
@@ -358,8 +362,33 @@ private:
   // runs only once.
   bool IsHot(u32 address) const { return m_hot_blocks.contains(address); }
   void CountHotCandidate(u32 address);
+  void MakeHot(u32 address);
   bool HasToWatch(u32 address);
   void WatchPath();
+
+  // --- What happened last (JitArm11_LastSteps.cpp) ---
+
+  // Whenever C++ code has done something about the program, it leaves a note, for the log of a game
+  // that has crashed.
+  enum class Step : u8
+  {
+    Run,        // generated code
+    Interpret,  // the first runs of a block
+    Watch,      // in the interpreter, too
+    Compile,
+  };
+  struct LastStep
+  {
+    Step step;
+    u32 from;        // where the program was
+    u32 to;          // and where it is afterwards
+    u32 lr;          // the program's
+    u32 exceptions;  // how many there have been (see ExceptionHistory)
+    const u8* exit;  // where generated code was left
+  };
+  void AddStep(Step step, u32 from);
+  // The block that this code belongs to, or nullptr.
+  const JitBlock* FindBlock(const u8* code) const;
 
   // --- Memory ---
 
@@ -460,7 +489,8 @@ private:
     u64 kept = 0;
     // The function it's in, if the block has followed the call: an index into m_followed_calls.
     s16 call = NO_CALL;
-    // mtlr: that function's return address, which its caller has saved, comes back.
+    // mtlr, and the lwz before it: the address that this function returns to comes back from the
+    // stack.
     bool restores_return_address = false;
     // A load in a loop: how far from its address the data for a later round is, or 0.
     s16 prefetch = 0;
@@ -479,6 +509,7 @@ private:
   };
   void AnalyzeBlock(u32 next_pc);
   void AnalyzeCalls();
+  OpInfo* FindReturnAddressLoad(u32 mtlr);
   void FindCompareBranch(u32 index);
   bool IsWayBackUsual(const PPCAnalyst::CodeOp& op) const;
   void AnalyzeLoop(u32 next_pc);
@@ -728,6 +759,7 @@ private:
   static constexpr u32 ONE_REG = 30;  // s30 = 1.0f
 
   void InitFPRCache();
+  void FindSingleOperands();
   FPForm GetForm(u32 fpr) const { return m_regs.fpr_form[fpr]; }
   bool IsFPRDirty(u32 fpr) const { return ((m_regs.fpr_dirty >> fpr) & 1) != 0; }
   u16 NextFPRRead(u32 fpr) const
@@ -1223,6 +1255,9 @@ private:
     NMSub,
   };
   static bool DecodeArith(UGeckoInstruction inst, FPArith* op);
+  static constexpr bool IsMultiplyAdd(FPArith op) { return op >= FPArith::MAdd; }
+  static constexpr bool UsesB(FPArith op) { return op != FPArith::Mul; }
+  static constexpr bool UsesC(FPArith op) { return op == FPArith::Mul || IsMultiplyAdd(op); }
   // One operation: S registers in, S register out. For the multiply-adds, d has the value of b
   // already if in_place.
   void EmitSingleArith(FPArith op, u32 d, u32 a, u32 b, u32 c, bool in_place);
@@ -1235,12 +1270,17 @@ private:
                     std::initializer_list<u32> sources1, bool* ps1_first);
   bool LoadPairOperands(std::initializer_list<u32> fprs);
   bool CompileArith(UGeckoInstruction inst, FPArith op);
+  void EmitHalfWithDoubles(FPArith op, u32 sreg, u32 fa, u32 fb, u32 fc, u32 half, u32 c_half);
+  void CompilePairedArithWithDoubles(FPArith op, u32 fd, u32 fa, u32 fb, u32 fc, u32 c_half_0,
+                                     u32 c_half_1);
   bool CompilePairedArith(FPArith op, u32 fd, u32 fa, u32 fb, u32 fc, u32 c_half_0, u32 c_half_1);
   bool CompilePairedSum(UGeckoInstruction inst);
   void EmitPairOfMoves(u32 fd, u32 fa, u32 a_half, u32 fb, u32 b_half);
   bool CopyFPRInMemory(u32 dest, u32 source);
+  void EmitSignChange(u32 op, u32 d, u32 source);  // S registers
   bool CompileFloatMove(UGeckoInstruction inst);
   bool CompilePairedMove(UGeckoInstruction inst);
+  bool CompilePairedMerge(UGeckoInstruction inst);
   bool CompileFloatCompare(UGeckoInstruction inst);
   bool CompileFloatSelect(UGeckoInstruction inst);
   bool CompilePairedSelect(UGeckoInstruction inst);
@@ -1402,11 +1442,14 @@ private:
   u32 m_fpr_cache_locked = 0;              // D registers this instruction uses
 
   // The FPRs (bit masks) at the block's entry: those that PowerPCState has as doubles, those that
-  // it has in either format, and those that the entry has to check (which are none of the latter).
+  // it has in either format, those that the entry has to check (which are none of the latter),
+  // those that instructions for singles compute with, and those of these that others need all bits
+  // of.
   u32 m_entry_doubles = 0;
   u32 m_mixed_fprs = 0;
   u32 m_checked_fprs = 0;
-  u32 m_paired_fprs = 0;  // operands of paired single arithmetic
+  u32 m_single_operands = 0;
+  u32 m_exact_operands = 0;
   // The exits (indices into the block's link data) and the FPRs that have the formats from the
   // block's entry there. Those are only known if they get checked.
   struct ExitFormats
@@ -1415,15 +1458,43 @@ private:
     u32 unchanged_fprs;
   };
   std::vector<ExitFormats> m_exit_formats;
-  // What's known from earlier failures of a block's check, by the block's address.
+  // How often something has happened recently: it's forgotten at this rate.
+  template <u64 TICKS_PER_EVENT>
+  struct RecentCount
+  {
+    u64 time = 0;
+    u32 count = 0;
+
+    u32 Add(u64 now)
+    {
+      const u64 forgotten = now > time ? (now - time) / TICKS_PER_EVENT : 0;
+      count = forgotten < count ? count - static_cast<u32>(forgotten) : 0;
+      time = now;
+      return ++count;
+    }
+  };
+  // What's known from earlier failures of a block's check, by the block's address. Seldom repairs
+  // take next to no time, and neither does it take much to compile the block a few times a second.
   struct FormatNotes
   {
-    u32 repairs = 0;
-    bool compiled_again = false;
-    u32 mixed = 0;
+    RecentCount<(1U << 14)> repairs;
+    RecentCount<(1U << 26)> changes;  // how often the block was compiled again
+    u32 given_up = 0;                 // the FPRs that were the reason
+    u32 mixed = 0;                    // those that it's compiled for both formats of
+    // It may only be necessary for a while that the block computes with doubles: if it's busy after
+    // this time (if any), it's compiled for singles again.
+    u64 retry_time = 0;
+    u32 retries = 0;
   };
+  FormatNotes& GetFormatNotes(u32 address);
+  u64 GetFormatRetryTime(u32 retries) const;
+  bool RetryFormats(u32 address);
+  void RetryFormatsBefore(u32 address);
   std::unordered_map<u32, FormatNotes> m_format_notes;
-  u32 m_format_repairs = 0;  // since the last report
+  u32 m_often_repaired = 0;  // since the last time slice: the address of a block, or 0
+  u64 m_format_retry_ticks = u64{1} << 29;  // for the first time, then longer and longer
+  u32 m_format_repairs = 0;                 // since the last report
+  u32 m_format_changes = 0;
 
   // GQRs the block has checked, and the values it's compiled for.
   u32 m_gqr_checked = 0;
@@ -1530,7 +1601,8 @@ private:
   u32 m_compiled_blocks = 0;
   u32 m_compiled_hot_blocks = 0;
   u32 m_first_runs = 0;
-  u32 m_slow_dispatches = 0;                // blocks that weren't in the dispatch table
+  u32 m_slow_dispatches = 0;  // blocks that weren't in the dispatch table
+  u32 m_slices = 0;
   std::unordered_set<u32> m_logged_blocks;  // their code is in the log
   static inline std::atomic<bool> s_profile_requested{false};
 
@@ -1551,6 +1623,9 @@ private:
   static constexpr u32 WATCHES = 3;
   static constexpr u32 WATCHED_INSTRUCTIONS = 128;
   PPCAnalyst::BranchHistory m_branch_history;
+
+  std::array<LastStep, 64> m_last_steps{};
+  u32 m_step_count = 0;
 
   // Blocks in which timing slices ended, and how many (more than in others that share the place).
   // This many make a block hot.

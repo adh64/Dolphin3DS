@@ -113,7 +113,12 @@ struct JitBlock : public JitBlockData
   // and where the code after the check starts.
   u32 checked_fprs = 0;
   u32 double_fprs = 0;
-  u32 paired_fprs = 0;  // read by instructions that take singles only
+  // Those that instructions for singles compute with, if they have to be singles, and if not. The
+  // exact ones are also used in other ways, and have to keep all of their bits.
+  u32 single_operands = 0;
+  u32 double_operands = 0;
+  u32 exact_operands = 0;
+  bool loops = false;
   u8* checked_entry = nullptr;
 #endif
 
@@ -167,6 +172,9 @@ public:
   // This function shall be used if FastLookupIndexForAddress() failed.
   // This might return nullptr if there is no such block.
   JitBlock* GetBlockFromStartAddress(u32 em_address, CPUEmuFeatureFlags feature_flags);
+
+  // The start addresses of the blocks that can go on there directly.
+  std::vector<u32> GetSources(u32 address) const;
 
   // Get the normal entry for the block associated with the current program
   // counter. This will JIT code if necessary. (This is the reference

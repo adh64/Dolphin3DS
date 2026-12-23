@@ -72,7 +72,7 @@ export -f build random
 
 cd "$out"
 {
-  for program in asmops cache cache2 fp integer structs; do
+  for program in asmops cache cache2 calls fp integer structs; do
     for settings in "gcc -O0" "gcc -O1" "gcc -O2" "gcc -Os -mmultiple" "gcc -O3 -mmultiple -mupdate" \
       "clang -O1" "clang -O2" "clang -O3"; do
       echo "build programs/$program-${settings// /} $guest/$program.c crt0 $settings"
@@ -89,6 +89,13 @@ cd "$out"
   for settings in "gcc -O0" "gcc -O1" "gcc -O2" "gcc -Os" "gcc -Os -mmultiple" \
     "gcc -O2 -DNO_STATE_POINTER" "clang -O1" "clang -O2"; do
     echo "build frames/frames-${settings// /} $guest/frames.c os $settings -fno-optimize-sibling-calls"
+  done
+  for settings in "gcc -O1" "gcc -O2" "gcc -Os" "clang -O1" "clang -O2" "clang -Os"; do
+    echo "build waits/waits-${settings// /} $guest/waits.c crt0 $settings"
+  done
+  # (Clang doesn't know the assembly language for paired singles.)
+  for settings in "gcc -O1" "gcc -O2" "gcc -Os"; do
+    echo "build formats/formats-${settings// /} $guest/formats.c crt0 $settings"
   done
   echo "build tables/tables-gcc $guest/tables.c crt0 gcc -O2"
   for part in 1 2 3 4 5 6 7 8 9 10; do

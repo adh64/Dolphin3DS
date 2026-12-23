@@ -10,8 +10,9 @@
 // block's own stores change.
 //
 // If the entry finds something else, C++ stores the value in the other format (RepairFormats). When
-// that isn't possible, or happens again and again, the block is compiled again. It looks at the
-// format of these FPRs where it needs them then, and computes with doubles.
+// that isn't possible, or happens too often, the block is compiled again for what's there now. If
+// that doesn't last either, it looks at the format of these FPRs where it needs them, and computes
+// with doubles.
 
 #include <algorithm>
 #include <array>
@@ -21,11 +22,13 @@
 
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
+#include "Core/CoreTiming.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
 #include "Core/PowerPC/JitArm11/JitArm11Offsets.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/System.h"
 
 using namespace Arm11Gen;
 using namespace JitArm11Offsets;
@@ -37,8 +40,11 @@ constexpr std::array<u8, 12> ALLOCATION_ORDER = {8, 9, 10, 11, 12, 13, 14, 3, 4,
 
 constexpr s32 FPR_DOUBLES = PPCSTATE_OFF(ps.doubles);
 
-// After so many repairs, a block is compiled for both formats.
+// After so many repairs in a short time, a block is compiled again, and after so many of these
+// changes for both formats.
 constexpr u32 MAX_REPAIRS = 8;
+constexpr u32 MAX_CHANGES = 4;
+constexpr u32 MAX_RETRY_SHIFT = 6;
 
 // Whether the instruction computes with doubles, even if its operands are singles.
 bool ComputesWithDoubles(UGeckoInstruction inst)
@@ -47,6 +53,49 @@ bool ComputesWithDoubles(UGeckoInstruction inst)
     return false;
   const u32 op = inst.SUBOP5;
   return op == 18 || op == 20 || op == 21 || op >= 25;
+}
+
+// Whether the instruction computes with singles, and takes longer if an operand is a double: single
+// arithmetic, and all of paired singles but the loads and stores.
+bool ComputesWithSingles(UGeckoInstruction inst)
+{
+  if (inst.OPCD != 4)
+    return inst.OPCD == 59;
+  constexpr u32 LOAD = 6;
+  constexpr u32 STORE = 7;
+  const u32 op = inst.SUBOP6 & 31;
+  return op != LOAD && op != STORE;
+}
+
+// Whether the bits of its operands that a single has no room for matter to the instruction, even in
+// a NaN: that's what fctiw puts its integer in.
+bool NeedsAllBits(UGeckoInstruction inst)
+{
+  switch (inst.OPCD)
+  {
+  case 4:   // paired singles
+  case 52:  // stfs
+  case 53:  // stfsu
+  case 59:  // arithmetic with singles
+  case 60:  // psq_st
+  case 61:  // psq_stu
+    return false;
+  case 31:
+    return inst.SUBOP10 != 663 && inst.SUBOP10 != 695;  // stfsx, stfsux
+  case 63:
+    // fcmpu, fcmpo, frsp, fctiw and fctiwz
+    return inst.SUBOP10 != 0 && inst.SUBOP10 != 32 && inst.SUBOP10 != 12 && inst.SUBOP10 != 14 &&
+           inst.SUBOP10 != 15;
+  default:
+    return true;
+  }
+}
+
+// Returns false if that's not possible.
+bool MakeSingle(PowerPC::PairedSingles* ps, u32 fpr, u32 exact_operands)
+{
+  const bool is_exact = ((exact_operands >> fpr) & 1) != 0;
+  return is_exact ? ps->MakePS0Single(fpr) : ps->MakePS0SingleOperand(fpr);
 }
 
 // Calls the function with parts of the mask that are immediates for ARM instructions, as few as
@@ -75,11 +124,46 @@ void JitArm11::InitFPRCache()
   m_fpr_cache_guest.fill(-1);
   m_fpr_cache_locked = 0;
   m_gqr_checked = 0;
-  m_entry_doubles = m_ppc_state.ps.doubles;
   m_checked_fprs = 0;
-  m_paired_fprs = 0;
-  const auto notes = m_format_notes.find(js.blockStart);
-  m_mixed_fprs = notes != m_format_notes.end() ? notes->second.mixed : 0;
+  const auto it = m_format_notes.find(js.blockStart);
+  const FormatNotes notes = it != m_format_notes.end() ? it->second : FormatNotes{};
+  m_mixed_fprs = notes.mixed;
+
+  FindSingleOperands();
+  auto& ps = m_ppc_state.ps;
+  if (m_ppc_state.msr.FP)
+  {
+    // If one of these is a double now, it's most likely something unusual that the interpreter has
+    // just left there.
+    for (u32 rest = m_single_operands & ps.doubles & ~notes.given_up; rest != 0; rest &= rest - 1)
+      MakeSingle(&ps, static_cast<u32>(std::countr_zero(rest)), m_exact_operands);
+  }
+  m_entry_doubles = ps.doubles;
+}
+
+// The FPRs from before the block that instructions for singles compute with.
+void JitArm11::FindSingleOperands()
+{
+  m_single_operands = 0;
+  m_exact_operands = 0;
+  u32 written = 0;
+  for (u32 i = 0; i < code_block.m_num_instructions; ++i)
+  {
+    if (m_code_buffer[i].skip)
+      continue;
+    const UGeckoInstruction inst = m_code_buffer[i].inst;
+    const OpInfo& info = m_op_info[i];
+    const u64 halves = info.effects.in.fprs;
+    // (To get at ps1 in a register, ps0 has to be a single, too.)
+    const u32 in = static_cast<u32>(halves | (halves >> 32)) & ~written;
+    if (ComputesWithSingles(inst))
+      m_single_operands |= in;
+    else if (NeedsAllBits(inst))
+      m_exact_operands |= in;
+    if (!info.conditional)
+      written |= static_cast<u32>(info.effects.out.fprs);
+  }
+  m_exact_operands &= m_single_operands;
 }
 
 // --- Allocation ---
@@ -473,8 +557,7 @@ void JitArm11::EmitSingleGuard(u32 fprs, u32 resume_pc, u32 cycles)
     // (Next comes something in an earlier round if that's the end of a loop.)
     if (next <= m_op_index || next >= code_block.m_num_instructions)
       continue;
-    // Paired singles can't be computed as doubles, and single instructions take longer.
-    if (const u32 opcode = m_code_buffer[next].inst.OPCD; opcode == 4 || opcode == 59)
+    if (ComputesWithSingles(m_code_buffer[next].inst))
       guarded |= 1U << fpr;
   }
   if (guarded == 0)
@@ -523,7 +606,16 @@ void JitArm11::EmitEntry(JitBlock* b)
 {
   b->checked_fprs = m_checked_fprs;
   b->double_fprs = m_checked_fprs & m_entry_doubles;
-  b->paired_fprs = m_checked_fprs & m_paired_fprs;
+  b->single_operands = m_checked_fprs & m_single_operands & ~m_entry_doubles;
+  b->double_operands = m_single_operands & (b->double_fprs | m_mixed_fprs);
+  b->exact_operands = m_exact_operands;
+  if ((b->double_operands | m_mixed_fprs) != 0)
+  {
+    FormatNotes& notes = GetFormatNotes(js.blockStart);
+    if (notes.retry_time == 0)
+      notes.retry_time = GetFormatRetryTime(notes.retries);
+  }
+  b->loops = m_loop_end != NO_LOOP;
   for (const ExitFormats& formats : m_exit_formats)
     b->linkData[formats.link].known_fprs &= ~formats.unchanged_fprs | m_checked_fprs;
 
@@ -561,51 +653,99 @@ void JitArm11::EmitEntry(JitBlock* b)
 // has to be compiled again.
 const u8* JitArm11::RepairFormats(u32 address)
 {
-  constexpr size_t MAX_NOTES = 8192;
-  ++m_format_repairs;
   JitBlock* const block =
       m_block_cache.GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
   if (!block)
     return nullptr;
-  if (m_format_notes.size() >= MAX_NOTES)
-    m_format_notes.clear();
-  FormatNotes& notes = m_format_notes[address];
+  FormatNotes& notes = GetFormatNotes(address);
 
   auto& ps = m_ppc_state.ps;
-  u32 wrong = (ps.doubles ^ block->double_fprs) & block->checked_fprs;
-  bool compile_again = false;
-  if (++notes.repairs >= MAX_REPAIRS)
+  const u64 now = m_system.GetCoreTiming().GetTicks();
+  const u32 wrong = (ps.doubles ^ block->double_fprs) & block->checked_fprs;
+  u32 given_up = 0;
+  if (notes.repairs.Add(now) > MAX_REPAIRS)
   {
-    // Paired single instructions only get compiled for singles, and a repair takes less time than
-    // what's done instead.
-    if (const u32 given_up = wrong & ~block->paired_fprs; given_up != 0)
-    {
-      // The first time, the block may just have been compiled for something unusual: then what's
-      // there now is worth a try.
-      if (std::exchange(notes.compiled_again, true))
-        notes.mixed |= given_up;
-      notes.repairs = 0;
-      wrong &= ~given_up;
-      compile_again = true;
-    }
+    // One repair takes less time than all rounds of a loop with doubles.
+    given_up = block->loops ? wrong & ~block->single_operands : wrong;
+    m_often_repaired = address;
   }
-  for (u32 rest = wrong; rest != 0; rest &= rest - 1)
+  ++m_format_repairs;
+  const u32 exact = block->exact_operands | ~block->single_operands;
+  for (u32 rest = wrong & ~given_up; rest != 0; rest &= rest - 1)
   {
     const u32 fpr = static_cast<u32>(std::countr_zero(rest));
-    if (((block->double_fprs >> fpr) & 1) != 0)
-    {
+    const u32 bit = 1U << fpr;
+    if ((block->double_fprs & bit) != 0)
       ps.MakePS0Double(fpr);
-    }
-    else if (!ps.MakePS0Single(fpr))
-    {
-      notes.mixed |= 1U << fpr;
-      compile_again = true;
-    }
+    else if (!MakeSingle(&ps, fpr, exact))
+      given_up |= bit;
   }
-  if (!compile_again)
+  if (given_up == 0)
     return block->normalEntry;
+
+  ++m_format_changes;
+  notes.given_up |= given_up;
+  if (notes.changes.Add(now) > MAX_CHANGES)
+  {
+    notes.mixed |= given_up;
+    notes.retry_time = GetFormatRetryTime(notes.retries);
+  }
+  notes.repairs = {};
   m_block_cache.EraseSingleBlock(*block);
   return nullptr;
+}
+
+JitArm11::FormatNotes& JitArm11::GetFormatNotes(u32 address)
+{
+  constexpr size_t MAX_NOTES = 8192;
+  if (m_format_notes.size() >= MAX_NOTES)
+    m_format_notes.clear();
+  return m_format_notes[address];
+}
+
+u64 JitArm11::GetFormatRetryTime(u32 retries) const
+{
+  return m_system.GetCoreTiming().GetTicks() +
+         (m_format_retry_ticks << std::min(retries, MAX_RETRY_SHIFT));
+}
+
+// If the block computes with doubles where singles would do, that may only have been necessary for
+// a while. So when it's still busy after some time, it's compiled again as if nothing was known
+// about it. Returns whether it is.
+bool JitArm11::RetryFormats(u32 address)
+{
+  const auto it = m_format_notes.find(address);
+  if (it == m_format_notes.end() || it->second.retry_time == 0 ||
+      m_system.GetCoreTiming().GetTicks() < it->second.retry_time)
+  {
+    return false;
+  }
+  FormatNotes& notes = it->second;
+  const JitBlock* const block =
+      m_block_cache.GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
+  if (!block || (block->double_operands | notes.mixed) == 0)
+  {
+    notes.retry_time = 0;
+    return false;
+  }
+  const u32 retries = notes.retries + 1;
+  notes = {.retry_time = GetFormatRetryTime(retries), .retries = retries};
+  m_block_cache.EraseSingleBlock(*block);
+  return true;
+}
+
+// What a block finds depends on those before it. They may leave doubles whatever they find
+// themselves, and if they're short, time slices hardly ever end there.
+void JitArm11::RetryFormatsBefore(u32 address)
+{
+  std::vector<u32> blocks{address};
+  while (!blocks.empty())
+  {
+    const std::vector<u32> sources = m_block_cache.GetSources(blocks.back());
+    blocks.pop_back();
+    std::ranges::copy_if(sources, std::back_inserter(blocks),
+                         [this](u32 source) { return RetryFormats(source); });
+  }
 }
 
 // --- PowerPCState ---

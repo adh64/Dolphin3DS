@@ -119,6 +119,28 @@ bool PairedSingles::MakePS0Single(u32 index)
   SetPS0(index, GetPS0(index));
   return ((doubles >> index) & 1) == 0;
 }
+
+bool PairedSingles::MakePS0SingleOperand(u32 index)
+{
+  if (MakePS0Single(index))
+    return true;
+  Slot& slot = slots[index];
+  const u64 value = slot.ps0_double;
+  u32 single = ConvertToSingle(value);
+  if ((value & ~Common::DOUBLE_SIGN) > Common::DOUBLE_EXP)
+  {
+    // (It would be infinity without any of these.)
+    if ((single & Common::FLOAT_FRAC) == 0)
+      single |= 1U << (Common::FLOAT_FRAC_WIDTH - 1);
+  }
+  else if (ConvertToDouble(single) != value)
+  {
+    return false;
+  }
+  slot.ps0_single = single;
+  doubles &= ~(1U << index);
+  return true;
+}
 #endif
 
 static void InvalidateCacheThreadSafe(Core::System& system, u64 userdata, s64 cyclesLate)
@@ -411,6 +433,9 @@ void PowerPCManager::Reset()
   m_ppc_state.tlb = {};
 
   ResetRegisters();
+#ifdef __3DS__
+  m_exception_history = {};
+#endif
   m_ppc_state.iCache.Reset(m_system.GetJitInterface());
   m_ppc_state.dCache.Reset();
   m_system.GetMMU().Reset();
@@ -621,6 +646,9 @@ void PowerPCManager::CheckExceptions()
 
   if (exceptions & EXCEPTION_ISI)
   {
+#ifdef __3DS__
+    m_system.GetMMU().LogBadJump(m_ppc_state.npc);
+#endif
     SRR0(m_ppc_state) = m_ppc_state.npc;
     // Page fault occurred
     SRR1(m_ppc_state) = (m_ppc_state.msr.Hex & 0x87C0FFFF) | (1 << 30);
@@ -702,6 +730,9 @@ void PowerPCManager::CheckExceptions()
     return;
   }
 
+#ifdef __3DS__
+  m_exception_history.Add(m_ppc_state, false);
+#endif
   MSRUpdated();
 }
 
@@ -754,6 +785,9 @@ void PowerPCManager::CheckExternalExceptions()
   m_ppc_state.msr.Hex &= ~0x04EF36;
   m_ppc_state.pc = m_ppc_state.npc = exception_vector;
 
+#ifdef __3DS__
+  m_exception_history.Add(m_ppc_state, false);
+#endif
   MSRUpdated();
 }
 

@@ -47,15 +47,15 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 
 | Lines | What they say |
 | --- | --- |
-| `Profile:` | After a minute, then every five minutes, and when you stop the game: the speed since the last of these reports, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, where its branches usually lead, and a tree of the functions that call each other with the share of the time that each of them takes |
+| `Profile:` | After a minute, then every five minutes, and when you stop the game: the speed since the last of these reports, also of every five seconds, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, where its branches usually lead, and a tree of the functions that call each other with the share of the time that each of them takes |
 | `Drawing code:` | What Boost found each time you tapped SELECT: the functions that it leaves out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
 | `Trace:` | What both of them did in the last few frames, with the time of each step |
 | `Picture:` | What was on the screen when you held SELECT to stop: what the game drew, in which order, and with which colours, lights, textures and blending |
 | `Approximate colours:` | Effects that the 3DS GPU can't do exactly |
 | `Invalid read`, `Invalid write` | The game used an address where there's nothing, so the emulator has probably made a mistake somewhere before. With the place in the game's code, the CPU's registers, the functions that led there, their code and the memory around it |
+| `The game went on at` | The game jumped to an address where there's no code. The next lines say what the CPU's registers and the stack looked like, which exceptions and interrupts came last, and which blocks of code ran last |
 | `Input:` | Your buttons, on their way from the 3DS to the game |
 | `CPU speed`, `CPU settings` | How many cycles the 3DS's CPU needs for some instructions, and how fast its caches and its memory are |
-| `Caches of the` | Which of the two settings for the CPU's caches is faster in this game (see below) |
 
 It also lists what holds Dolphin's memory each time that has grown by 4 MB.
 
@@ -249,6 +249,13 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Short loops:** a busy loop of up to 16 instructions that usually goes around many times gets up
     to four rounds in one block, one behind the other. That saves most of the jumps, and the JIT can
     reorder the instructions of different rounds (see below).
+  * **Waiting loops:** a loop that only waits for something, an interrupt for example, doesn't have to go
+    around: the JIT goes straight to the next event. That also works if the loop calls a small function,
+    such as one that returns how many pictures the TV has had so far.
+  * **Singles and doubles:** a PowerPC register holds a double, but a game's 3D maths is made of singles,
+    which take the ARM11 less time. The JIT keeps them as singles, and each block checks at its start
+    that they are. After something unusual, a block may have to compute with doubles for a while. The
+    JIT tries singles again after about a second, and then less and less often.
   * **Tables:** a loop that goes through a table or an array asks the CPU's cache for the data of a later
     round, about 48 of the game's instructions ahead. The memory can fetch it while the loop goes on.
   * **Order of the instructions:** the ARM11 runs one instruction after the other, and waits up to eight
@@ -318,13 +325,10 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   got exactly the same sound with and without that on a PC. The GameCube's
   AX sound ucode also reads, resamples and mixes whole blocks of samples at once. If core 3 can't be
   used, the emulated CPU's core mixes in between.
-* **CPU caches:** a game's code is much larger than the 16 KB that the CPU can get at quickly. In Sonic
-  Adventure 2's intro, it waited 29% of the time for more of it. When new code comes in, the 3DS's
-  system lets the CPU throw out one line of the old code after the other. It could also throw out
-  random ones. While a game runs, Dolphin3DS switches between both ten times a second for 48 seconds,
-  compares how long an instruction takes, and leaves it at the faster one. It does so again every few
-  minutes, as the game may be doing something else by then, and it puts the system's setting back when
-  the game stops.
+* **Sound output:** Dolphin has 12 sources of sound: the game, music from the disc, the speakers of
+  four Wii Remotes, GBAs and so on. It resamples and mixes all of them all the time, which took an
+  estimated third of core 3, and made the game's own sound start late. Now sources that have been
+  silent for a second only keep their place, and the game's sound goes first.
 * **Wii Remote at rest:** the emulated Wii Remote sends its movements to the game 200 times a second.
   In Mario Galaxy 2, working out how it moves, tilts and points took half of all the time that the
   console's timed events need. Now that's only done again when the Circle Pad, the C-Stick or the

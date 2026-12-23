@@ -551,6 +551,8 @@ add_library(core
   PowerPC/GDBStub.h
   PowerPC/BadAccessLog.cpp
   PowerPC/BadAccessLog.h
+  PowerPC/ExceptionHistory.cpp
+  PowerPC/ExceptionHistory.h
   PowerPC/MMU.cpp
   PowerPC/MMU.h
   PowerPC/PowerPC.cpp
@@ -709,6 +711,7 @@ elseif(NINTENDO_3DS)
     PowerPC/JitArm11/JitArm11_FloatingPoint.cpp
     PowerPC/JitArm11/JitArm11_FPRCache.cpp
     PowerPC/JitArm11/JitArm11_Integer.cpp
+    PowerPC/JitArm11/JitArm11_LastSteps.cpp
     PowerPC/JitArm11/JitArm11_LoadStore.cpp
     PowerPC/JitArm11/JitArm11_LoadStoreFloating.cpp
     PowerPC/JitArm11/JitArm11_Loops.cpp

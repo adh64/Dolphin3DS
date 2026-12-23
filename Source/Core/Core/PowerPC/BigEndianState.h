@@ -174,6 +174,10 @@ public:
   // single, which fails if it isn't one's value.
   void MakePS0Double(u32 index);
   bool MakePS0Single(u32 index);
+  // The same for an instruction that computes with singles. That's also possible with what the
+  // interpreter has loaded as a single and stored as a double, because of IsSingle: with numbers
+  // that are too small, and with NaNs, of which only the bits may change that nothing looks at.
+  bool MakePS0SingleOperand(u32 index);
   // Whether a double (its bits) has the value of a single.
   static bool IsSingle(u64 value);
 

@@ -174,6 +174,7 @@ std::string JitArm11::DescribeActivities()
 
 void JitArm11::CountSliceEnd()
 {
+  ++m_slices;
   // It isn't set if something else ended the slice: skipping an idle loop, for example.
   const u8* const slice_end = std::exchange(m_context.slice_end, nullptr);
   const bool is_sample = m_system.GetCoreTiming().GetSampleClock().EndsAtSample();
@@ -190,6 +191,10 @@ void JitArm11::CountSliceEnd()
       AssignSamples();
   }
   CountHotCandidate(m_ppc_state.pc);
+  if (RetryFormats(m_ppc_state.pc))
+    RetryFormatsBefore(m_ppc_state.pc);
+  if (m_often_repaired != 0)
+    RetryFormatsBefore(std::exchange(m_often_repaired, 0));
 }
 
 void JitArm11::CountHotCandidate(u32 address)
@@ -211,8 +216,13 @@ void JitArm11::CountHotCandidate(u32 address)
     return;
 
   candidate = {};
-  m_hot_blocks.insert(address);
   m_watches_left[address] = WATCHES;
+  MakeHot(address);
+}
+
+void JitArm11::MakeHot(u32 address)
+{
+  m_hot_blocks.insert(address);
   // What was found out about the FPRs' formats may only be true for the start of the program.
   m_format_notes.erase(address);
   // It's compiled again when it runs next, or rather after the program was watched there. So is the
@@ -245,6 +255,7 @@ void JitArm11::WatchPath()
 {
   const CpuProfile::Scope watching(CpuProfile::Activity::Compile, WATCHING);
   auto& interpreter = m_system.GetInterpreter();
+  const u32 start = m_ppc_state.pc;
   for (u32 i = 0; i < WATCHED_INSTRUCTIONS; ++i)
   {
     if (SkipDrawFunction())
@@ -268,6 +279,7 @@ void JitArm11::WatchPath()
       m_branch_history.Add(address, m_ppc_state.pc);
     }
   }
+  AddStep(Step::Watch, start);
 }
 
 // Counts it, too.
@@ -287,11 +299,14 @@ bool JitArm11::IsFirstRun(u32 address)
 void JitArm11::InterpretBlock()
 {
   const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
-  if (SkipDrawFunction())
-    return;
-  const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
-  if (m_ppc_state.pc != address + 4)
-    CheckInterpretedCall(address);
+  const u32 start = m_ppc_state.pc;
+  if (!SkipDrawFunction())
+  {
+    const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
+    if (m_ppc_state.pc != address + 4)
+      CheckInterpretedCall(address);
+  }
+  AddStep(Step::Interpret, start);
 }
 
 bool JitArm11::SkipDrawFunction()
@@ -352,14 +367,15 @@ void JitArm11::LogProfile()
                           CpuProfile::DescribeEvents(CpuProfile::Core::EmulatedCpu)));
   }
 
-  LogReport(fmt::format("since the last report, compiled {} blocks, ran {} in the interpreter and "
-                        "looked up {}; compiled {} hot ones, now {} in {} KiB; changed the format "
-                        "of FPRs {} times",
-                        std::exchange(m_compiled_blocks, 0), std::exchange(m_first_runs, 0),
-                        std::exchange(m_slow_dispatches, 0),
-                        std::exchange(m_compiled_hot_blocks, 0), m_hot_blocks.size(),
-                        (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
-                        std::exchange(m_format_repairs, 0)));
+  LogReport(
+      fmt::format("since the last report, ran {} time slices, compiled {} blocks, ran {} in "
+                  "the interpreter and looked up {}; compiled {} hot ones, now {} in {} KiB; "
+                  "changed the format of FPRs {} times, and compiled {} blocks again for that",
+                  std::exchange(m_slices, 0), std::exchange(m_compiled_blocks, 0),
+                  std::exchange(m_first_runs, 0), std::exchange(m_slow_dispatches, 0),
+                  std::exchange(m_compiled_hot_blocks, 0), m_hot_blocks.size(),
+                  (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
+                  std::exchange(m_format_repairs, 0), std::exchange(m_format_changes, 0)));
   LogBusyBlocks();
   LogPaths();
   LogCalls();
@@ -420,6 +436,8 @@ void JitArm11::LogBusyBlocks()
                    " {} instructions, {} bytes, {:.2f}% of the cycles{}{}", block->originalSize,
                    block->near_end - block->near_begin, blocks[i].cycles * 100 / samples,
                    is_hot ? ", hot" : "", has_fpu(blocks[i].flags) ? "" : ", FPU off");
+    if (block->double_operands != 0)
+      fmt::format_to(std::back_inserter(text), ", doubles in {:x}", block->double_operands);
     if (i >= MAX_LOGGED_CODE || !m_logged_blocks.insert(address).second)
       continue;
     for (const auto& [begin, end] : block->physical_addresses)

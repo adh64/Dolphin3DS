@@ -204,7 +204,10 @@ public:
     u32 frames;           // drawn
   };
 
-  explicit LoadPanel(const Progress& progress) : m_last(Read(progress)), m_last_logged(m_last) {}
+  explicit LoadPanel(const Progress& progress)
+      : m_last(Read(progress)), m_last_logged(m_last), m_last_speed(progress)
+  {
+  }
 
   // Call once per panel update.
   void Update(const Progress& progress)
@@ -236,6 +239,7 @@ public:
                   interval.PerSecond(&Counters::commands) / 1000.0, interval.WaitsPerSecond());
     Screen::SetPanelLine(9, line, "\x1b[90m");
     m_last = interval.now;
+    AddSpeed(progress);
   }
 
   // Writes the averages since the last time into dolphin.log.
@@ -245,7 +249,8 @@ public:
     const Interval interval{m_last_logged, Read(progress)};
     const auto& fifo = Core::System::GetInstance().GetCommandProcessor().GetFifo();
     std::string text = fmt::format(
-        "Profile: {:.2f}% speed for {:.0f} s, {:.2f} of {:.2f} frames/s drawn\n  Video {:.1f}%: "
+        "Profile: {:.2f}% speed for {:.0f} s, {:.2f} of {:.2f} frames/s drawn\n  Every {} "
+        "seconds, in %:{}\n  Video {:.1f}%: "
         "commands {:.1f}% state {:.1f}% vertices {:.1f}% textures {:.1f}% copies {:.1f}% 3DS GPU "
         "{:.1f}%\n  Each frame: {:.0f} draws in {:.0f} batches, {:.1f}k triangles, {:.1f} "
         "textures\n"
@@ -253,12 +258,13 @@ public:
         "  The CPU waited {:.1f}% of the time:{}\n  Sound:{}\n  Video core events {}",
         interval.Speed(), interval.Seconds(), interval.PerSecond(&Counters::frames_drawn),
         interval.PerSecond(&Counters::frames_drawn) + interval.PerSecond(&Counters::frames_skipped),
-        interval.Share(&Counters::video_us), interval.VideoShare(Phase::Commands),
-        interval.VideoShare(Phase::State), interval.VideoShare(Phase::Vertices),
-        interval.VideoShare(Phase::Textures), interval.VideoShare(Phase::Copies),
-        interval.VideoShare(Phase::GpuWait), interval.PerFrame(&Counters::draws),
-        interval.PerFrame(&Counters::batches), interval.PerFrame(&Counters::vertices) / 3000.0,
-        interval.PerFrame(&Counters::textures), interval.PerSecond(&Counters::commands) / 1000.0,
+        SPEED_INTERVAL, m_speeds, interval.Share(&Counters::video_us),
+        interval.VideoShare(Phase::Commands), interval.VideoShare(Phase::State),
+        interval.VideoShare(Phase::Vertices), interval.VideoShare(Phase::Textures),
+        interval.VideoShare(Phase::Copies), interval.VideoShare(Phase::GpuWait),
+        interval.PerFrame(&Counters::draws), interval.PerFrame(&Counters::batches),
+        interval.PerFrame(&Counters::vertices) / 3000.0, interval.PerFrame(&Counters::textures),
+        interval.PerSecond(&Counters::commands) / 1000.0,
         (fifo.CPEnd.load(std::memory_order_relaxed) -
          fifo.CPBase.load(std::memory_order_relaxed)) >>
             10,
@@ -268,9 +274,24 @@ public:
         CpuProfile::DescribeEvents(CpuProfile::Core::Video));
     Common::CTR::BackgroundLog::Write(Common::Log::LogType::VIDEO, std::move(text));
     m_last_logged = interval.now;
+    m_speeds.clear();
   }
 
 private:
+  // A report is about minutes, in which a game can do many different things. So it also lists how
+  // fast each part of that time was.
+  static constexpr int SPEED_INTERVAL = 5;  // seconds
+
+  void AddSpeed(const Progress& progress)
+  {
+    const double seconds = progress.seconds - m_last_speed.seconds;
+    if (seconds < SPEED_INTERVAL)
+      return;
+    fmt::format_to(std::back_inserter(m_speeds), " {:.0f}",
+                   (progress.game_seconds - m_last_speed.game_seconds) / seconds * 100.0);
+    m_last_speed = progress;
+  }
+
   struct Counters
   {
     Progress progress;
@@ -457,6 +478,8 @@ private:
 
   Counters m_last;
   Counters m_last_logged;
+  Progress m_last_speed;
+  std::string m_speeds;  // since the last report
 };
 
 // SELECT while a game runs: a tap makes the game faster, holding it down stops the game.

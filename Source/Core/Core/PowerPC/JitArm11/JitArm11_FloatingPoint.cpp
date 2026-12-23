@@ -46,9 +46,19 @@ static u32 ReciprocalSquareRootBits(u32 value)
       Common::ApproximateReciprocalSquareRoot(static_cast<double>(std::bit_cast<float>(value)))));
 }
 
+static double ToDouble(u32 low, u32 high)
+{
+  return std::bit_cast<double>((u64{high} << 32) | low);
+}
+
 u32 ReciprocalHelper(u32 value)
 {
   return ReciprocalBits(value);
+}
+
+u32 ReciprocalOfDoubleHelper(u32 low, u32 high)
+{
+  return std::bit_cast<u32>(static_cast<float>(Common::ApproximateReciprocal(ToDouble(low, high))));
 }
 
 u64 ReciprocalPairHelper(u32 ps0, u32 ps1)
@@ -56,15 +66,25 @@ u64 ReciprocalPairHelper(u32 ps0, u32 ps1)
   return (u64{ReciprocalBits(ps1)} << 32) | ReciprocalBits(ps0);
 }
 
+u64 ReciprocalPairOfDoubleHelper(u32 ps0_low, u32 ps0_high, u32 ps1)
+{
+  return (u64{ReciprocalBits(ps1)} << 32) | ReciprocalOfDoubleHelper(ps0_low, ps0_high);
+}
+
 u64 ReciprocalSquareRootHelper(u32 low, u32 high)
 {
-  const double value = std::bit_cast<double>((u64{high} << 32) | low);
-  return std::bit_cast<u64>(Common::ApproximateReciprocalSquareRoot(value));
+  return std::bit_cast<u64>(Common::ApproximateReciprocalSquareRoot(ToDouble(low, high)));
 }
 
 u64 ReciprocalSquareRootPairHelper(u32 ps0, u32 ps1)
 {
   return (u64{ReciprocalSquareRootBits(ps1)} << 32) | ReciprocalSquareRootBits(ps0);
+}
+
+u64 ReciprocalSquareRootPairOfDoubleHelper(u32 ps0_low, u32 ps0_high, u32 ps1)
+{
+  const double ps0 = Common::ApproximateReciprocalSquareRoot(ToDouble(ps0_low, ps0_high));
+  return (u64{ReciprocalSquareRootBits(ps1)} << 32) | std::bit_cast<u32>(static_cast<float>(ps0));
 }
 
 u32 ConvertToSingleHelper(u32 low, u32 high)
@@ -226,9 +246,8 @@ bool JitArm11::CompileArith(UGeckoInstruction inst, FPArith op)
   const u32 fb = inst.FB;
   const u32 fc = inst.FC;
   const u32 fd = inst.FD;
-  const bool multiply_add = op >= FPArith::MAdd;
-  const bool uses_b = op != FPArith::Mul;
-  const bool uses_c = op == FPArith::Mul || multiply_add;
+  const bool uses_b = UsesB(op);
+  const bool uses_c = UsesC(op);
 
   const bool c_is_double = uses_c && IsDoubleOperand(fc);
   if (inst.OPCD == 63 || c_is_double || IsDoubleOperand(fa) || (uses_b && IsDoubleOperand(fb)))
@@ -269,7 +288,7 @@ bool JitArm11::CompileArith(UGeckoInstruction inst, FPArith op)
   const u32 a = SingleReg(fa);
   const u32 b = uses_b ? SingleReg(fb) : 0;
   const u32 c = uses_c ? SingleReg(fc) : 0;
-  const bool in_place = multiply_add && !m_accurate_fmadds;
+  const bool in_place = IsMultiplyAdd(op) && !m_accurate_fmadds;
   const u32 d = in_place ? DestFPRWithCopy(fd, fb, false, {a, c}) : DestFPR(fd);
   EmitSingleArith(op, HalfReg(d, 0), a, b, c, in_place);
   FinishFPR(fd, d, FormOfSingleResult(fd));
@@ -311,22 +330,87 @@ bool JitArm11::LoadPairOperands(std::initializer_list<u32> fprs)
   return true;
 }
 
+// S[sreg] = the result of a paired instruction for one half (of c: this one), computed with
+// doubles. Uses R0, R2, R3 and d0-d2.
+void JitArm11::EmitHalfWithDoubles(FPArith op, u32 sreg, u32 fa, u32 fb, u32 fc, u32 half,
+                                   u32 c_half)
+{
+  const u32 a = EmitReadStateFPR(m_regs, fa, half, 0);
+  const u32 b = UsesB(op) ? EmitReadStateFPR(m_regs, fb, half, 2) : 0;
+  u32 c = 0;
+  if (UsesC(op))
+  {
+    c = EmitReadStateFPR(m_regs, fc, c_half, 1);
+    if (c_half == 0 && IsDoubleOperand(fc))
+    {
+      EmitForce25Bit(1, c);
+      c = 1;
+    }
+  }
+  EmitDoubleArith(op, 0, a, b, c);
+  VCVT_S_from_D(sreg, 0);
+}
+
+// CompilePairedArith if ps0 of an operand is a double, or may be one.
+void JitArm11::CompilePairedArithWithDoubles(FPArith op, u32 fd, u32 fa, u32 fb, u32 fc,
+                                             u32 c_half_0, u32 c_half_1)
+{
+  const bool wants_ps0 = IsFPRLive(LivePS0(fd));
+  const bool wants_ps1 = IsFPRLive(LivePS1(fd));
+  if (wants_ps0)
+  {
+    LoadDouble(fa);
+    if (UsesB(op))
+      LoadDouble(fb);
+  }
+  if (UsesC(op) && ((wants_ps0 && c_half_0 == 0) || (wants_ps1 && c_half_1 == 0)))
+    LoadDouble(fc);
+
+  constexpr u32 RESULT = 0;
+  if (!wants_ps1)
+  {
+    if (wants_ps0)
+    {
+      EmitHalfWithDoubles(op, RESULT, fa, fb, fc, 0, c_half_0);
+      const u32 d = DestFPR(fd);
+      VMOV_S(HalfReg(d, 0), RESULT);
+      FinishFPR(fd, d, FPForm::Single);
+    }
+    return;
+  }
+  // (fd may be one of the operands, and the scratch registers are all needed.)
+  constexpr Reg RESULT_0 = R1;
+  if (wants_ps0)
+  {
+    EmitHalfWithDoubles(op, RESULT, fa, fb, fc, 0, c_half_0);
+    VMOV_S_to_R(RESULT_0, RESULT);
+  }
+  EmitHalfWithDoubles(op, RESULT, fa, fb, fc, 1, c_half_1);
+  const u32 d = DestFPR(fd);
+  if (wants_ps0)
+    VMOV_R_to_S(HalfReg(d, 0), RESULT_0);
+  VMOV_S(HalfReg(d, 1), RESULT);
+  FinishFPR(fd, d, FPForm::Pair);
+}
+
 // Both halves at once: (a.ps0, b.ps0, c's half c_half_0) and (a.ps1, b.ps1, c's half c_half_1).
 bool JitArm11::CompilePairedArith(FPArith op, u32 fd, u32 fa, u32 fb, u32 fc, u32 c_half_0,
                                   u32 c_half_1)
 {
-  const bool multiply_add = op >= FPArith::MAdd;
-  const bool uses_b = op != FPArith::Mul;
-  const bool uses_c = op == FPArith::Mul || multiply_add;
-  const bool in_place = multiply_add && !m_accurate_fmadds;
+  const bool uses_b = UsesB(op);
+  const bool uses_c = UsesC(op);
+  const bool in_place = IsMultiplyAdd(op) && !m_accurate_fmadds;
   const bool wants_ps0 = IsFPRLive(LivePS0(fd));
   const bool wants_ps1 = IsFPRLive(LivePS1(fd));
 
   const bool c_needs_ps1 = (c_half_0 == 1 && wants_ps0) || (c_half_1 == 1 && wants_ps1);
-  if (IsDoubleOperand(fa) || (uses_b && IsDoubleOperand(fb)) || (uses_c && IsDoubleOperand(fc)))
-    return false;
   if (!wants_ps0 && !wants_ps1)
     return true;
+  if (IsDoubleOperand(fa) || (uses_b && IsDoubleOperand(fb)) || (uses_c && IsDoubleOperand(fc)))
+  {
+    CompilePairedArithWithDoubles(op, fd, fa, fb, fc, c_half_0, c_half_1);
+    return true;
+  }
   const auto load = [&](u32 fpr, bool with_ps1) {
     if (with_ps1)
       LoadPair(fpr);
@@ -388,7 +472,24 @@ bool JitArm11::CompilePairedSum(UGeckoInstruction inst)
   const u32 sum_half = inst.SUBOP5 - 10;
   const u32 c_half = 1 - sum_half;
   if (IsDoubleOperand(fa) || IsDoubleOperand(fb) || IsDoubleOperand(fc))
-    return false;
+  {
+    constexpr u32 SUM = 0;
+    constexpr u32 COPY = 1;
+    const u32 copy = ReadSingleToStore(fc, c_half, COPY, ToSingle::Round);
+    if (copy != COPY)
+      VMOV_S(COPY, copy);
+    // (d0 is taken.)
+    LoadDouble(fa);
+    const u32 a = EmitReadStateFPR(m_regs, fa, 0, 2);
+    const u32 b = EmitReadStateFPR(m_regs, fb, 1, 1);
+    VADD_D(1, a, b);
+    VCVT_S_from_D(SUM, 1);
+    const u32 d = DestFPR(fd);
+    VMOV_S(HalfReg(d, sum_half), SUM);
+    VMOV_S(HalfReg(d, c_half), COPY);
+    FinishFPR(fd, d, FPForm::Pair);
+    return true;
+  }
   LoadSingle(fa);
   LoadPair(fb);
   if (c_half == 1)
@@ -490,45 +591,31 @@ void JitArm11::EmitPairOfMoves(u32 fd, u32 fa, u32 a_half, u32 fb, u32 b_half)
   FinishFPR(fd, d, pair ? FPForm::Pair : wants_ps1 ? FPForm::Duplicate : FPForm::Single);
 }
 
-// ps_mr, ps_neg, ps_abs, ps_nabs and the merges.
-bool JitArm11::CompilePairedMove(UGeckoInstruction inst)
+// S registers: fneg, fabs or fnabs, or the same for a half of a pair.
+void JitArm11::EmitSignChange(u32 op, u32 d, u32 source)
+{
+  if (op == 40)  // fneg
+  {
+    VNEG_S(d, source);
+    return;
+  }
+  VABS_S(d, source);
+  if (op == 136)  // fnabs
+    VNEG_S(d, d);
+}
+
+// ps_merge00, ps_merge01, ps_merge10 and ps_merge11: a half of fa and one of fb.
+bool JitArm11::CompilePairedMerge(UGeckoInstruction inst)
 {
   const u32 fa = inst.FA;
   const u32 fb = inst.FB;
   const u32 fd = inst.FD;
   const u32 op = inst.SUBOP10;
-  if (op >= 528)  // ps_merge00, ps_merge01, ps_merge10, ps_merge11
+  const u32 a_half = op >= 592 ? 1 : 0;
+  const u32 b_half = op == 560 || op == 624 ? 1 : 0;
+  const bool a_is_double = IsDoubleOperand(fa);
+  if (!a_is_double && !IsDoubleOperand(fb))
   {
-    const u32 a_half = op >= 592 ? 1 : 0;
-    const u32 b_half = op == 560 || op == 624 ? 1 : 0;
-    const bool a_is_double = IsDoubleOperand(fa);
-    const bool b_is_double = IsDoubleOperand(fb);
-    if ((a_is_double && a_half == 0) || (b_is_double && b_half == 0))
-      return false;
-    if (a_is_double || b_is_double)
-    {
-      // Their ps1 is in PowerPCState, and that is always a single. (fd may be one of the operands.)
-      constexpr u32 SCRATCH = 0;
-      const auto load_half = [this](u32 half, u32 fpr, u32 fpr_half, bool is_double) {
-        const u32 dest = HalfReg(SCRATCH, half);
-        if (is_double)
-        {
-          VLDR_S(dest, PPC_REG, SingleOffset(fpr, 1));
-          return;
-        }
-        if (fpr_half == 1)
-          LoadPair(fpr);
-        else
-          LoadSingle(fpr);
-        VMOV_S(dest, SingleReg(fpr, fpr_half));
-      };
-      load_half(0, fa, a_half, a_is_double);
-      load_half(1, fb, b_half, b_is_double);
-      const u32 d = DestFPR(fd);
-      VMOV_D(d, SCRATCH);
-      FinishFPR(fd, d, FPForm::Pair);
-      return true;
-    }
     // (One operand may be used with both halves.)
     if (a_half == 1 || (fa == fb && b_half == 1))
       LoadPair(fa);
@@ -542,39 +629,72 @@ bool JitArm11::CompilePairedMove(UGeckoInstruction inst)
     return true;
   }
 
+  // Only ps0 can be a double, and stay one. (fd may be one of the operands.)
+  constexpr u32 SCRATCH = 0;
+  const auto copy_half = [this](u32 half, u32 fpr, u32 fpr_half) {
+    const u32 dest = HalfReg(SCRATCH, half);
+    if (const u32 source = ReadSingleToStore(fpr, fpr_half, dest, ToSingle::Round); source != dest)
+      VMOV_S(dest, source);
+  };
+  copy_half(1, fb, b_half);
+  if (a_half == 1 || !a_is_double)
+  {
+    copy_half(0, fa, a_half);
+    const u32 d = DestFPR(fd);
+    VMOV_D(d, SCRATCH);
+    FinishFPR(fd, d, FPForm::Pair);
+    return true;
+  }
+  LoadDouble(fa);
+  FinishFPR(fd, DestFPRWithCopy(fd, fa, false, {}), FPForm::Double);
+  if (IsFPRLive(LivePS1(fd)))
+    VSTR_S(HalfReg(SCRATCH, 1), PPC_REG, SingleOffset(fd, 1));
+  return true;
+}
+
+// ps_mr, ps_neg, ps_abs and ps_nabs.
+bool JitArm11::CompilePairedMove(UGeckoInstruction inst)
+{
+  const u32 fb = inst.FB;
+  const u32 fd = inst.FD;
+  const u32 op = inst.SUBOP10;
   if (op == 72 && fd == fb)
     return true;
-  if (!LoadPairOperands({fb}))
-    return false;
-  if (op == 72)  // ps_mr
+  if (IsDoubleOperand(fb))
+  {
+    // First ps0, like fmr and the others. Then ps1, which PowerPCState has.
+    CompileFloatMove(inst);
+    if (!IsFPRLive(LivePS1(fd)))
+      return true;
+    constexpr u32 SCRATCH = 0;
+    VLDR_S(SCRATCH, PPC_REG, SingleOffset(fb, 1));
+    if (op != 72)
+      EmitSignChange(op, SCRATCH, SCRATCH);
+    VSTR_S(SCRATCH, PPC_REG, SingleOffset(fd, 1));
+    return true;
+  }
+
+  LoadPair(fb);
+  if (op == 72)
   {
     EmitPairOfMoves(fd, fb, 0, fb, 1);
     return true;
   }
-
   const u32 b0 = SingleReg(fb, 0);
   const u32 b1 = SingleReg(fb, 1);
   bool ps1_first = false;
   const u32 d = DestForHalves(fd, {b0}, {b1}, &ps1_first);
-  const auto compute = [&](u32 half, u32 b) {
-    const u32 dest = HalfReg(d, half);
-    if (op == 40)  // ps_neg
-    {
-      VNEG_S(dest, b);
-      return;
-    }
-    VABS_S(dest, b);
-    if (op == 136)  // ps_nabs
-      VNEG_S(dest, dest);
-  };
   if (b0 == b1)
   {
-    compute(0, b0);
+    EmitSignChange(op, HalfReg(d, 0), b0);
     FinishFPR(fd, d, FPForm::Duplicate);
     return true;
   }
-  compute(ps1_first ? 1 : 0, ps1_first ? b1 : b0);
-  compute(ps1_first ? 0 : 1, ps1_first ? b0 : b1);
+  if (ps1_first)
+    EmitSignChange(op, HalfReg(d, 1), b1);
+  EmitSignChange(op, HalfReg(d, 0), b0);
+  if (!ps1_first)
+    EmitSignChange(op, HalfReg(d, 1), b1);
   FinishFPR(fd, d, FPForm::Pair);
   return true;
 }
@@ -636,7 +756,11 @@ bool JitArm11::CompileFloatMove(UGeckoInstruction inst)
     return true;
   }
   const u32 d = DestFPR(fd);
-  if (is_double)
+  if (!is_double)
+  {
+    EmitSignChange(op, HalfReg(d, 0), SingleReg(fb));
+  }
+  else
   {
     const u32 b = static_cast<u32>(m_regs.fpr_host[fb]);
     if (op == 40)  // fneg
@@ -645,17 +769,6 @@ bool JitArm11::CompileFloatMove(UGeckoInstruction inst)
       VABS_D(d, b);
     if (op == 136)  // fnabs
       VNEG_D(d, d);
-  }
-  else
-  {
-    const u32 b = SingleReg(fb);
-    const u32 dest = HalfReg(d, 0);
-    if (op == 40)
-      VNEG_S(dest, b);
-    else
-      VABS_S(dest, b);
-    if (op == 136)
-      VNEG_S(dest, dest);
   }
   FinishFPR(fd, d, form);
   return true;
@@ -721,11 +834,28 @@ bool JitArm11::CompilePairedSelect(UGeckoInstruction inst)
   const u32 fa = inst.FA;
   const u32 fb = inst.FB;
   const u32 fc = inst.FC;
+  const u32 fd = inst.FD;
   if (!LoadPairOperands({fa, fb, fc}))
-    return false;
+  {
+    // First ps0, like fsel. Then ps1: if fd is one of the operands, PowerPCState has its old one.
+    CompileFloatSelect(inst);
+    if (!IsFPRLive(LivePS1(fd)))
+      return true;
+    constexpr u32 RESULT = 1;
+    VCMPZ_S(ReadSingleToStore(fa, 1, 0, ToSingle::Round));
+    const u32 b = ReadSingleToStore(fb, 1, RESULT, ToSingle::Round);
+    const u32 c = ReadSingleToStore(fc, 1, 2, ToSingle::Round);
+    VMRS_APSR();
+    if (b != RESULT)
+      VMOV_S(RESULT, b);
+    VMOV_S(RESULT, c, CC_GE);
+    VSTR_S(RESULT, PPC_REG, SingleOffset(fd, 1));
+    return true;
+  }
+
   const std::array<u32, 2> a = {SingleReg(fa, 0), SingleReg(fa, 1)};
   const std::array<u32, 2> c = {SingleReg(fc, 0), SingleReg(fc, 1)};
-  const u32 d = DestFPRWithCopy(inst.FD, fb, true, {a[0], a[1], c[0], c[1]});
+  const u32 d = DestFPRWithCopy(fd, fb, true, {a[0], a[1], c[0], c[1]});
   for (u32 half = 0; half < 2; ++half)
   {
     if (half == 0 || a[0] != a[1])
@@ -735,7 +865,7 @@ bool JitArm11::CompilePairedSelect(UGeckoInstruction inst)
     }
     VMOV_S(HalfReg(d, half), c[half], CC_GE);
   }
-  FinishFPR(inst.FD, d, FPForm::Pair);
+  FinishFPR(fd, d, FPForm::Pair);
   return true;
 }
 
@@ -863,10 +993,18 @@ bool JitArm11::CompileEstimate(UGeckoInstruction inst)
   const bool square_root = inst.SUBOP5 == 26;
 
   const void* function;
-  if (paired)
+  if (paired && IsDoubleOperand(fb))
   {
-    if (!LoadPairOperands({fb}))
-      return false;
+    LoadDouble(fb);
+    VMOV_D_to_RR(R0, R1, static_cast<u32>(m_regs.fpr_host[fb]));
+    LDR(R2, PPC_REG, SingleOffset(fb, 1));
+    function = square_root ?
+                   reinterpret_cast<const void*>(&ReciprocalSquareRootPairOfDoubleHelper) :
+                   reinterpret_cast<const void*>(&ReciprocalPairOfDoubleHelper);
+  }
+  else if (paired)
+  {
+    LoadPair(fb);
     if (GetForm(fb) == FPForm::Pair)
     {
       VMOV_D_to_RR(R1, R0, static_cast<u32>(m_regs.fpr_host[fb]));
@@ -886,10 +1024,14 @@ bool JitArm11::CompileEstimate(UGeckoInstruction inst)
     KeepPS1(fd);
     function = reinterpret_cast<const void*>(&ReciprocalSquareRootHelper);
   }
+  else if (IsDoubleOperand(fb))
+  {
+    LoadDouble(fb);
+    VMOV_D_to_RR(R0, R1, static_cast<u32>(m_regs.fpr_host[fb]));
+    function = reinterpret_cast<const void*>(&ReciprocalOfDoubleHelper);
+  }
   else
   {
-    if (IsDoubleOperand(fb))
-      return false;
     LoadSingle(fb);
     VMOV_S_to_R(R0, SingleReg(fb));
     function = reinterpret_cast<const void*>(&ReciprocalHelper);
@@ -976,11 +1118,6 @@ bool JitArm11::CompilePaired(UGeckoInstruction inst)
   if (bJITPairedOff || inst.Rc)
     return false;
 
-  // Operands that come from other blocks.
-  const u64 operands = m_info->effects.in.fprs;
-  m_paired_fprs |= static_cast<u32>(operands | (operands >> 32)) & ~m_regs.fpr_dirty &
-                   ~(m_regs.fpr_single | m_regs.fpr_double | m_regs.fpr_unknown);
-
   switch (inst.SUBOP10)
   {
   case 0:   // ps_cmpu0
@@ -992,11 +1129,12 @@ bool JitArm11::CompilePaired(UGeckoInstruction inst)
   case 72:   // ps_mr
   case 136:  // ps_nabs
   case 264:  // ps_abs
+    return CompilePairedMove(inst);
   case 528:  // ps_merge00
   case 560:  // ps_merge01
   case 592:  // ps_merge10
   case 624:  // ps_merge11
-    return CompilePairedMove(inst);
+    return CompilePairedMerge(inst);
   }
 
   if (inst.SUBOP5 == 23)

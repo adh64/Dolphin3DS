@@ -282,6 +282,13 @@ std::vector<JitBase::MemoryStats> JitInterface::GetMemoryStats() const
   return {};
 }
 
+std::string JitInterface::DescribeLastSteps() const
+{
+  if (m_jit)
+    return m_jit->DescribeLastSteps();
+  return {};
+}
+
 std::size_t JitInterface::DisassembleNearCode(const JitBlock& block, std::ostream& stream) const
 {
   if (m_jit)

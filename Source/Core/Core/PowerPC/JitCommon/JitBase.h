@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <iosfwd>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -222,6 +223,9 @@ public:
   // Memory region name, free size, and fragmentation ratio
   using MemoryStats = std::pair<std::string_view, std::pair<std::size_t, double>>;
   virtual std::vector<MemoryStats> GetMemoryStats() const = 0;
+
+  // What generated code did last, as far as that's known.
+  virtual std::string DescribeLastSteps() const { return {}; }
 
   virtual std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const = 0;
   virtual std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const = 0;

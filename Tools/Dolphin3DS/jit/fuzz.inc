@@ -56,10 +56,18 @@ struct Gen
   std::vector<u32> code;
   std::set<size_t> needed;                    // instructions that the program is wrong without
   std::vector<std::pair<size_t, u32>> calls;  // bl to function n
-  std::vector<std::vector<u32>> functions;
+  struct Function
+  {
+    std::vector<u32> code;
+    std::set<size_t> needed;
+    std::vector<std::pair<size_t, u32>> calls;
+  };
+  std::vector<Function> functions;
   int loop_depth = 0;
   std::vector<std::vector<size_t>> breaks;  // branches to the end of each loop we're in
   bool in_function = false;
+  u32 callees = 3;     // the functions that the code may call: those before this one
+  u32 frame = 0;       // the size of the current function's stack frame
   u32 odd_offset = 0;  // of r17
   bool abi =
       getenv("ABI") &&
@@ -69,6 +77,8 @@ struct Gen
   u32 system =
       getenv("SYSTEM") ? atoi(getenv("SYSTEM")) : 0;  // the same: groups of system instructions
   u32 arrays = getenv("ARRAYS") ? atoi(getenv("ARRAYS")) : 0;  // the same: accesses to arrays
+  u32 frames =
+      getenv("FRAMES") ? atoi(getenv("FRAMES")) : 0;  // percent of the functions: with stack frames
   u32 reserved = 0;  // registers that only the group of instructions being made changes
 
   Gen(Rng& rng) : r(rng) {}
@@ -88,7 +98,9 @@ struct Gen
   u32 IntPointer()
   {
     static constexpr u32 a[] = {1, 13, 14, 16, 16, 19, 17};
-    return r.Pick(a);
+    const u32 p = r.Pick(a);
+    // Functions leave the frames of others alone (see LocalVariable).
+    return p == 1 && in_function && frames != 0 ? 13 : p;
   }
   u32 FpPointer()
   {
@@ -248,8 +260,19 @@ struct Gen
     }
   }
 
+  void LocalVariable()
+  {
+    const s32 offset = 8 + r.U((frame - 8) / 4) * 4;
+    E(r.P(50) ? D(36, Src(), 1, offset) : D(32, Free(), 1, offset));
+  }
+
   void IntegerMemory()
   {
+    if (frame != 0 && r.P(20))
+    {
+      LocalVariable();
+      return;
+    }
     const u32 p = IntPointer(), d = Free(), s = Src();
     const bool move = Moves(p) && r.P(35);
     if (r.P(25))
@@ -1403,9 +1426,9 @@ struct Gen
           breaks.back().push_back(at);
         }
       }
-      else if (what < 16 && !in_function && loop_depth < 2)
+      else if (what < 16 && (!in_function || (frame != 0 && callees != 0)) && loop_depth < 2)
       {
-        calls.push_back({code.size(), r.U(3)});
+        calls.push_back({code.size(), r.U(callees)});
         E(0);
         if (abi)
           DefineUndefined();
@@ -1421,19 +1444,31 @@ struct Gen
         Special();
       else
       {
-        const u32 kind = r.U(100);
-        if (fp_only ? kind < 10 : int_only ? kind < 65 : kind < 35)
-          Integer();
-        else if (fp_only ? kind < 14 : int_only ? kind < 100 : kind < 52)
-          IntegerMemory();
-        else if (kind < 66)
-          FloatMemory();
-        else if (kind < 80)
-          Quantized();
-        else
-          Float();
+        AnyKind();
       }
     }
+  }
+
+  // One or a few instructions without branches.
+  void AnyKind()
+  {
+    const u32 kind = r.U(100);
+    if (fp_only ? kind < 10 : int_only ? kind < 65 : kind < 35)
+      Integer();
+    else if (fp_only ? kind < 14 : int_only ? kind < 100 : kind < 52)
+      IntegerMemory();
+    else if (kind < 66)
+      FloatMemory();
+    else if (kind < 80)
+      Quantized();
+    else
+      Float();
+  }
+
+  void Needed(u32 x)
+  {
+    needed.insert(code.size());
+    E(x);
   }
 
   // After a call: new values for everything a function may have left anything in, except for CTR,
@@ -1457,6 +1492,8 @@ struct Gen
     for (const u32 cr : {0, 5, 6, 7})
       add(D(11, cr << 2, r.Pick(KEPT), r.U(64) - 32), X(31, 4, 4, 0, 202));  // cmpwi; addze r4, r4
     add(D(12, 22, r.Pick(KEPT), r.U(1) - 1), X(31, 4, 4, 0, 202));           // addic
+    if (!in_function)
+      add(Spr(467, r.Pick(KEPT), 8), Spr(339, 4, 8));  // mtlr; mflr r4
     for (u32 f = 0; f < 14; ++f)
       if (f != 1)
         add(X(4, f, 0, r.Pick(KEPT_FPRS), 72), X(4, 21, 0, f, 72));  // ps_mr
@@ -1464,35 +1501,81 @@ struct Gen
     for (const auto& part : parts)
     {
       for (const u32 x : part)
-      {
-        needed.insert(code.size());
-        E(x);
-      }
+        Needed(x);
     }
+  }
+
+  // Like compiled functions: the return address goes into the caller's frame, and comes back from
+  // there at the end. Compilers put other instructions in between, in any order that works.
+  void FrameStart()
+  {
+    frame = 16 + r.U(6) * 8;
+    const bool stores_first = r.P(50);
+    Needed(Spr(339, 0, 8));  // mflr
+    if (stores_first)
+      Needed(D(36, 0, 1, 4));
+    Needed(D(37, 1, 1, 0 - frame));  // stwu
+    if (!stores_first)
+      Needed(D(36, 0, 1, frame + 4));
+  }
+  void FrameEnd()
+  {
+    const auto others = [&] {
+      for (u32 n = r.U(3); n > 0; --n)
+      {
+        // r16 sometimes leads out of the RAM, and then the block is left there.
+        if (r.P(30))
+          E(D(r.P(50) ? 32 : 36, Free(), 16, Disp(16, 4)));
+        else
+          AnyKind();
+      }
+    };
+    Needed(D(32, 0, 1, frame + 4));
+    reserved |= 1;  // r0
+    others();
+    const bool frees_first = r.P(50);
+    if (frees_first)
+      Needed(D(14, 1, 1, std::exchange(frame, 0)));
+    others();
+    Needed(Spr(467, 0, 8));  // mtlr
+    reserved &= ~1;
+    others();
+    if (!frees_first)
+      Needed(D(14, 1, 1, std::exchange(frame, 0)));
   }
 
   void Program(u32 size)
   {
-    for (u32 i = 0; i < 3; ++i)
+    for (callees = 0; callees < 3; ++callees)
     {
       in_function = true;
       loop_depth = 1;  // functions are called from loops: they leave CTR alone
+      const bool has_frame = frames != 0 && r.P(frames);
+      if (has_frame)
+        FrameStart();
       Items(r.R(1, 6), 2);
+      if (has_frame)
+        FrameEnd();
       if (r.P(20))
         E(19u << 26 | (r.P(50) ? 12 : 4) << 21 | r.U(32) << 16 | 16 << 1);  // bclr
       E(0x4E800020);
-      functions.push_back(std::move(code));
-      code.clear();
+      functions.push_back(
+          {std::exchange(code, {}), std::exchange(needed, {}), std::exchange(calls, {})});
     }
     in_function = false;
     loop_depth = 0;
     Items(size, 0);
     E(18u << 26 | 0xFFFFFF);  // the end
     std::vector<size_t> starts;
-    for (auto& f : functions)
+    for (const Function& f : functions)
     {
-      starts.push_back(code.size());
-      code.insert(code.end(), f.begin(), f.end());
+      const size_t start = code.size();
+      starts.push_back(start);
+      code.insert(code.end(), f.code.begin(), f.code.end());
+      for (const size_t at : f.needed)
+        needed.insert(start + at);
+      for (const auto& [at, n] : f.calls)
+        calls.push_back({start + at, n});
     }
     for (auto [at, n] : calls)
       code[at] = 18u << 26 | ((starts[n] - at) * 4 & 0x03FFFFFC) | 1;
@@ -1718,6 +1801,10 @@ static std::string CompareWindow(const std::vector<u8>& a, const std::vector<u8>
     if ((x ^ y) == 0x00400000 && IsNaNWord(x))
       continue;
     if ((x ^ y) == 0x00080000 && (x & 0x7FF00000) == 0x7FF00000)
+      continue;
+    // stfd of a NaN that an instruction for singles has read
+    if (i >= 4 && IsSameNaN(u64{Common::swap32(&a[i - 4])} << 32 | x,
+                            u64{Common::swap32(&b[i - 4])} << 32 | y))
       continue;
     // psq_st of a subnormal single stores 0, but the JIT copies it.
     if ((x & 0x7FFFFFFF) == 0 && (y & 0x7F800000) == 0 && ((x ^ y) >> 31) == 0)
