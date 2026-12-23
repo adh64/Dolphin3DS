@@ -218,10 +218,27 @@ bool JitArm11::CheckCall(CallKind kind, u32 return_address, u32 function, bool t
   const bool is_part = stack_pointer < m_context.outer_draw_call;
   if (kind == CallKind::Skippable && !is_part)
     m_context.outer_draw_call = stack_pointer;
-  // The handlers of interrupts use the stack of the function that they have interrupted.
-  else if (kind == CallKind::Other && is_part && through_pointer && m_ppc_state.msr.EE)
+  else if (kind == CallKind::Other && is_part && through_pointer && !IsInInterruptHandler())
     DoubtCallers(return_address, function);
   return false;
+}
+
+u32 JitArm11::ReadRam(u32 address) const
+{
+  const u32 host_address = HostAddress(address);
+  return host_address != 0 ? Common::swap32(reinterpret_cast<const u8*>(host_address)) : 0;
+}
+
+// Handlers use the stack of the function that they have interrupted. Some of them switch interrupts
+// on again, those for sound for example. But in Nintendo's operating system, a handler has its own
+// place for the registers of the CPU then, instead of the thread's, which is in the thread's
+// structure.
+bool JitArm11::IsInInterruptHandler() const
+{
+  constexpr u32 OS_CURRENT_CONTEXT = 0x800000D4;
+  constexpr u32 OS_CURRENT_THREAD = 0x800000E4;
+  const u32 thread = ReadRam(OS_CURRENT_THREAD);
+  return m_ppc_state.msr.EE == 0 || (thread != 0 && ReadRam(OS_CURRENT_CONTEXT) != thread);
 }
 
 // Nobody knows this function, which the game has called from the instruction before
@@ -229,10 +246,6 @@ bool JitArm11::CheckCall(CallKind kind, u32 return_address, u32 function, bool t
 void JitArm11::DoubtCallers(u32 return_address, u32 function)
 {
   constexpr u32 MAX_CALLERS = 100;
-  const auto read = [this](u32 address) {
-    const u32 host_address = HostAddress(address);
-    return host_address != 0 ? Common::swap32(reinterpret_cast<const u8*>(host_address)) : 0;
-  };
   bool matters = false;
   u32 frame = m_ppc_state.gpr[STACK_POINTER];
   u32 address = return_address - sizeof(UGeckoInstruction);
@@ -241,10 +254,10 @@ void JitArm11::DoubtCallers(u32 return_address, u32 function)
     // Each function's part of the stack begins with the address of its caller's, and that's where
     // the function has left its return address.
     const u32 last_frame = frame;
-    frame = read(last_frame);
+    frame = ReadRam(last_frame);
     if (frame <= last_frame)
       break;
-    return_address = read(frame + sizeof(u32));
+    return_address = ReadRam(frame + sizeof(u32));
     matters |= m_skipper.DoubtFunction(return_address, address, function);
     address = return_address - sizeof(UGeckoInstruction);
   }

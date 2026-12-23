@@ -242,10 +242,26 @@ static u32 MakeSound(void* argument)
   return 0;
 }
 
+// Some libraries for sound switch interrupts on again while they handle one, and call functions
+// through pointers. That often happens in the middle of a function that draws, but it doesn't have
+// to do with it. This begins so late that nothing about it is known.
+static u32 num_streamed;
+NOINLINE void StreamSound(void)
+{
+  ++num_streamed;
+}
+static void (*volatile stream_sound)(void) = StreamSound;
+
 static BOOL OnInterrupt(void)
 {
   if (interrupts % 4 == 0)
     WakeupThread(&retrace);
+  if (scene == NUM_SCENES - 1 && frame > FRAMES / 2)
+  {
+    OSEnableInterrupts();
+    stream_sound();
+    OSDisableInterrupts();
+  }
   return 0;
 }
 

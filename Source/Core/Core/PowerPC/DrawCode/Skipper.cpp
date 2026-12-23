@@ -418,10 +418,12 @@ bool Skipper::Load()
   if (!file || !file.ReadArray(&header, 1))
     return false;
   std::vector<u8> data(file.GetSize() - sizeof(header));
-  if (!file.ReadBytes(data.data(), data.size()) || !m_knowledge.Load(data))
+  if (!file.ReadBytes(data.data(), data.size()))
     return false;
   m_is_on = header.is_on != 0;
-  m_ratio_after = header.ratio;
+  // If the file comes from an older version, it learns everything again.
+  if (m_knowledge.Load(data))
+    m_ratio_after = header.ratio;
   s_state = m_is_on ? State::On : State::Off;
   StartToMeasure();
   WriteLog(fmt::format("Boost: {}, {} functions and {} calls are known", m_is_on ? "on" : "off",

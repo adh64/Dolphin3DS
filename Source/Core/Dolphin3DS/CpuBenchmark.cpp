@@ -206,6 +206,22 @@ CpuBenchmark_\name:
   .endr
   END
 
+  @ Loads of what was stored this many instructions before.
+  .macro LOAD_STORED name, distance
+  BENCHMARK \name
+  .rept 16
+  str r3, [r1]
+  .rept \distance
+  add r4, r4, #1
+  .endr
+  ldr r3, [r1]
+  .endr
+  END
+  .endm
+  LOAD_STORED load_stored, 0
+  LOAD_STORED load_stored_4, 4
+  LOAD_STORED load_stored_16, 16
+
   @ ---- Branches ----
 
   @ (Within a round, the flags are those of the subs at its end: not zero.)
@@ -231,6 +247,26 @@ CpuBenchmark_\name:
   .endr
 3:
   END
+
+  @ In the code of the JIT, there are other instructions between the jumps. The next ones are at the
+  @ start of a line then.
+  .macro JUMP_AFTER_ADD name, count, jump
+  BENCHMARK \name
+  .align 5
+  .rept \count
+  .rept 6
+  add r3, r3, #1
+  .endr
+  \jump 2f
+  nop
+2:
+  .endr
+  END
+  .endm
+  JUMP_AFTER_ADD add_jump, 64, b
+  JUMP_AFTER_ADD add_jump_many, 256, b
+  JUMP_AFTER_ADD add_jump_if, 256, bne
+  JUMP_AFTER_ADD add_no_jump, 256, beq
 
   @ Random directions: a jump over an instruction, half of the time.
   BENCHMARK jump_random
@@ -499,11 +535,18 @@ CTR_BENCHMARK(load_eight)
 CTR_BENCHMARK(store)
 CTR_BENCHMARK(store_two)
 CTR_BENCHMARK(store_eight)
+CTR_BENCHMARK(load_stored)
+CTR_BENCHMARK(load_stored_4)
+CTR_BENCHMARK(load_stored_16)
 CTR_BENCHMARK(jump)
 CTR_BENCHMARK(jump_many)
 CTR_BENCHMARK(no_jump)
 CTR_BENCHMARK(jump_random)
 CTR_BENCHMARK(no_jump_random)
+CTR_BENCHMARK(add_jump)
+CTR_BENCHMARK(add_jump_many)
+CTR_BENCHMARK(add_jump_if)
+CTR_BENCHMARK(add_no_jump)
 CTR_BENCHMARK(call)
 CTR_BENCHMARK(call_push)
 CTR_BENCHMARK(jump_register)
@@ -840,19 +883,35 @@ void LogMeasurements()
       {"mrs+msr", CpuBenchmark_flags, 16},
   };
   static constexpr Test LOADS[] = {
-      {"ldr", CpuBenchmark_load, 64},          {"shifted", CpuBenchmark_load_shifted, 64},
-      {"ldrh", CpuBenchmark_load_half, 64},    {"unaligned", CpuBenchmark_load_unaligned, 32},
-      {"split", CpuBenchmark_load_split, 32},  {"ldr+add", CpuBenchmark_load_use, 32},
-      {"ldrd", CpuBenchmark_load_two, 32},     {"ldm 8", CpuBenchmark_load_eight, 16},
-      {"str", CpuBenchmark_store, 64},         {"strd", CpuBenchmark_store_two, 32},
+      {"ldr", CpuBenchmark_load, 64},
+      {"shifted", CpuBenchmark_load_shifted, 64},
+      {"ldrh", CpuBenchmark_load_half, 64},
+      {"unaligned", CpuBenchmark_load_unaligned, 32},
+      {"split", CpuBenchmark_load_split, 32},
+      {"ldr+add", CpuBenchmark_load_use, 32},
+      {"ldrd", CpuBenchmark_load_two, 32},
+      {"ldm 8", CpuBenchmark_load_eight, 16},
+      {"str", CpuBenchmark_store, 64},
+      {"strd", CpuBenchmark_store_two, 32},
       {"stm 8", CpuBenchmark_store_eight, 16},
+      {"str+ldr", CpuBenchmark_load_stored, 16},
+      {"with 4 add", CpuBenchmark_load_stored_4, 16},
+      {"with 16 add", CpuBenchmark_load_stored_16, 16},
   };
   static constexpr Test BRANCHES[] = {
-      {"64 taken", CpuBenchmark_jump, 64},           {"512 taken", CpuBenchmark_jump_many, 512},
-      {"not taken", CpuBenchmark_no_jump, 64},       {"random", CpuBenchmark_jump_random, 32},
-      {"without", CpuBenchmark_no_jump_random, 32},  {"call+return", CpuBenchmark_call, 32},
-      {"with push+pop", CpuBenchmark_call_push, 32}, {"add+bx", CpuBenchmark_jump_register, 32},
+      {"64 taken", CpuBenchmark_jump, 64},
+      {"512 taken", CpuBenchmark_jump_many, 512},
+      {"not taken", CpuBenchmark_no_jump, 64},
+      {"random", CpuBenchmark_jump_random, 32},
+      {"without", CpuBenchmark_no_jump_random, 32},
+      {"call+return", CpuBenchmark_call, 32},
+      {"with push+pop", CpuBenchmark_call_push, 32},
+      {"add+bx", CpuBenchmark_jump_register, 32},
       {"ldr pc", CpuBenchmark_jump_loaded, 32},
+      {"64 b after 6 add", CpuBenchmark_add_jump, 64},
+      {"256 b", CpuBenchmark_add_jump_many, 256},
+      {"256 bne", CpuBenchmark_add_jump_if, 256},
+      {"256 not taken", CpuBenchmark_add_no_jump, 256},
   };
   static constexpr Test FLOATS[] = {
       {"add", CpuBenchmark_float_add, 32},

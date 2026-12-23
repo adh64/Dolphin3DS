@@ -286,6 +286,7 @@ bool JitArm11::Init()
   m_interprets_first_runs = !m_is_compatible && !IsDebuggingEnabled();
   m_hot_blocks.clear();
   m_hot_candidates = {};
+  m_slices_since_halved = 0;
   m_watches_left.clear();
   m_branch_history.Clear();
   m_step_count = 0;
@@ -501,6 +502,22 @@ void JitArm11::GenerateAsmRoutines()
   B(m_exit_to_r0);
 
   JitArm11Memory::FlushCode(m_enter_code, GetCodePtr());
+
+  // Guest registers are in PowerPCState by then.
+  constexpr u32 STATE = (1U << PPC_REG) | (1U << DOWNCOUNT_REG);
+  constexpr u32 ADDRESS = 1U << R0;
+  constexpr u32 RETURN_TAG = 1U << R1;
+  m_scheduler.SetWaysOut(std::array<Scheduler::WayOut, 9>{{
+      {m_dispatcher, STATE},
+      {m_dispatch_r0, STATE | ADDRESS},
+      {m_dispatch_npc, STATE},
+      {m_dispatch_indirect, STATE | ADDRESS},
+      {m_dispatch_call, STATE | ADDRESS | RETURN_TAG},
+      {m_dispatch_return, STATE | ADDRESS},
+      {m_exit_to_r0, STATE | ADDRESS},
+      {m_dispatcher_exit, STATE},
+      {m_speculation_failed, STATE},
+  }});
 }
 
 // Everything generated code assumes about the state of the machine.
@@ -1020,13 +1037,15 @@ void JitArm11::ScheduleMainPath(const JitBlock& b)
   const auto get_index = [&b](const u8* code) {
     return static_cast<u32>(code - b.checked_entry) / static_cast<u32>(sizeof(u32));
   };
-  // The exits for data aborts rely on what has happened before the access and what hasn't.
-  m_fixed_instructions.clear();
+  m_scheduled_accesses.clear();
   for (const AccessExit& access_exit : m_access_exits)
-    m_fixed_instructions.push_back(get_index(access_exit.access));
+    m_scheduled_accesses.push_back({get_index(access_exit.access), get_index(access_exit.exit)});
 
   m_scheduler.Run({reinterpret_cast<u32*>(b.checked_entry), get_index(GetCodePtr())},
-                  get_index(b.far_begin), m_fixed_instructions);
+                  get_index(b.far_begin), m_scheduled_accesses);
+
+  for (size_t i = 0; i < m_access_exits.size(); ++i)
+    m_access_exits[i].access = b.checked_entry + m_scheduled_accesses[i].access * sizeof(u32);
 }
 
 // --- Block linking ---

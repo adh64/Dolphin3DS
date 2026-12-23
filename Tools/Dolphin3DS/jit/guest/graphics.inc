@@ -157,7 +157,7 @@ NOINLINE void CallDisplayList(const void* list, u32 size)
   if (state->dirty)
     SendFormats();
   PIPE.u8 = 0x40;
-  PIPE.u32 = (u32)list & 0x3FFFFFFF;
+  PIPE.u32 = (u32)list;  // (The GPU doesn't mind that this isn't a physical address.)
   PIPE.u32 = size;
 }
 NOINLINE void UseFormat(enum Format format)
@@ -212,6 +212,30 @@ NOINLINE void Multiply(const Matrix* a, const Matrix* b, Matrix* result)
     }
   }
   *result = r;
+}
+
+// This is the usual way to do it with pairs of floats. A sum only goes into one half of f4, and the
+// other half is always what it was before. So this reads something that another function has left
+// there, without using it. (4: arithmetic, with 10: ps_sum0, 25: ps_mul, 29: ps_madd)
+#define PAIR_OP(d, a, c, b, op)                                                                    \
+  ".long 4 << 26 | " #d " << 21 | " #a " << 16 | " #b " << 11 | " #c " << 6 | " #op " << 1\n"
+#define MULTIPLY_ROW(offset, result_offset)                                                        \
+  PAIR(56, 2, offset, 3)                                                                           \
+  PAIR(56, 3, offset + 8, 3)                                                                       \
+  PAIR_OP(2, 2, 0, 0, 25)                                                                          \
+  PAIR_OP(2, 3, 1, 2, 29)                                                                          \
+  PAIR_OP(4, 2, 4, 2, 10)                                                                          \
+  PAIR(60, 4, result_offset | 0x8000, 5)
+NOINLINE void MultiplyPosition(const Matrix* m, const float* position, float* result)
+{
+  register const Matrix* matrix_register __asm__("r3") = m;
+  register const float* position_register __asm__("r4") = position;
+  register float* result_register __asm__("r5") = result;
+  __asm__ volatile(PAIR(56, 0, 0, 4) PAIR(56, 1, 8 | 0x8000, 4) MULTIPLY_ROW(0, 0)
+                       MULTIPLY_ROW(16, 4) MULTIPLY_ROW(32, 8)
+                   :
+                   : "r"(matrix_register), "r"(position_register), "r"(result_register)
+                   : "memory", "fr0", "fr1", "fr2", "fr3", "fr4");
 }
 
 // The matrix stack belongs to the functions that draw.

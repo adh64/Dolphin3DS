@@ -219,6 +219,48 @@ NOINLINE void DrawSky(void)
     PIPE.u32 = 0x4080FF00 + i;
   }
 }
+// The level consists of many of these. All that they need is in a list, too.
+static u8 wall_list[0x100] __attribute__((aligned(32)));
+static u32 wall_size;
+static void CreateWall(void)
+{
+  u8* p = wall_list;
+  *p++ = QUADS | TEXTURED;
+  *p++ = 0;
+  *p++ = 20;
+  for (int i = 0; i < 20; ++i)
+  {
+    const s16 vertex[5] = {(i & 1) * 512, (i >> 1 & 1) * 512, (i >> 2) * 64, i * 16, 0};
+    memcpy(p, vertex, sizeof vertex);
+    p += sizeof vertex;
+  }
+  while ((p - wall_list) & 31)
+    *p++ = 0;
+  wall_size = p - wall_list;
+}
+NOINLINE void DrawWall(const Matrix* m)
+{
+  LoadMatrix(m, 0);
+  CallDisplayList(wall_list, wall_size);
+}
+NOINLINE void DrawLevel(void)
+{
+  UseFormat(TEXTURED);
+  for (int i = 0; i < 32; ++i)
+  {
+    const float position[3] = {(i - 16) * 8.0f, 0.0f, (i & 3) * -16.0f};
+    float seen[3];
+    PushMatrix();
+    Translate(ToFloat(-camera.x), ToFloat(-camera.y), ToFloat(-camera.z));
+    MultiplyPosition(top_matrix, position, seen);
+    if (seen[0] > -100.0f && seen[0] < 100.0f)
+    {
+      Translate(position[0], position[1], position[2]);
+      DrawWall(top_matrix);
+    }
+    PopMatrix();
+  }
+}
 NOINLINE void DrawSphere(const Matrix* m, u32 color, u32 rings)
 {
   LoadMatrix(m, 0);
@@ -384,8 +426,11 @@ NOINLINE void KeepScoreBar(void)
 // The game wants to know later where the object is on the screen.
 NOINLINE void KeepMarker(Object* o)
 {
+  const float height[3] = {0.0f, ToFloat(o->position.y - camera.y), 0.0f};
+  float seen[3];
+  MultiplyPosition(matrix_stack, height, seen);
   o->screen_x = (o->position.x - camera.x) / 16;
-  o->screen_y = (o->position.y - camera.y) / 16;
+  o->screen_y = (s32)seen[1];
   UseFormat(COLORED);
   Begin(QUADS, COLORED, 16);
   for (int i = 0; i < 16; ++i)
@@ -511,6 +556,7 @@ NOINLINE void KeepScene(void)
 {
   DrawSky();
   DrawObjects();
+  DrawLevel();
   for (int i = 0; i < 4; ++i)
     KeepMarker(&objects[i]);
   for (int i = 4; i < 16; ++i)
@@ -615,6 +661,7 @@ int main(void)
 #endif
   CreateObjects();
   CreateSky();
+  CreateWall();
   SetIdentity(matrix_stack);
 
   for (frame = 0; frame < FRAMES; ++frame)

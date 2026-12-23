@@ -563,7 +563,7 @@ void JitArm11::EmitPairOfMoves(u32 fd, u32 fa, u32 a_half, u32 fb, u32 b_half)
     d = static_cast<u32>(best);
     if (const s8 owner = m_fpr_cache_guest[d]; owner != static_cast<s8>(fd))
       ReleaseFPR(static_cast<u32>(owner));
-    m_fpr_cache_locked |= 1U << d;
+    LockFPReg(d);
   }
   else
   {

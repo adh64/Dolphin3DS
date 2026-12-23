@@ -122,6 +122,7 @@ u32 CountImmediates(u32 mask)
 void JitArm11::InitFPRCache()
 {
   m_fpr_cache_guest.fill(-1);
+  m_fpr_last_use.fill(0);
   m_fpr_cache_locked = 0;
   m_gqr_checked = 0;
   m_checked_fprs = 0;
@@ -169,7 +170,8 @@ void JitArm11::FindSingleOperands()
 // --- Allocation ---
 
 // A D register for a value of the FPR: a free one, or that of the FPR that's read furthest from
-// here, which goes back to PowerPCState.
+// here, which goes back to PowerPCState. Of several free ones, it's the one whose last use is the
+// longest ago: the scheduler can't move the new value's instructions in front of that.
 u32 JitArm11::AllocateFPReg(u32 fpr)
 {
   int best = -1;
@@ -191,7 +193,8 @@ u32 JitArm11::AllocateFPReg(u32 fpr)
         rank = 3 * NEVER;
       }
     }
-    if (best < 0 || rank > best_rank)
+    if (best < 0 || rank > best_rank ||
+        (rank == best_rank && m_fpr_last_use[dreg] < m_fpr_last_use[best]))
     {
       best = dreg;
       best_rank = rank;
@@ -217,7 +220,7 @@ u32 JitArm11::AllocateFPReg(u32 fpr)
       FlushFPRs(halves.fprs);
     ReleaseFPR(static_cast<u32>(old));
   }
-  m_fpr_cache_locked |= 1U << best;
+  LockFPReg(best);
   return static_cast<u32>(best);
 }
 
@@ -416,7 +419,7 @@ u32 JitArm11::DestFPRWithCopy(u32 dest, u32 source, bool pair, std::initializer_
   if (in_place && dest != source)
   {
     ReleaseFPR(source);
-    m_fpr_cache_locked |= 1U << dreg;
+    LockFPReg(dreg);
   }
   if (!in_place && (form == FPForm::Double || (form == FPForm::Pair && pair)))
   {
@@ -436,7 +439,7 @@ void JitArm11::FinishFPR(u32 fpr, u32 dreg, FPForm form)
   if (m_regs.fpr_host[fpr] != static_cast<s8>(dreg))
   {
     ReleaseFPR(fpr);
-    m_fpr_cache_locked |= 1U << dreg;
+    LockFPReg(dreg);
   }
   SetFPReg(fpr, dreg, form);
   // If nobody reads the value, there's no need to store it.

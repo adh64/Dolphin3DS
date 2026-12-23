@@ -38,8 +38,8 @@ u32 GetDataChecksum(std::span<const u8> data)
 // What Save() returns begins with this. The functions and the calls come after it.
 struct Header
 {
-  // Another one if anything about the data changes.
-  static constexpr u32 MAGIC = 0x3142524B;
+  // Another one if anything about the data changes, or if the recordings were wrong so far.
+  static constexpr u32 MAGIC = 0x3242524B;
   u32 magic = MAGIC;
   u32 checksum = 0;  // of the rest
   u32 num_functions = 0;

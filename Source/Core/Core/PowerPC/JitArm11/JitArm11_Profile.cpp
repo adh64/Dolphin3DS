@@ -176,6 +176,12 @@ std::string JitArm11::DescribeActivities()
 void JitArm11::CountSliceEnd()
 {
   ++m_slices;
+  if (++m_slices_since_halved == SLICES_UNTIL_HALVED)
+  {
+    m_slices_since_halved = 0;
+    for (HotCandidate& candidate : m_hot_candidates)
+      candidate.slices /= 2;
+  }
   // It isn't set if something else ended the slice: skipping an idle loop, for example.
   const u8* const slice_end = std::exchange(m_context.slice_end, nullptr);
   const bool is_sample = m_system.GetCoreTiming().GetSampleClock().EndsAtSample();

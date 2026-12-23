@@ -503,6 +503,7 @@ struct HarnessAccess
       j.m_live_after_return &= ~JitArm11::GetUndefinedAfterReturn();
     j.m_branch_history.Clear();
     j.m_hot_candidates = {};
+    j.m_slices_since_halved = 0;
     j.m_hot_blocks.clear();
     j.m_watches_left.clear();
     std::mt19937 rng(seed);
