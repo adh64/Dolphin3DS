@@ -28,6 +28,9 @@
 #include "Common/SPSCQueue.h"
 #include "Common/Timer.h"
 #include "Core/CPUThreadConfigCallback.h"
+#ifdef __3DS__
+#include "Core/PowerPC/JitArm11/SampleClock.h"
+#endif
 
 class PointerWrap;
 
@@ -159,6 +162,9 @@ public:
 
   // Directly accessed by the JIT.
   Globals& GetGlobals() { return m_globals; }
+#ifdef __3DS__
+  const SampleClock& GetSampleClock() const { return m_sample_clock; }
+#endif
 
   // Throttle the CPU to the specified target cycle.
   void Throttle(const s64 target_cycle);
@@ -196,6 +202,10 @@ private:
   Common::SPSCQueue<Event> m_ts_queue;
 
   float m_last_oc_factor = 0.0f;
+
+#ifdef __3DS__
+  SampleClock m_sample_clock;  // for the JIT's profile
+#endif
 
   s64 m_idled_cycles = 0;
   s64 m_last_idle_end = 0;

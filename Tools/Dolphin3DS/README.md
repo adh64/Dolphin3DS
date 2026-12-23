@@ -39,6 +39,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `jit-programs-*` | C and C++ programs from GCC and Clang with different settings, and random ones from [Csmith](https://github.com/csmith-project/csmith). They run with Dolphin's interpreter and with the real JIT, whose ARM11 code runs in a small simulator. Registers and memory have to be the same |
 | `jit-system-*` | A small operating system with threads, interrupts, timers and exceptions, written the way the GameCube's is. It checks itself |
 | `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers |
+| `jit-frames` | [Boost](../../docs/How-It-Works.md#boost) with a small game that draws the way real ones do. The functions that only draw have to be skipped, none of the others may be, and everything else in the game has to stay as it was |
 | `jit-time` | The time base register |
 | `vertices` | Vertices in random formats, with random matrices, lights and texture coordinates. What the vertex converter and the shader for the 3DS GPU make of them has to be the same as with Dolphin's vertex loader, transform unit and clipper |
 | `vertices-changes` | The same if the converter is only told what changed since the last draw |
@@ -69,6 +70,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | --- | --- |
 | `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it |
 | `jit ELF` | `WATCH=80001234` lists what writes to this address, `TRACEPC=1` every jump. `SHOW=1` prints what the program says |
+| `jit frames ELF` | `SHOW=1` prints which functions were called from where and why they can or can't be skipped, `LOG=file` writes Dolphin's log, `LEARN=ticks` is when the game gets watched |
 | `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |
 | `vertices` | The third argument is how many failures it shows |
 | `ahead` | `RUN=n` for one of the games, `LOG=1` for Dolphin's log, `AHEAD=0` for a game that always waits for the video core |
@@ -78,8 +80,8 @@ Three more tests aren't part of `run-tests.py`, as there's no simple right or wr
 
 - `gpu pixels CASES SEED` compares the colours of random materials with Dolphin's. The 3DS GPU can't do all
   that a GameCube can, so a few of them are only close.
-- `gpu materials 300 < dolphin.log` does that with the materials of a real game. Press SELECT in the game, and
-  the log has them.
+- `gpu materials 300 < dolphin.log` does that with the materials of a real game. Hold SELECT in the game until
+  it stops, and the log has them.
 - `frameskip` shows what the automatic frame skipping does with different loads.
 
 ## How fast is it?
@@ -92,6 +94,8 @@ Real numbers are only in `dolphin.log`.
 cd ../../build-tests
 # The JIT's code, block by block, for a program that's built like a game
 PROFILE=1 HOTPC=1 TOP=20 MAX=10000000 bin/jit guest-programs/game/game-O2.elf
+# The tree of function calls that dolphin.log has, for the same program
+CALLTREE=1 MAX=10000000 bin/jit guest-programs/game/game-O2.elf
 # The busiest blocks of a real game, 20,000 cycles of each
 TICKS=20000 bin/jit hot dolphin.log
 # Reading the controls, converting vertices, and the "CPU speed" lines of the log
@@ -109,6 +113,7 @@ emulated Wii Remote reports for a random sequence of buttons, to compare two bui
 | --- | --- |
 | `crash-dump.py DUMP [ELF]` | Explains a crash dump of Luma3DS: registers, and with the ELF of the same build also the functions on the stack |
 | `game-code.py LOG` | Disassembles the busiest pieces of the game's code that a `dolphin.log` lists |
+| `draw-code.py LOG` | Shows what Boost has seen in a game: which function called which one, which of them can be skipped, and why the others can't |
 | `code-checksum.py FILE...` | The checksum of the code in an ELF or CIA. The first line of `dolphin.log` has the same, so it says which build a log is from |
 | `assemble-shaders.sh` | Assembles the renderer's vertex shaders after a change of a `.v.pica` file. Needs `picasso` from devkitPro |
 

@@ -76,8 +76,10 @@
 #include "Core/HW/CPU.h"
 #include "Core/PowerPC/BigEndianState.h"
 #include "Core/PowerPC/BranchHistory.h"
+#include "Core/PowerPC/DrawCode/Skipper.h"
 #include "Core/PowerPC/JitArm11/Arm11Emitter.h"
 #include "Core/PowerPC/JitArm11/Arm11Scheduler.h"
+#include "Core/PowerPC/JitArm11/CallTree.h"
 #include "Core/PowerPC/JitArm11/JitArm11Context.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
@@ -221,6 +223,57 @@ public:
   void OnSpeculationFailed(const SpeculationExit& exit);
   const u8* RepairFormats(u32 address);
   void OnSummaryOverflow();
+  // Called by the hook in the function that ends a frame (see DrawCode::Skipper).
+  void OnFrameEnd() { m_context.skips_drawing = m_skipper.OnFrameEnd(); }
+
+  // --- What instructions do (JitArm11_Analysis.cpp) ---
+
+  // Guest registers the register cache can hold: r0-r31, CTR and LR.
+  static constexpr u32 GUEST_CTR = 32;
+  static constexpr u32 GUEST_LR = 33;
+  static constexpr u32 GUEST_COUNT = 34;
+
+  // Liveness masks: a bit for each guest register, then CR fields 0-7 and XER[CA].
+  static constexpr u64 LIVE_GPRS = 0xFFFFFFFF;
+  static constexpr u64 LIVE_GUESTS = (u64{1} << GUEST_COUNT) - 1;
+  static constexpr u64 LIVE_CA = u64{1} << (GUEST_COUNT + 8);
+  static constexpr u64 LIVE_ALL_REGS = (u64{1} << (GUEST_COUNT + 9)) - 1;
+  static constexpr u64 LiveGuest(u32 guest) { return u64{1} << guest; }
+  // (Shifting a 32-bit number is a lot faster, and these are used all the time.)
+  static constexpr u64 LiveGPR(u32 gpr) { return u64{1U << gpr}; }
+  static constexpr u64 LiveCR(u32 field) { return u64{1U << (GUEST_COUNT - 32 + field)} << 32; }
+  // And a second mask for the FPRs: their ps0 in bits 0-31, their ps1 in bits 32-63.
+  static constexpr u64 LivePS0(u32 fpr) { return u64{1U << fpr}; }
+  static constexpr u64 LivePS1(u32 fpr) { return u64{1U << fpr} << 32; }
+  static constexpr u64 LivePS(u32 fpr) { return LivePS0(fpr) | LivePS1(fpr); }
+
+  struct LiveSet
+  {
+    u64 regs = 0;
+    u64 fprs = 0;
+    constexpr LiveSet operator|(const LiveSet& other) const
+    {
+      return {regs | other.regs, fprs | other.fprs};
+    }
+    constexpr LiveSet operator&(const LiveSet& other) const
+    {
+      return {regs & other.regs, fprs & other.fprs};
+    }
+    constexpr LiveSet operator~() const { return {~regs, ~fprs}; }
+    LiveSet& operator|=(const LiveSet& other) { return *this = *this | other; }
+    LiveSet& operator&=(const LiveSet& other) { return *this = *this & other; }
+    bool operator==(const LiveSet&) const = default;
+    constexpr bool IsEmpty() const { return (regs | fprs) == 0; }
+  };
+  static constexpr LiveSet LIVE_ALL = {LIVE_ALL_REGS, ~u64{0}};
+
+  // What an instruction reads and overwrites.
+  struct Effects
+  {
+    LiveSet in;
+    LiveSet out;
+  };
+  static Effects GetEffects(UGeckoInstruction inst, const GekkoOPInfo* info);
 
 private:
   friend class JitArm11BlockCache;
@@ -289,6 +342,9 @@ private:
   // takes as long as some dozens of runs in the interpreter, so that's where the first runs go.
   bool IsFirstRun(u32 address);
   void InterpretBlock();
+  // The program is at a function that only draws, and the frame won't be seen: goes back to where
+  // it was called from.
+  bool SkipDrawFunction();
 
   // A game spends most of its time in a few hundred blocks. Those are compiled a second time, with
   // more effort: each becomes the way that the program usually goes from there. To know that, the
@@ -340,7 +396,9 @@ private:
   // --- The profile (JitArm11_Profile.cpp) ---
 
   void CountSliceEnd();
-  void AssignSliceEnds();
+  void AssignSamples();
+  void LogBusyBlocks();
+  void LogCalls();
   void LogProfile();
 
   void RememberInDispatchTable(u32 address, const u8* entry);
@@ -350,54 +408,9 @@ private:
 
   // --- What AnalyzeBlock finds out (JitArm11_Analysis.cpp) ---
 
-  // Guest registers the register cache can hold: r0-r31, CTR and LR.
-  static constexpr u32 GUEST_CTR = 32;
-  static constexpr u32 GUEST_LR = 33;
-  static constexpr u32 GUEST_COUNT = 34;
   static constexpr u16 NEVER = 0xFFFF;
   static constexpr s16 NO_CALL = -1;
 
-  // Liveness masks: a bit for each guest register, then CR fields 0-7 and XER[CA].
-  static constexpr u64 LIVE_GPRS = 0xFFFFFFFF;
-  static constexpr u64 LIVE_GUESTS = (u64{1} << GUEST_COUNT) - 1;
-  static constexpr u64 LIVE_CA = u64{1} << (GUEST_COUNT + 8);
-  static constexpr u64 LIVE_ALL_REGS = (u64{1} << (GUEST_COUNT + 9)) - 1;
-  static constexpr u64 LiveGuest(u32 guest) { return u64{1} << guest; }
-  // (Shifting a 32-bit number is a lot faster, and these are used all the time.)
-  static constexpr u64 LiveGPR(u32 gpr) { return u64{1U << gpr}; }
-  static constexpr u64 LiveCR(u32 field) { return u64{1U << (GUEST_COUNT - 32 + field)} << 32; }
-  // And a second mask for the FPRs: their ps0 in bits 0-31, their ps1 in bits 32-63.
-  static constexpr u64 LivePS0(u32 fpr) { return u64{1U << fpr}; }
-  static constexpr u64 LivePS1(u32 fpr) { return u64{1U << fpr} << 32; }
-  static constexpr u64 LivePS(u32 fpr) { return LivePS0(fpr) | LivePS1(fpr); }
-
-  struct LiveSet
-  {
-    u64 regs = 0;
-    u64 fprs = 0;
-    constexpr LiveSet operator|(const LiveSet& other) const
-    {
-      return {regs | other.regs, fprs | other.fprs};
-    }
-    constexpr LiveSet operator&(const LiveSet& other) const
-    {
-      return {regs & other.regs, fprs & other.fprs};
-    }
-    constexpr LiveSet operator~() const { return {~regs, ~fprs}; }
-    LiveSet& operator|=(const LiveSet& other) { return *this = *this | other; }
-    LiveSet& operator&=(const LiveSet& other) { return *this = *this & other; }
-    bool operator==(const LiveSet&) const = default;
-    constexpr bool IsEmpty() const { return (regs | fprs) == 0; }
-  };
-  static constexpr LiveSet LIVE_ALL = {LIVE_ALL_REGS, ~u64{0}};
-
-  // What an instruction reads and overwrites.
-  struct Effects
-  {
-    LiveSet in;
-    LiveSet out;
-  };
-  static Effects GetEffects(UGeckoInstruction inst, const GekkoOPInfo* info);
   static void AddFloatEffects(UGeckoInstruction inst, Effects* effects);
 
   struct OpInfo
@@ -909,6 +922,8 @@ private:
   void EmitFPUUnavailable(u32 pc, u32 cycles);  // ends the block
   void WriteCheckBreakpoint(u32 address);
   void WriteHLECall(u32 address, u32 hook_index);
+  // At the start of a function that only draws: goes back if the frame won't be seen.
+  void EmitDrawCodeCheck(u32 address);
   bool HandleFunctionHooking(u32 address);
   void FallBackToInterpreter(const PPCAnalyst::CodeOp& op, bool check_exceptions);
   void EmitInterpreterCall(UGeckoInstruction inst, const GekkoOPInfo* info);
@@ -1348,10 +1363,24 @@ private:
   bool m_making_room = false;
   static inline std::atomic<u64> s_compile_time{0};
 
-  // Where timing slices ended, until they're assigned to blocks: by address, how often a slice
-  // ended in the block.
-  std::vector<const u8*> m_slice_ends;
-  std::unordered_map<u32, u32> m_block_samples;
+  // Where the code was at the SampleClock's samples, until they're assigned to blocks, and how long
+  // the code in front of them took.
+  struct Sample
+  {
+    const u8* address;
+    u32 ticks;
+  };
+  std::vector<Sample> m_samples;
+  u32 m_sample_ticks = 0;  // of the next one, so far
+  struct BlockSamples
+  {
+    u32 samples = 0;
+    u64 ticks = 0;
+  };
+  // Since the last report, too.
+  std::unordered_map<u32, BlockSamples> m_block_samples;  // by address
+  CallTree m_call_tree;
+  DrawCode::Skipper m_skipper;
   // Since the last report.
   u32 m_compiled_blocks = 0;
   u32 m_compiled_hot_blocks = 0;

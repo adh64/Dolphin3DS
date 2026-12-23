@@ -10,7 +10,8 @@ emulator, the emulated RAM and everything else. Most of what's described here is
 
 **Contents:** [The bottom screen](#the-bottom-screen) • [The log](#the-log) • [What the port
 changes](#what-the-port-changes) • [Memory](#memory) • [The JIT and other speed
-settings](#the-jit-and-other-speed-settings) • [The 3DS GPU renderer](#the-3ds-gpu-renderer) •
+settings](#the-jit-and-other-speed-settings) • [Boost](#boost) • [The 3DS GPU
+renderer](#the-3ds-gpu-renderer) •
 [Ideas for making it faster](#ideas-for-making-it-faster)
 
 ## The bottom screen
@@ -33,6 +34,8 @@ While a game runs, the bottom screen has a panel at the top:
 * `Frame`: the game's draws in each drawn frame `>` how many the 3DS GPU got after merging them,
   the triangles, and the textures that had to be converted.
 * The game's graphics commands per second, and how often the CPU waited for video.
+* `Boost`: whether the game's drawing code is left out in the frames that aren't shown, and how much of
+  the game's code that is (see [Boost](#boost)).
 
 Dolphin's warnings and errors scroll underneath the panel, shortened to fit. The game's own debug
 output (`OSREPORT`) and the list of files it opens are left off the screen.
@@ -44,9 +47,10 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 
 | Lines | What they say |
 | --- | --- |
-| `Profile:` | Once a minute, and when you stop the game: the speed, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, and the busiest pieces of the game's code |
+| `Profile:` | Once a minute, and when you stop the game: the speed, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, and a tree of the functions that call each other with the share of the time that each of them takes |
+| `Drawing code:` | What Boost found each time you tapped SELECT: the functions that it leaves out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
 | `Trace:` | What both of them did in the last few frames, with the time of each step |
-| `Picture:` | What was on the screen when you pressed SELECT: what the game drew, in which order, and with which colours, lights, textures and blending |
+| `Picture:` | What was on the screen when you held SELECT to stop: what the game drew, in which order, and with which colours, lights, textures and blending |
 | `Approximate colours:` | Effects that the 3DS GPU can't do exactly |
 | `Invalid read`, `Invalid write` | The game used an address where there's nothing, so the emulator has probably made a mistake somewhere before. With the place in the game's code, the CPU's registers, the functions that led there, their code and the memory around it |
 | `Input:` | Your buttons, on their way from the 3DS to the game |
@@ -324,6 +328,37 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   and runs the TEV once per 2×2 pixel block, not once per pixel. Edges and depth stay exact;
   surfaces get the detail of a 320×240 picture, which is about what the 400×240 screen shows.
   About three to four times less work per pixel.
+
+## Boost
+
+In a scene that's too slow, only one of up to four frames is drawn. That saves all the work of the video
+core, but none of the game's: it still works out where everything is on the screen, sorts it, and sends the
+commands for it. A game can't leave that out by itself, because it doesn't know that nobody will see the
+frame. So Dolphin3DS finds the functions that do this and nothing else, and skips them
+(`Source/Core/Core/PowerPC/DrawCode/`):
+
+1. **Watching.** After a tap on SELECT, the game runs in an interpreter of its own for three frames, which
+   takes some seconds. This one writes down who called whom, and for each register and each word of
+   memory, which call wrote it and which others read it later.
+2. **Finding the functions.** A function only draws if nothing that it (or anything it calls) writes is
+   ever read by a part of the game that goes on running: it only leads to graphics commands, or to values
+   that the function itself overwrites the next time. Functions that write to other hardware, switch
+   threads, or wait for something never count, and neither do those that change what the graphics
+   commands after them mean (such as the vertex format), if one of those is still sent.
+3. **Skipping them.** The JIT compiles these functions with a check in front: in a frame that won't be
+   shown, they return right away. Whether the next frame will be shown is decided when the game sends the
+   last command of a frame, and the video core learns that from an additional command there.
+
+At least every fourth frame is drawn completely, and if there's time to spare, all of them are. The list isn't
+kept when the game stops.
+
+What can go wrong: only what happened in those three frames is known. If a function does something else
+later on (starting a sound when an animation ends, for example), then that happens a few frames later than
+it should, when the next frame is drawn. If the game starts to read from addresses that don't exist, Boost
+turns itself off.
+
+It's tested with a small game written for this: a program that checks itself, with a library like
+Nintendo's, functions that only draw, and functions that look as if they did.
 
 ## The 3DS GPU renderer
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -395,7 +396,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         }
         // Decides whether the next frame is drawn, before the clear below: a clear that starts a
         // skipped frame is left out, so the EFB keeps the last drawn frame for the next XFB copy.
-        FrameSkip::OnXFBCopy();
+        u32& next_frame = reinterpret_cast<u32*>(&bpmem)[BPMEM_NEXT_FRAME];
+        FrameSkip::OnXFBCopy(static_cast<FrameSkip::NextFrame>(std::exchange(next_frame, 0)));
 
         auto& system = Core::System::GetInstance();
 
@@ -554,6 +556,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   case BPMEM_PERF0_TRI:   // Perf: Triangles
   case BPMEM_PERF0_QUAD:  // Perf: Quads
   case BPMEM_PERF1:       // Perf: Some Clock, Texels, TX, TC
+  case BPMEM_NEXT_FRAME:  // for the next XFB copy
     return;
   // ----------------
   // EFB Copy config

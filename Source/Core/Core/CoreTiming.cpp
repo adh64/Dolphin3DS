@@ -344,6 +344,9 @@ void CoreTimingManager::ForceExceptionCheck(s64 cycles)
     // Account for cycles already executed by adjusting the m_globals.slice_length
     m_globals.slice_length -= DowncountToCycles(ppc_state.downcount) - static_cast<int>(cycles);
     ppc_state.downcount = CyclesToDowncount(static_cast<int>(cycles));
+#ifdef __3DS__
+    m_sample_clock.ShortenSlice();
+#endif
   }
 }
 
@@ -402,6 +405,10 @@ void CoreTimingManager::Advance()
     m_globals.slice_length = static_cast<int>(
         std::min<s64>(m_event_queue.front().time - m_globals.global_timer, m_globals.slice_length));
   }
+#ifdef __3DS__
+  m_globals.slice_length =
+      m_sample_clock.StartSlice(m_globals.global_timer, m_globals.slice_length);
+#endif
 
   ppc_state.downcount = CyclesToDowncount(m_globals.slice_length);
 

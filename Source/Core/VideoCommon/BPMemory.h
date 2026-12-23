@@ -79,6 +79,9 @@ enum
   BPMEM_PERF1 = 0x67,
   BPMEM_FIELDMODE = 0x68,
   BPMEM_BUSCLOCK1 = 0x69,
+  // Not one of the console's: the emulated CPU tells the video thread what to do with the next
+  // frame (a FrameSkip::NextFrame).
+  BPMEM_NEXT_FRAME = 0x7F,
   BPMEM_TX_SETMODE0 = 0x80,     // 0x80 + 4
   BPMEM_TX_SETMODE1 = 0x84,     // 0x84 + 4
   BPMEM_TX_SETIMAGE0 = 0x88,    // 0x88 + 4

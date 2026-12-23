@@ -25,6 +25,7 @@ class BadAccessLog
 {
 public:
   void Add(Core::System& system, u32 address, bool write);
+  u64 GetCount() const { return m_count; }
 
 private:
   // The instructions that have been in the log.

@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 
 #include "Common/CTR/CTRMemory.h"
+#include "Common/CTR/CpuProfile.h"
 #include "Common/FPURoundMode.h"
 #include "Common/HookableEvent.h"
 #include "Core/AchievementManager.h"
@@ -21,14 +22,18 @@
 #include "Core/CoreTiming.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
+#include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Host.h"
+#include "Core/PowerPC/DrawCode/Skipper.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/JitArm11/JitArm11Memory.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "VideoCommon/CommandProcessor.h"
+#include "VideoCommon/Fifo.h"
 #include "VideoCommon/VideoEvents.h"
 #include "harness.h"
 
@@ -229,6 +234,20 @@ u32 GetHookByAddress(u32 a)
   auto it = g_test_hooks.find(a);
   return it == g_test_hooks.end() ? 0 : a;
 }
+static HookFunction FindFunction(std::string_view name)
+{
+  return name == DrawCode::SKIP_HOOK ? DrawCode::OnSkipHook : DrawCode::OnFrameEndHook;
+}
+void Patch(Core::System&, u32 address, std::string_view name)
+{
+  g_test_hooks[address] = FindFunction(name);
+  g_test_hook_types[address] = HookType::Start;
+}
+u32 UnPatch(Core::System&, std::string_view name)
+{
+  return u32(std::erase_if(g_test_hooks,
+                           [&](const auto& hook) { return hook.second == FindFunction(name); }));
+}
 }  // namespace HLE
 
 void Host_JitCacheInvalidation()
@@ -405,7 +424,8 @@ void GPFifoManager::Write8(u8 v)
   auto& pointer = Core::System::GetInstance().GetPPCState().gather_pipe_ptr;
   *pointer = v;
   pointer += 1;
-  FastCheckGatherPipe();
+  if (GetGatherPipeCount() >= GATHER_PIPE_BATCH_SIZE)
+    UpdateGatherPipe();
 }
 void GPFifoManager::Write16(u16 v)
 {
@@ -432,7 +452,6 @@ void FastCheckGatherPipe(GPFifoManager& m)
 }
 }  // namespace GPFifo
 
-#include "VideoCommon/Fifo.h"
 alignas(16) static unsigned char s_fifo[sizeof(Fifo::FifoManager)];
 Fifo::FifoManager& Core::System::GetFifo() const
 {
@@ -442,11 +461,70 @@ namespace Fifo
 {
 void FifoManager::FlushGpu(FrameSkip::CpuWait)
 {
+  if (g_flush_gpu)
+    g_flush_gpu();
 }
 void FifoManager::OnIdle()
 {
 }
 }  // namespace Fifo
+
+// All of the game's commands go to the GPU.
+CommandProcessor::CommandProcessorManager& Core::System::GetCommandProcessor() const
+{
+  alignas(16) static unsigned char s_manager[sizeof(CommandProcessor::CommandProcessorManager)];
+  static void* const s_filled = memset(s_manager, 0xFF, sizeof s_manager);
+  return *static_cast<CommandProcessor::CommandProcessorManager*>(s_filled);
+}
+
+// Few PCs have 32-bit libraries for these. This doesn't make anything smaller, but the result can
+// be read like any other.
+#include <mbedtls/base64.h>
+#include <zlib.h>
+uLong compressBound(uLong size)
+{
+  return size + (size / 0xFFFF + 1) * 5 + 6;
+}
+int compress2(Bytef* out, uLongf* out_size, const Bytef* in, uLong size, int)
+{
+  Bytef* const start = out;
+  *out++ = 0x78;
+  *out++ = 0x01;
+  u32 a = 1, b = 0;
+  for (uLong i = 0; i < size; ++i)
+  {
+    a = (a + in[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  do
+  {
+    const u32 length = std::min<uLong>(size, 0xFFFF);
+    size -= length;
+    for (const u32 value : {u32(size == 0), length, length >> 8, ~length, ~length >> 8})
+      *out++ = Bytef(value);
+    memcpy(out, in, length);
+    out += length;
+    in += length;
+  } while (size != 0);
+  for (const u32 value : {b >> 8, b, a >> 8, a})
+    *out++ = Bytef(value);
+  *out_size = out - start;
+  return Z_OK;
+}
+int mbedtls_base64_encode(unsigned char* out, size_t, size_t* length, const unsigned char* in,
+                          size_t size)
+{
+  static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  *length = 0;
+  for (size_t i = 0; i < size; i += 3)
+  {
+    const size_t rest = size - i;
+    const u32 bits = in[i] << 16 | (rest > 1 ? in[i + 1] << 8 : 0) | (rest > 2 ? in[i + 2] : 0);
+    for (u32 k = 0; k < 4; ++k)
+      out[(*length)++] = k > rest ? '=' : digits[bits >> (18 - 6 * k) & 0x3F];
+  }
+  return 0;
+}
 
 #include "Core/HW/DVD/DVDThread.h"
 alignas(16) static unsigned char s_dvd_thread[sizeof(DVD::DVDThread)];

@@ -31,7 +31,7 @@ ORIGINAL := $(OUT)/original
 INCLUDES := -I$(HERE) -I$(CORE) \
   $(addprefix -I$(EXTERNALS)/, fmt/fmt/include picojson expr/include mbedtls/include \
     enet/enet/include SFML/SFML/include pugixml/pugixml/src minizip-ng/minizip-ng FatFs LZO \
-    imgui/imgui implot/implot)
+    imgui/imgui implot/implot zlib-ng)
 COMMON_FLAGS := -std=c++23 -O2 -g1 -w -fno-strict-aliasing -ffunction-sections -fdata-sections \
   -D_DEFAULT_SOURCE -D_GNU_SOURCE -DFMT_HEADER_ONLY -DDATA_DIR=\"/tmp/\" \
   -DSYS_DIRECTORY=\"$(SOURCE)/Data/Sys\" -DROMFS_DIRECTORY=\"$(SOURCE)/Data\" -DDEFAULT_ELF=\"$(SOURCE)/build-3ds/Binaries/Dolphin3DS.elf\"
@@ -77,7 +77,7 @@ endef
 # Parts of Dolphin that several programs use.
 COMMON := CommonFuncs Config/Config Config/ConfigInfo Config/Layer Debug/MemoryPatches \
   Debug/Watches FileUtil FloatUtils GekkoDisassembler GenericCPUDetect Hash IOFile IniFile \
-  JitRegister LazyMemoryRegionBitSet Logging/LogManager MemArenaCTR MsgHandler StringUtil \
+  JitRegister LazyMemoryRegionBitSet Logging/ConsoleListenerNix Logging/LogManager MemArenaCTR MsgHandler StringUtil \
   SymbolDB Thread Timer
 COMMON_OBJECTS := $(patsubst %,$(OUT)/common/%.o,$(COMMON))
 $(OUT)/common/%.o: $(CORE)/Common/%.cpp
@@ -102,12 +102,14 @@ JIT_CORE := $(addprefix Core/, CPUThreadConfigCallback Config/MainSettings CoreT
     Debugger/BranchWatch Debugger/PPCDebugInterface HW/CPU HW/MMIO) \
   $(addprefix Core/PowerPC/, BadAccessLog BreakPoints ConditionRegister Expression JitCommon/JitBase \
     JitCommon/JitCache JitInterface MMU PPCAnalyst PPCCache PPCSymbolDB PPCTables PowerPC) \
+  $(addprefix Core/PowerPC/DrawCode/, CallRecord CommandReader DrawFunctions FrameRecorder \
+    FrameRecorder_Plain RecordDump Skipper) \
   $(addprefix Core/PowerPC/Interpreter/Interpreter, _Branch _Integer _LoadStore \
     _LoadStorePaired _Paired _SystemRegisters _Tables) Core/PowerPC/Interpreter/Interpreter
 # (JitArm11Memory.cpp is the part for the 3DS's memory. harness.cpp has its own.)
 JIT_FILES := $(patsubst $(CORE)/%.cpp,%,$(filter-out %/JitArm11Memory.cpp, \
   $(wildcard $(CORE)/Core/PowerPC/JitArm11/*.cpp)))
-$(eval $(call program,jit,$(JIT_CORE) $(JIT_FILES) patched/Core/HW/Memmap \
+$(eval $(call program,jit,$(JIT_CORE) $(JIT_FILES) $(VERTEX_LOADER) patched/Core/HW/Memmap \
   patched/Core/PowerPC/Interpreter/Interpreter_FloatingPoint ./jit/harness ./jit/system, \
   -I$(JIT_PATCHED) $(FLAGS_32) $(ON_3DS) -D_FILE_OFFSET_BITS=64 -fno-exceptions,$(LINK_32),$(COMMON_OBJECTS)))
 $(objects-jit): | $(JIT_HEADERS)

@@ -30,6 +30,15 @@ JIT_SETTINGS = {
     "compatible": {"COMPAT": "1", "TIERS": "1"},
 }
 
+# LEARN is when to find out which code can be skipped.
+FRAMES_SETTINGS = [
+    {},
+    {"FIRSTRUNS": "1", "LEARN": "2222222", "TIERS": "1"},
+    {"IRQ": "1501"},
+    {"IRQ": "7001", "LEARN": "300000"},
+    {"IRQ": "33000", "LEARN": "5000000", "COMPAT": "1"},
+]
+
 
 @dataclasses.dataclass
 class Run:
@@ -85,6 +94,15 @@ def tests(programs, guests, elf, scale, seed):
             program("jit", "fuzz", str(seed + 1000 * (4 * i + k)), count(250), settings=settings)
             for k in range(4)
         ]
+
+    # (Unoptimized code is too slow for so many interrupts.)
+    frames = sorted(guests.glob("frames/*.elf"))
+    yield "jit-frames", [
+        program("jit", "frames", path, settings=settings)
+        for path in frames
+        for settings in FRAMES_SETTINGS
+        if settings.get("IRQ") != "1501" or "-O0" not in path.name
+    ]
 
     yield "jit-time", [program("jit", "time", count(20000), seeds[0])]
 

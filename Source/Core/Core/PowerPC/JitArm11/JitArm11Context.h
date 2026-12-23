@@ -56,6 +56,8 @@ struct alignas(32) JitArm11Context
   const u8* slice_end = nullptr;
   // Where the entries that calls leave on the stack begin (see JitArm11::EmitCallExit).
   const void* return_stack = nullptr;
+  // Nobody will see the frame that the game is drawing (see DrawCode::Skipper).
+  bool skips_drawing = false;
   BigEndian<u32> integer_high_word{};  // of the results of fctiw and fctiwz
   float one = 0;                       // for s30: the ps1 that psq_l loads with W = 1
   // 2^-scale for psq_l; psq_st uses it backwards.

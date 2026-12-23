@@ -467,6 +467,7 @@ AllocateFromHead:
 1:  mr 3,29
     mr 4,30
     crclr 6
+    .weak OnHeapFull            # (not in programs without heaps)
     bl OnHeapFull
 2:  addi 11,1,32
     mr 3,31
