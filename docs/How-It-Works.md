@@ -185,11 +185,19 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
 * **ARM11 JIT** (`CPUCore = 6`, `Source/Core/Core/PowerPC/JitArm11/`): compiles each block of
   PowerPC code into ARM11 code in an 8 MB code cache (made executable with Luma's
   `svcControlProcessMemory`).
-  * **Registers:** the game registers a block uses most stay in ARM and VFP registers (six integer
-    and up to twelve floating-point ones), also across the rounds of a loop. Before compiling a
-    block, the JIT works out which results are read later, and doesn't store the others. When a
+  * **Registers:** the game registers a block uses most stay in ARM and VFP registers (six to eight
+    integer and up to twelve floating-point ones), also across the rounds of a loop. Before compiling
+    a block, the JIT works out which results are read later, and doesn't store the others. When a
     function calls another one or returns, that goes by the rules that the GameCube's and the Wii's
     compilers follow: they say which registers a function may leave garbage in.
+  * **Copies and small sums** cost nothing at first. The JIT only notes that a game register is
+    another value plus a constant, and adds it once something needs the sum itself. Loads and stores
+    take the constant as their own offset. In a loop that goes through arrays, they also move the
+    pointers along.
+  * **Pairs:** registers that are next to each other, in the emulated RAM or in Dolphin's own list of
+    them, are loaded and stored two at a time (`LDRD` and `STRD`). For that, the ARM11 only wants
+    addresses that are a multiple of four. The JIT tries that out at each start, and does without
+    pairs if it isn't so.
   * **Byte order:** the compiled code runs with the ARM CPU in big-endian mode, the byte order of the
     GameCube and Wii, so values never have to be turned around. It only switches back while Dolphin's
     own code runs.
@@ -254,11 +262,12 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     interpreter and once with the JIT, with interrupts, code cache overflows and strict
     instruction cache rules, and registers and memory must match.
   * **Cache instructions:** `dcbst` and `dcbi` cost nothing, and `dcbf` only looks up whether there
-    is compiled code at that address.
+    is compiled code at that address. Games flush all data that they give to the graphics chip, with
+    a short loop over its lines. The JIT knows this loop, and does it in one go.
   * **`JIT (compat.)`** (`JITCompatible = True` under `[Core]`): busy code isn't compiled again along
-    its usual path, loops and short skips aren't treated in a special way, each block checks its
-    pointers before it uses them, all registers are stored at calls and returns, and nothing runs in
-    the interpreter first.
+    its usual path, loops and short skips aren't treated in a special way, sums aren't put off, each
+    block checks its pointers before it uses them, all registers are stored at calls and returns, and
+    nothing runs in the interpreter first.
   * If the JIT can't start, for example because the code memory can't be made executable,
     Dolphin3DS falls back to the cached interpreter and the panel says `CPU: cached`. Press **Y**
     in the game list to switch cores.

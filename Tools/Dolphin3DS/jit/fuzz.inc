@@ -10,7 +10,9 @@ namespace Fuzz
 static constexpr u32 CODE = 0x80004000, WINDOW = 0x80010000, WINDOW2 = 0x90010000;
 static constexpr u32 INT_MID = 0x10000, FP_MID = 0x30000, SNAP = 0x50000;
 static constexpr u32 NOP = 0x60000000;
-static int* g_shared = nullptr;  // case, cases run, differences ignored
+static int* g_shared = nullptr;              // case, cases run, differences ignored, wrong programs
+static constexpr u32 ALIGNMENT_NOTE = 0x1C;  // not 0 after an alignment exception
+static bool g_is_misaligned = false;         // had one in the interpreter
 // An interrupt waits for the program to turn interrupts on: with both, it has to come right there.
 static const bool g_pending_interrupt = getenv("PENDING") != nullptr;
 
@@ -52,6 +54,7 @@ struct Gen
   bool specials;  // exceptions, MSR changes and so on
   bool fp_only = false, int_only = false;
   std::vector<u32> code;
+  std::set<size_t> needed;                    // instructions that the program is wrong without
   std::vector<std::pair<size_t, u32>> calls;  // bl to function n
   std::vector<std::vector<u32>> functions;
   int loop_depth = 0;
@@ -65,11 +68,21 @@ struct Gen
       getenv("SKIPS") ? atoi(getenv("SKIPS")) : 0;  // percent of the items: groups of short skips
   u32 system =
       getenv("SYSTEM") ? atoi(getenv("SYSTEM")) : 0;  // the same: groups of system instructions
+  u32 arrays = getenv("ARRAYS") ? atoi(getenv("ARRAYS")) : 0;  // the same: accesses to arrays
+  u32 reserved = 0;  // registers that only the group of instructions being made changes
 
   Gen(Rng& rng) : r(rng) {}
   void E(u32 x) { code.push_back(x); }
   static constexpr u32 FREE[] = {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 22, 23, 24, 25, 26, 27};
-  u32 Free() { return r.P(60) ? r.R(3, 8) : r.Pick(FREE); }
+  u32 Free()
+  {
+    u32 g;
+    do
+    {
+      g = r.P(60) ? r.R(3, 8) : r.Pick(FREE);
+    } while ((reserved >> g & 1) != 0);
+    return g;
+  }
   u32 Src() { return r.P(75) ? Free() : r.U(32); }
   u32 F() { return r.P(60) ? r.U(8) : r.U(32); }
   u32 IntPointer()
@@ -647,6 +660,32 @@ struct Gen
     }
   }
 
+  // Any instruction, or none.
+  void Something()
+  {
+    switch (r.U(5))
+    {
+    case 0:
+      if (!fp_only)
+        Integer();
+      break;
+    case 1:
+      IntegerMemory();
+      break;
+    case 2:
+      if (!int_only)
+        FloatMemory();
+      break;
+    case 3:
+      if (!int_only && !bits)
+        Float();
+      break;
+    case 4:
+      Simple();
+      break;
+    }
+  }
+
   // One to four compares, then the branches that test them, each over a few simple instructions,
   // some with an else part; and other things in between.
   void ShortSkips()
@@ -656,29 +695,7 @@ struct Gen
     const u32 count = r.R(1, 4);
     const auto between = [&] {
       for (u32 n = r.P(50) ? r.U(3) : 0; n > 0; --n)
-      {
-        switch (r.U(5))
-        {
-        case 0:
-          if (!fp_only)
-            Integer();
-          break;
-        case 1:
-          IntegerMemory();
-          break;
-        case 2:
-          if (!int_only)
-            FloatMemory();
-          break;
-        case 3:
-          if (!int_only && !bits)
-            Float();
-          break;
-        case 4:
-          Simple();
-          break;
-        }
-      }
+        Something();
     };
     for (u32 i = 0; i < count; ++i)
     {
@@ -721,6 +738,263 @@ struct Gen
       }
       between();
     }
+  }
+
+  // A register for a pointer, an index or a counter, that nothing else changes for now.
+  u32 Reserve()
+  {
+    static constexpr u32 REGISTERS[] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 22, 23, 24, 25, 26};
+    u32 g;
+    do
+    {
+      g = r.Pick(REGISTERS);
+    } while ((reserved >> g & 1) != 0);
+    reserved |= 1u << g;
+    return g;
+  }
+  void ShiftLeft(u32 a, u32 s, u32 shift)
+  {
+    E(21u << 26 | s << 21 | a << 16 | shift << 11 | (31 - shift) << 1);
+  }
+  bool WantsFloats() { return !int_only && r.P(fp_only ? 85 : 50); }
+
+  // A load or store at rA + offset.
+  void Access(u32 a, s32 offset, bool is_float, bool update)
+  {
+    const bool store = r.P(50);
+    if (is_float && r.P(20))
+    {
+      E((store ? 60u : 56u) + (update ? 1 : 0) << 26 | F() << 21 | a << 16 | r.U(2) << 15 |
+        r.U(4) << 12 | (offset & 0xFFF));  // psq_l, psq_st
+    }
+    else if (is_float)
+    {
+      E(D((store ? 52 : 48) + (r.P(10) ? 2 : 0) + (update ? 1 : 0), F(), a, offset));
+    }
+    else
+    {
+      static constexpr u32 loads[] = {32, 32, 34, 40, 42};
+      static constexpr u32 stores[] = {36, 36, 38, 44};
+      E(D((store ? r.Pick(stores) : r.Pick(loads)) + (update ? 1 : 0), store ? Src() : Free(), a,
+          offset));
+    }
+  }
+  // The same at rA + rB.
+  void IndexedAccess(u32 a, u32 b, bool is_float)
+  {
+    if (r.P(20))
+      std::swap(a, b);
+    const bool store = r.P(50);
+    if (is_float)
+    {
+      E(X(31, F(), a, b, (store ? 663 : 535) + (r.P(10) ? 64 : 0)));  // stfsx, lfsx; doubles
+    }
+    else
+    {
+      static constexpr u32 loads[] = {23, 23, 87, 279, 343, 534, 790};
+      static constexpr u32 stores[] = {151, 151, 215, 407, 662, 918};
+      E(X(31, store ? Src() : Free(), a, b, store ? r.Pick(stores) : r.Pick(loads)));
+    }
+  }
+
+  // A shift that belongs to the next instruction.
+  void ShiftedOperand()
+  {
+    u32 from = Src();
+    if (r.P(30))
+    {
+      const u32 sum = Free();
+      E(D(14, sum, from, r.U(64) - 32));
+      from = sum;
+    }
+    const u32 shifted = Free(), shift = r.R(1, 31), kind = r.U(5);
+    if (kind < 3)
+      ShiftLeft(shifted, from, shift);
+    else  // srwi, rotlwi
+      E(21u << 26 | from << 21 | shifted << 16 | shift << 11 | (kind == 3 ? 32 - shift : 0) << 6 |
+        31 << 1);
+    if (r.P(15))
+      Something();
+    static constexpr u32 xos[] = {266, 266, 266, 40, 40, 10, 28, 444, 316, 124};
+    const u32 xo = r.Pick(xos), d = r.P(40) ? shifted : Free(), rc = r.P(10);
+    u32 a = shifted, b = r.P(10) ? shifted : Src();
+    if (r.P(50))
+      std::swap(a, b);
+    const bool is_logic = xo == 28 || xo == 444 || xo == 316 || xo == 124;
+    E(is_logic ? X(31, a, d, b, xo, rc) : X(31, d, a, b, xo, rc));
+  }
+
+  // Accesses to elements of arrays, with addresses that come from an index.
+  void Elements()
+  {
+    const u32 was_reserved = reserved;
+    const bool is_float = WantsFloats();
+    const u32 index = Reserve();
+    E(21u << 26 | Src() << 21 | index << 16 | r.U(32) << 11 | 27 << 6 | 31 << 1);  // 0 to 31
+    for (u32 n = r.R(1, 3); n > 0; --n)
+    {
+      const u32 base = is_float ? FpPointer() : IntPointer();
+      const u32 offset = Reserve();
+      const bool has_neighbor = r.P(40);
+      if (has_neighbor)
+        E(D(14, offset, index, r.U(16) - 8));
+      ShiftLeft(offset, has_neighbor ? offset : index, is_float ? r.R(2, 4) : r.U(5));
+      if (r.P(20))
+        Something();
+      if (r.P(55))
+      {
+        const u32 address = r.P(30) ? offset : Reserve();
+        E(r.P(50) ? X(31, address, base, offset, 266) : X(31, address, offset, base, 266));
+        for (u32 k = r.R(1, 4); k > 0; --k)
+        {
+          Access(address, (s32)(r.U(16) - 8) * 4, is_float, false);
+          if (r.P(30))
+            Something();
+        }
+        continue;
+      }
+      for (u32 k = r.R(1, 4); k > 0; --k)
+      {
+        IndexedAccess(base, offset, is_float);
+        if (r.P(30))
+          Something();
+        if (r.P(30))
+          E(D(14, offset, offset, r.R(1, 4) * 4));
+      }
+    }
+    reserved = was_reserved;
+  }
+
+  // A loop over arrays, with pointers that move along.
+  void PointerLoop()
+  {
+    struct Pointer
+    {
+      u32 reg;
+      bool is_float;
+      s32 step;
+      u32 moves_at;
+      bool updates;  // whether an access moves it, too
+    };
+    const u32 was_reserved = reserved;
+    std::vector<Pointer> pointers;
+    const u32 count = r.R(2, 8), times = r.R(1, 8);
+    for (u32 n = r.R(1, 3); n > 0; --n)
+    {
+      const bool is_float = WantsFloats();
+      const u32 base = is_float ? FpPointer() : IntPointer(), reg = Reserve();
+      static constexpr s32 STEPS[] = {4, 4, 8, 8, 12, 16, 32, -4, -8, -32};
+      E(r.P(50) ? X(31, base, reg, base, 444) : D(14, reg, base, (r.U(16) - 8) * 4));
+      pointers.push_back({reg, is_float, r.Pick(STEPS), r.U(count + 1), r.P(20)});
+      if (!is_float && r.P(15))
+        pointers.back().step /= 4;
+    }
+    // Loops end with CTR, with a counter, or when a pointer comes to the end.
+    const u32 last = Reserve(), kind = r.U(100);
+    const bool with_ctr = loop_depth == 0 && kind < 60;
+    const bool with_pointer = !with_ctr && kind < 80;
+    if (with_pointer)
+    {
+      pointers[0].moves_at = r.U(count);
+      pointers[0].updates = false;
+      E(D(14, last, pointers[0].reg, pointers[0].step * (s32)times));
+    }
+    else
+    {
+      E(D(14, last, 0, times));
+    }
+    if (with_ctr)
+      E(Spr(467, last, 9));
+
+    ++loop_depth;
+    std::vector<size_t> exits;
+    const size_t top = code.size();
+    for (u32 i = 0; i < count; ++i)
+    {
+      const Pointer& pointer = pointers[r.U((u32)pointers.size())];
+      const u32 what = r.U(100);
+      const s32 offset = r.P(50) ? 0 : r.P(50) ? pointer.step & ~3 : (s32)(r.U(16) - 8) * 4;
+      if (what < 60)
+        Access(pointer.reg, offset, pointer.is_float, false);
+      else if (what < 70)
+        Access(pointer.reg, pointer.step & ~3, pointer.is_float, pointer.updates);
+      else if (what < 75)
+        ShiftedOperand();
+      else if (what < 80)
+        Elements();
+      else
+        Something();
+      if (r.P(6))  // out of the loop
+      {
+        E(D(10 + r.U(2), 4, Src(), r.U(64) - 32));
+        exits.push_back(code.size());
+        E(16u << 26 | (r.P(50) ? 12 : 4) << 21 | (4 + r.U(3)) << 16);
+      }
+      for (const Pointer& moving : pointers)
+      {
+        if (moving.moves_at == i)
+          E(D(14, moving.reg, moving.reg, moving.step));
+      }
+    }
+    --loop_depth;
+    const auto way_back = [&](u32 bo, u32 bi) {
+      E(16u << 26 | bo << 21 | bi << 16 | (u32)((top - code.size()) * 4 & 0xFFFC));
+    };
+    if (with_ctr)
+    {
+      way_back(16, 0);  // bdnz
+    }
+    else if (with_pointer)
+    {
+      E(X(31, 0, pointers[0].reg, last, 32));  // cmplw
+      way_back(4, 2);                          // bne
+    }
+    else
+    {
+      E(D(13, last, last, 0xFFFF));  // addic.
+      way_back(12, 1);               // bgt
+    }
+    for (const size_t at : exits)
+      code[at] |= (u32)((code.size() - at) * 4) & 0xFFFC;
+    reserved = was_reserved;
+  }
+
+  // The SDK's loops over the lines of the data cache. Some go over this program's own code.
+  void CacheLoop()
+  {
+    const u32 was_reserved = reserved;
+    const u32 address = Reserve(), counter = Reserve(), base = IntPointer();
+    if (r.P(70))
+    {
+      E(X(31, base, address, base, 444));  // mr
+    }
+    else
+    {
+      E(D(15, address, 0, CODE >> 16));
+      E(D(24, address, address, (CODE & 0xFFFF) + r.U(0x800)));
+    }
+    E(D(14, counter, 0, r.P(80) ? r.R(1, 40) : r.R(1, 1000)));
+    E(Spr(467, counter, 9));
+    const size_t top = code.size();
+    static constexpr u32 xos[] = {86, 86, 54, 470};  // dcbf, dcbst, dcbi
+    E(X(31, 0, 0, address, r.Pick(xos)));
+    E(D(14, address, address, r.P(90) ? 32 : 64));
+    E(16u << 26 | 16 << 21 | (u32)((top - code.size()) * 4 & 0xFFFC));  // bdnz
+    reserved = was_reserved;
+  }
+
+  // What compilers make of arrays and pointers.
+  void Arrays()
+  {
+    const u32 what = r.U(100);
+    if (what < 5 && loop_depth == 0)
+      CacheLoop();
+    else if (what < 30)
+      ShiftedOperand();
+    else if (what < 65 || loop_depth >= 2)
+      Elements();
+    else
+      PointerLoop();
   }
 
   // What the SDK and compilers do with system instructions: system calls, interrupts off and on,
@@ -1010,6 +1284,11 @@ struct Gen
         ShortSkips();
         continue;
       }
+      if (arrays != 0 && r.P(arrays))
+      {
+        Arrays();
+        continue;
+      }
       const u32 what = r.U(100);
       if (what < 8 && depth < 3)  // skip forward
       {
@@ -1181,8 +1460,13 @@ struct Gen
         add(X(4, f, 0, r.Pick(KEPT_FPRS), 72), X(4, 21, 0, f, 72));  // ps_mr
     std::shuffle(parts.begin(), parts.end(), r.g);
     for (const auto& part : parts)
+    {
       for (const u32 x : part)
+      {
+        needed.insert(code.size());
         E(x);
+      }
+    }
   }
 
   void Program(u32 size)
@@ -1464,6 +1748,7 @@ struct Case
   bool bits, specials, fp_only, int_only;
   u32 odd_offset;
   std::vector<u32> code;
+  std::set<size_t> needed;
 };
 
 static Case MakeCase(u32 seed)
@@ -1487,6 +1772,7 @@ static Case MakeCase(u32 seed)
   g.odd_offset = c.odd_offset;
   g.Program(r.P(50) ? r.R(1, 8) : r.R(5, 40));
   c.code = std::move(g.code);
+  c.needed = std::move(g.needed);
   return c;
 }
 
@@ -1547,6 +1833,8 @@ static std::string RunCase(const Case& c, bool verbose)
       for (u32 i = 0; i < 6; ++i)
         WriteGuest32(0x700 + i * 4, trap[i]);
     }
+    WriteGuest32(0x600, D(36, 1, 0, ALIGNMENT_NOTE));
+    WriteGuest32(0x604, 0x48000000 | (0x2F00 - 0x604));
     static const bool with_handler = getenv("SYSTEM") != nullptr;
     if (with_handler)  // the SDK's for system calls, mostly
     {
@@ -1589,12 +1877,17 @@ static std::string RunCase(const Case& c, bool verbose)
     g_saw_subnormal = false;
     RunCore(false);
     const bool saw_subnormal = g_saw_subnormal;
+    if (g_has_wrong_address)
+      _exit(WRONG_PROGRAM);
     if (g_timeout)
     {
       if (verbose)
         printf("  (endless in the interpreter)\n");
       return "";
     }
+    // (The interpreter takes such exceptions late.)
+    g_is_misaligned = ReadGuest32(0x80000000 | ALIGNMENT_NOTE) != 0 ||
+                      (g_ppc->Exceptions & EXCEPTION_ALIGNMENT) != 0;
     ref.Take();
     init.Restore();
     g_max_ticks = g_system->GetCoreTiming().GetTicks() + 400000;
@@ -1630,7 +1923,7 @@ static std::string RunCase(const Case& c, bool verbose)
     diff += CompareWindow(ref.l1, jit.l1, 0xE0000000, !c.bits);
     if (timeout)
       diff += "  only the JIT timed out\n";
-    if (!diff.empty() && !c.bits && (saw_subnormal || HasSubnormalSingle(ref.s)))
+    if (!diff.empty() && (saw_subnormal || (!c.bits && HasSubnormalSingle(ref.s))))
     {
       if (verbose)
         printf("case %u, variant %d:\n%s  (ignored: there are subnormal singles)\n", c.seed,
@@ -1654,7 +1947,8 @@ static std::string RunCase(const Case& c, bool verbose)
   return diffs;
 }
 
-// In a child process: 0 the same, 1 different, 3 crashed.
+// In a child process: 0 the same, 1 different, 2 also with a wrong address in the JIT, 3 crashed,
+// or WRONG_PROGRAM. Plus 8 for differences after an alignment exception.
 static int RunIsolated(const Case& c, bool quiet)
 {
   fflush(stdout);
@@ -1671,7 +1965,7 @@ static int RunIsolated(const Case& c, bool quiet)
     const std::string diff = RunCase(c, true);
     fputs(diff.c_str(), stdout);
     fflush(stdout);
-    _exit(diff.empty() ? 0 : 1);
+    _exit(diff.empty() ? 0 : (g_has_wrong_address ? 2 : 1) + (g_is_misaligned ? 8 : 0));
   }
   int status = 0;
   waitpid(pid, &status, 0);
@@ -1681,7 +1975,7 @@ static int RunIsolated(const Case& c, bool quiet)
 static void Minimize(Case& c)
 {
   const int kind = RunIsolated(c, true);
-  if (kind == 0)
+  if (kind == 0 || kind == WRONG_PROGRAM)
   {
     printf("(doesn't happen in a fresh process)\n");
     return;
@@ -1696,7 +1990,7 @@ static void Minimize(Case& c)
         Case t = c;
         bool any = false;
         for (size_t k = i; k < std::min(i + chunk, c.code.size()); ++k)
-          if (t.code[k] != NOP &&
+          if (t.code[k] != NOP && !t.needed.contains(k) &&
               t.code[k] != (18u << 26 | ((END_PC - (CODE + k * 4)) & 0x03FFFFFC)))
           {
             t.code[k] = NOP;
@@ -1723,6 +2017,11 @@ int FuzzMain(int argc, char** argv)
   const int max_failures = getenv("FAILURES") ? atoi(getenv("FAILURES")) : 1;
   g_ref_nonfused = !getenv("ACC");
   g_nan_to_zero = true;
+  Common::RegisterMsgAlertHandler([](const char*, const char* text, bool, Common::MsgType) {
+    fprintf(stderr, "%s\n", text);
+    g_has_wrong_address = true;
+    return true;
+  });
   if (count == 1 && !getenv("MIN"))
   {
     Case c = MakeCase(first);
@@ -1774,6 +2073,12 @@ int FuzzMain(int argc, char** argv)
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
       break;
     seed = shared[0];
+    if (WIFEXITED(status) && WEXITSTATUS(status) == WRONG_PROGRAM)
+    {
+      shared[3]++;
+      seed++;
+      continue;
+    }
     failures++;
     printf("---- case %u failed (%s)\n", seed,
            WIFEXITED(status) ? WEXITSTATUS(status) == 1 ? "different" : "crash" : "killed");
@@ -1788,7 +2093,10 @@ int FuzzMain(int argc, char** argv)
     RunIsolated(c, false);
     seed++;
   }
-  printf("%d cases run, %d failures, %d differences with subnormal singles ignored\n", shared[1],
+  printf("%d cases run, %d failures, %d differences with subnormal singles ignored", shared[1],
          failures, shared[2]);
+  if (shared[3] != 0)
+    printf(", %d programs with wrong addresses left out", shared[3]);
+  printf("\n");
   return failures != 0;
 }

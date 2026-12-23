@@ -133,23 +133,30 @@ void Arm11Emitter::PLD(Reg rn, s32 offset)
   Write32(0xF550F000 | (offset >= 0 ? (1U << 23) : 0) | (static_cast<u32>(rn) << 16) | magnitude);
 }
 
-void Arm11Emitter::MemW(bool load, bool byte, Reg rt, Reg rn, s32 offset, Cond cond, bool writeback)
+// The P and W bits.
+static u32 GetIndexingBits(Indexing indexing)
+{
+  return (indexing != Indexing::Post ? 1U << 24 : 0) | (indexing == Indexing::Pre ? 1U << 21 : 0);
+}
+
+void Arm11Emitter::MemW(bool load, bool byte, Reg rt, Reg rn, s32 offset, Cond cond,
+                        Indexing indexing)
 {
   const u32 magnitude = offset < 0 ? static_cast<u32>(-offset) : static_cast<u32>(offset);
   ASSERT_MSG(DYNA_REC, magnitude < 4096, "Arm11Emitter: offset {} out of range", offset);
-  ASSERT(!writeback || rt != rn);
-  Write32(Cc(cond) | 0x05000000 | (offset >= 0 ? (1U << 23) : 0) | (byte ? (1U << 22) : 0) |
-          (writeback ? (1U << 21) : 0) | (load ? (1U << 20) : 0) | (static_cast<u32>(rn) << 16) |
+  ASSERT(indexing == Indexing::Offset || rt != rn);
+  Write32(Cc(cond) | 0x04000000 | GetIndexingBits(indexing) | (offset >= 0 ? (1U << 23) : 0) |
+          (byte ? (1U << 22) : 0) | (load ? (1U << 20) : 0) | (static_cast<u32>(rn) << 16) |
           (static_cast<u32>(rt) << 12) | (magnitude & 0xFFF));
 }
 
 void Arm11Emitter::MemH(bool load, u32 sh_bits, Reg rt, Reg rn, s32 offset, Cond cond,
-                        bool writeback)
+                        Indexing indexing)
 {
   const u32 magnitude = offset < 0 ? static_cast<u32>(-offset) : static_cast<u32>(offset);
   ASSERT_MSG(DYNA_REC, magnitude < 256, "Arm11Emitter: offset {} out of range", offset);
-  ASSERT(!writeback || rt != rn);
-  Write32(Cc(cond) | 0x01400000 | (offset >= 0 ? (1U << 23) : 0) | (writeback ? (1U << 21) : 0) |
+  ASSERT(indexing == Indexing::Offset || rt != rn);
+  Write32(Cc(cond) | 0x00400000 | GetIndexingBits(indexing) | (offset >= 0 ? (1U << 23) : 0) |
           (load ? (1U << 20) : 0) | (static_cast<u32>(rn) << 16) | (static_cast<u32>(rt) << 12) |
           ((magnitude >> 4) << 8) | (sh_bits << 4) | (magnitude & 0xF));
 }
@@ -165,12 +172,6 @@ void Arm11Emitter::MemHReg(bool load, u32 sh_bits, Reg rt, Reg rn, Reg rm, Cond 
 {
   Write32(Cc(cond) | 0x01800000 | (load ? (1U << 20) : 0) | (static_cast<u32>(rn) << 16) |
           (static_cast<u32>(rt) << 12) | (sh_bits << 4) | rm);
-}
-
-void Arm11Emitter::MemPost(u32 base, Reg rt, Reg rn, u32 offset)
-{
-  ASSERT(offset < 16 && rt != rn);
-  Write32(base | (static_cast<u32>(rn) << 16) | (static_cast<u32>(rt) << 12) | offset);
 }
 
 FixupBranch Arm11Emitter::B(Cond cond)
@@ -316,6 +317,30 @@ void Arm11Emitter::ADDI2R(Reg rd, Reg rn, u32 value, Reg scratch)
     ASSERT(scratch != rn);
     MOVI2R(scratch, value);
     ADD(rd, rn, Op(scratch));
+  }
+}
+
+void Arm11Emitter::ADDI2R(Reg rd, Reg rn, u32 value)
+{
+  if (value == 0)
+  {
+    if (rd != rn)
+      MOV(rd, Op(rn));
+    return;
+  }
+  u32 chunks[4];
+  u32 negative_chunks[4];
+  const int count = SplitImmediates(value, chunks);
+  const int negative_count = SplitImmediates(0U - value, negative_chunks);
+  if (count <= negative_count)
+  {
+    for (int i = 0; i < count; ++i)
+      ADD(rd, i == 0 ? rn : rd, Operand2::Imm(chunks[i]));
+  }
+  else
+  {
+    for (int i = 0; i < negative_count; ++i)
+      SUB(rd, i == 0 ? rn : rd, Operand2::Imm(negative_chunks[i]));
   }
 }
 

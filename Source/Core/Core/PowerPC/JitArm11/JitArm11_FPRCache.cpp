@@ -694,8 +694,7 @@ JitArm11::KeptRegs JitArm11::GetKeptRegs() const
   KeptRegs kept;
   kept.pipe_base = m_regs.pipe_base;
   kept.pipe_dirty = m_regs.pipe_dirty;
-  for (const HostBase& base : m_bases)
-    kept.bases |= base.guest >= 0 && base.guest != GATHER_PIPE_BASE;
+  kept.bases = HaveBases(true /* except_pipe */);
   for (u32 dreg = FPR_CACHE_FIRST; dreg < FIRST_KEPT_FPR; ++dreg)
   {
     if (m_fpr_cache_guest[dreg] < 0)

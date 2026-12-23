@@ -177,11 +177,11 @@ void CopyGenerator::EmitLoad(Reg reg, const Place& place, u32 offset, u32 size)
       ASSERT(distance == 0);
       m_source_moved = true;
       if (size == 4)
-        LDR_Pre(reg, SRC, m_format.stride);
+        LDR(reg, SRC, m_format.stride, Indexing::Pre);
       else if (size == 2)
-        LDRH_Pre(reg, SRC, m_format.stride);
+        LDRH(reg, SRC, m_format.stride, Indexing::Pre);
       else
-        LDRB_Pre(reg, SRC, m_format.stride);
+        LDRB(reg, SRC, m_format.stride, Indexing::Pre);
       return;
     }
   }
@@ -199,7 +199,7 @@ void CopyGenerator::EmitStore(Reg reg, u32 offset)
   {
     ASSERT(offset == 0);
     m_out_moved = true;
-    STR_Pre(reg, OUT, m_format.out_stride);
+    STR(reg, OUT, m_format.out_stride, Indexing::Pre);
     return;
   }
   STR(reg, OUT, static_cast<s32>(offset));

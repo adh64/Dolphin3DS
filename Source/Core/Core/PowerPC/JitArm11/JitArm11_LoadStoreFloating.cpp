@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
@@ -47,15 +48,17 @@ JitArm11::HostAccess JitArm11::PrepareFloatAccess(const Address& address, FPSize
     access.aligned = address.aligned;
     access.base = address.reg;
     access.offset = address.offset;
-    if (address.writeback)
-    {
-      MoveBase(address.reg == BASE_REGS[0] ? 0 : 1, access.offset);
-      access.offset = 0;
-    }
     if (address.indexed)
     {
       access.base = R1;
       ADD(R1, address.reg, Op(address.index));
+      return access;
+    }
+    LimitPlaceOffset(address, limit, &access.offset);
+    if (access.aligned && (access.offset & 3) != 0)
+    {
+      access.base = R1;
+      ADDI2R(R1, address.reg, static_cast<u32>(std::exchange(access.offset, 0)));
     }
     access.base = FoldOffset(access.base, &access.offset, limit, R1);
   }
@@ -190,12 +193,12 @@ u32 JitArm11::ReadSingleToStore(u32 fpr, u32 half, u32 scratch, ToSingle convers
       return scratch;
     }
     VMOV_D_to_RR(R0, R1, d);
-    EmitToSingle(scratch, conversion, HaveBases());
+    EmitToSingle(scratch, conversion, HaveBases(false));
     return scratch;
   }
 
   // From PowerPCState, whatever it is.
-  const auto convert = [this, fpr, scratch, conversion, bases = HaveBases()] {
+  const auto convert = [this, fpr, scratch, conversion, bases = HaveBases(false)] {
     LDR(R1, PPC_REG, PS0DoubleOffset(fpr));
     LDR(R0, PPC_REG, PS0DoubleOffset(fpr) + 4);
     EmitToSingle(scratch, conversion, bases);
@@ -303,9 +306,9 @@ void JitArm11::EmitFloatWriteCall(FPSize size, const FloatValue& value, const Ke
 void JitArm11::EmitFloatAppend(Reg pointer, FPSize size, const FloatValue& value)
 {
   EmitFloatToRegs(size, value);
-  STR_Post(R2, pointer, 4);
+  STR(R2, pointer, 4, Indexing::Post);
   if (size != FPSize::Word)
-    STR_Post(R3, pointer, 4);
+    STR(R3, pointer, 4, Indexing::Post);
 }
 
 void JitArm11::EmitFloatStore(const Address& address, FPSize size, const FloatValue& value)

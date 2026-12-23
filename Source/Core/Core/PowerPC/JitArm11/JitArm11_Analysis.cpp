@@ -433,20 +433,31 @@ bool JitArm11::IsBaseAccess(UGeckoInstruction inst)
   return inst.RA != 0 && ((op >= 32 && op <= 57) || op == 60 || op == 61);
 }
 
-// Whether a load or store needs nothing from rA but the address (which the base cache has).
-bool JitArm11::ReadsOnlyAddress(UGeckoInstruction inst)
+// Whether a base access stores rA itself.
+bool JitArm11::ReadsBaseValue(UGeckoInstruction inst)
 {
   switch (inst.OPCD)
   {
   case 36:  // stw
+  case 37:  // stwu
   case 38:  // stb
+  case 39:  // stbu
   case 44:  // sth
-    return inst.RS != inst.RA;
+  case 45:  // sthu
+    return inst.RS == inst.RA;
   case 47:  // stmw
-    return inst.RA < inst.RS;
+    return inst.RS <= inst.RA;
   default:
-    return (inst.OPCD & 1) == 0;  // the odd ones are update forms, which also change rA
+    return false;
   }
+}
+
+// Whether a base access needs nothing from rA but the address (which the base cache has).
+bool JitArm11::ReadsOnlyAddress(UGeckoInstruction inst)
+{
+  // The odd ones are update forms, which also change rA, but for stmw.
+  const bool update = (inst.OPCD & 1) != 0 && inst.OPCD != 47;
+  return !update && !ReadsBaseValue(inst);
 }
 
 // Whether a base access is a store.
@@ -493,6 +504,45 @@ bool JitArm11::IsIndexedAccess(UGeckoInstruction inst)
   default:
     return false;
   }
+}
+
+// Whether an indexed access also changes rA.
+bool JitArm11::IsIndexedUpdate(UGeckoInstruction inst)
+{
+  if (inst.OPCD == 4)
+    return (inst.SUBOP6 & 32) != 0;
+  return (inst.SUBOP10 & 32) != 0 && inst.SUBOP10 != 1014;  // dcbz
+}
+
+// Whether an indexed access stores rS.
+bool JitArm11::IsIndexedIntegerStore(UGeckoInstruction inst)
+{
+  if (inst.OPCD != 31)
+    return false;
+  switch (inst.SUBOP10)
+  {
+  case 151:  // stwx
+  case 183:  // stwux
+  case 215:  // stbx
+  case 247:  // stbux
+  case 407:  // sthx
+  case 439:  // sthux
+  case 662:  // stwbrx
+  case 918:  // sthbrx
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Instructions whose results are as far from what they should be as their operands together: mr,
+// addi and add.
+bool JitArm11::IsCopyOrSum(UGeckoInstruction inst)
+{
+  if (inst.OPCD == 14)
+    return inst.RA != 0;
+  return inst.OPCD == 31 && !inst.Rc &&
+         (inst.SUBOP10 == 266 || (inst.SUBOP10 == 444 && inst.RS == inst.RB));
 }
 
 bool JitArm11::NeedsAlignment(UGeckoInstruction inst) const
@@ -776,9 +826,24 @@ u32 JitArm11::ExitAddress(const PPCAnalyst::CodeOp& op)
                                                                           op.branchTo;
 }
 
+// Whether the program usually takes a branch that goes back. If it hasn't been watched there,
+// that's what the instruction says to expect.
+bool JitArm11::IsWayBackUsual(const PPCAnalyst::CodeOp& op) const
+{
+  if (op.inst.OPCD != 16)
+    return true;
+  if (const auto guess = m_branch_history.Find(op.address))
+    return guess->next == op.branchTo;
+  // The CPU expects branches to lower addresses to be taken, and others not to be, unless this bit
+  // says the opposite.
+  const bool is_reversed = (op.inst.BO & 1) != 0;
+  return (op.branchTo <= op.address) != is_reversed;
+}
+
 void JitArm11::AnalyzeLoop(u32 next_pc)
 {
   m_loop_end = NO_LOOP;
+  m_round_end = NO_LOOP;
   m_loops_at_end = false;
   if (IsDebuggingEnabled() || !jo.enableBlocklink || m_op_info[0].hooked)
     return;
@@ -794,6 +859,8 @@ void JitArm11::AnalyzeLoop(u32 next_pc)
     }
     m_op_info[i].loops = true;
     m_loop_end = i;
+    if (m_round_end == NO_LOOP && !m_is_compatible && IsWayBackUsual(op))
+      m_round_end = i;
   }
   const u32 last = code_block.m_num_instructions - 1;
   if (next_pc == code_block.m_address && m_call_at_end == NO_CALL && !m_op_info[last].always_leaves)
@@ -801,6 +868,8 @@ void JitArm11::AnalyzeLoop(u32 next_pc)
     m_loops_at_end = true;
     m_loop_end = last;
   }
+  if (m_round_end == NO_LOOP)
+    m_round_end = m_loop_end;
 }
 
 void JitArm11::UpdateHints(UGeckoInstruction inst, const Effects& effects, ValueHints* hints) const
@@ -975,24 +1044,53 @@ void JitArm11::AnalyzeBases()
     }
   }
 
-  // The regions' targets, and the accesses left in each region. The gather pipe's are the same for
-  // all registers.
+  // The regions' targets, and the accesses that are left through each register. The gather pipe's
+  // are the same for all registers.
   u16 pipe_uses = 0;
+  std::array<u16, 32> uses{};
   for (u32 i = code_block.m_num_instructions; i-- > 0;)
   {
+    const UGeckoInstruction inst = m_code_buffer[i].inst;
     OpInfo& info = m_op_info[i];
+    if (info.hooked)
+      uses.fill(0);
+    if (m_code_buffer[i].skip)
+      continue;
+    for (u32 written = static_cast<u32>(info.effects.out.regs & LIVE_GPRS); written != 0;
+         written &= written - 1)
+    {
+      const u32 guest = static_cast<u32>(std::countr_zero(written));
+      if (!IsBaseUpdate(inst, guest))
+        uses[guest] = 0;
+    }
     if (info.target == Target::GatherPipe)
     {
       info.base_uses = ++pipe_uses;
-      continue;
     }
-    if (info.base_region == 0)
-      continue;
-    BaseRegion& base = m_base_regions[info.base_region];
-    info.target = base.target;
-    if (IsRamArea(base.target))
-      info.base_uses = ++base.uses;
+    else if (info.base_region != 0)
+    {
+      info.target = m_base_regions[info.base_region].target;
+      if (IsRamArea(info.target))
+        info.base_uses = ++uses[inst.RA];
+    }
+    else if (IsRamArea(info.target) && CanTrap(info.target) && !IsIndexedUpdate(inst) &&
+             inst.RA != 0 && inst.RA != inst.RB)
+    {
+      info.goes_through_rb = uses[inst.RB] > uses[inst.RA];
+      info.base_uses = ++uses[info.goes_through_rb ? inst.RB : inst.RA];
+    }
   }
+}
+
+// Whether the instruction reads the guest register, and needs nothing but a host address from it.
+bool JitArm11::NeedsOnlyAddress(u32 index, u32 guest) const
+{
+  const UGeckoInstruction inst = m_code_buffer[index].inst;
+  if (IsBaseAccess(inst))
+    return inst.RA == guest && !ReadsBaseValue(inst);
+  const OpInfo& info = m_op_info[index];
+  return info.base_uses != 0 && (info.goes_through_rb ? inst.RB : inst.RA) == guest &&
+         !(IsIndexedIntegerStore(inst) && inst.RS == guest);
 }
 
 // One backward pass over the block. loop_live and loop_next_read are what the previous pass found

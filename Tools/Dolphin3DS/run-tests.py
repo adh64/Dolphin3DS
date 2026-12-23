@@ -30,6 +30,10 @@ JIT_SETTINGS = {
     "compatible": {"COMPAT": "1", "TIERS": "1"},
 }
 
+# What there's more of in random programs, in percent: accesses to arrays and loops with pointers, or
+# short branches.
+RANDOM_PROGRAMS = [{}, {"ARRAYS": "50"}, {"ARRAYS": "40", "SKIPS": "20"}, {}]
+
 # LEARN is when to find out which code can be skipped.
 FRAMES_SETTINGS = [
     {},
@@ -91,7 +95,13 @@ def tests(programs, guests, elf, scale, seed):
         ]
     for i, (name, settings) in enumerate(JIT_SETTINGS.items()):
         yield f"jit-random-{name}", [
-            program("jit", "fuzz", str(seed + 1000 * (4 * i + k)), count(250), settings=settings)
+            program(
+                "jit",
+                "fuzz",
+                str(seed + 1000 * (4 * i + k)),
+                count(250),
+                settings=settings | RANDOM_PROGRAMS[k],
+            )
             for k in range(4)
         ]
 

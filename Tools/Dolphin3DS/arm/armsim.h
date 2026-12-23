@@ -236,6 +236,7 @@ struct ArmSimulator
   std::unordered_map<uint32_t, uint64_t> fills;
   uint64_t prefetches = 0, useful_prefetches = 0;
   bool uses_prefetches = !getenv("NOPLD");
+  bool has_word_aligned_pairs = !getenv("PAIRS8");  // for LDRD and STRD, as with SCTLR.U set
   void Prefetch(uint32_t addr)
   {
     prefetches++;
@@ -1303,8 +1304,8 @@ struct ArmSimulator
         {
           if ((rt & 1) || rt == 14)
             Fail("LDRD/STRD with an odd register", insn);
-          if (addr & 7)
-            Fail("unaligned LDRD/STRD", addr);
+          if (addr & (has_word_aligned_pairs ? 3 : 7))
+            return Abort(pc, addr);
           if (!P || W)
             Fail("LDRD/STRD with writeback", insn);
           if (sh == 2)

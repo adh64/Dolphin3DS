@@ -74,7 +74,7 @@ std::optional<s32> JitArm11::GetResultStep(UGeckoInstruction inst, const Effects
 
 void JitArm11::AnalyzePrefetches()
 {
-  if (m_loop_end == NO_LOOP)
+  if (m_round_end == NO_LOOP)
     return;
 
   // Registers that only move by constants have a step. All others that the loop writes don't, until
@@ -82,7 +82,7 @@ void JitArm11::AnalyzePrefetches()
   Steps steps;
   steps.fill(0);
   u32 instructions = 0;
-  for (u32 i = 0; i <= m_loop_end; ++i)
+  for (u32 i = 0; i <= m_round_end; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
     const OpInfo& info = m_op_info[i];
@@ -109,7 +109,7 @@ void JitArm11::AnalyzePrefetches()
   };
   std::array<Prefetch, MAX_PREFETCHES> prefetches;
   u32 count = 0;
-  for (u32 i = 0; i <= m_loop_end; ++i)
+  for (u32 i = 0; i <= m_round_end; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
     const OpInfo& info = m_op_info[i];
