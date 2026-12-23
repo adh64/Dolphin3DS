@@ -12,6 +12,8 @@
 // if a function that is left out in other frames calls something unknown, it can't be left out any
 // more.
 
+#include <algorithm>
+
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
 #include "Core/PowerPC/DrawCode/Skipper.h"
@@ -56,6 +58,7 @@ void JitArm11::EmitDrawCallCheck(u32 function, u32 return_address, u32 cycles)
     return;
   code_block.m_physical_addresses.insert(line.address,
                                          line.address + WATCHED_LINES * CODE_LINE_SIZE);
+  std::ranges::replace(m_calls, js.compilerPC, js.compilerPC | CHECKED_DRAW_CALL);
 
   static_assert(JitArm11Context::HIDDEN_FRAME == 0xFFFFFFFF);
   const Reg stack_pointer = ReadStateGuest(m_regs, STACK_POINTER, R1);

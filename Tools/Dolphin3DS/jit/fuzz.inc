@@ -11,7 +11,8 @@ static constexpr u32 CODE = 0x80004000, WINDOW = 0x80010000, WINDOW2 = 0x9001000
 static constexpr u32 INT_MID = 0x10000, FP_MID = 0x30000, SNAP = 0x50000;
 static constexpr u32 L1_SNAP = 0x4000;  // of the locked cache
 static constexpr u32 NOP = 0x60000000;
-static int* g_shared = nullptr;              // case, cases run, differences ignored, wrong programs
+// case, cases run, differences ignored, wrong programs, blocks compiled, blocks used again
+static int* g_shared = nullptr;
 static constexpr u32 ALIGNMENT_NOTE = 0x1C;  // not 0 after an alignment exception
 static bool g_is_misaligned = false;         // had one in the interpreter
 // An interrupt waits for the program to turn interrupts on: with both, it has to come right there.
@@ -1987,12 +1988,26 @@ static const char* FindOddUse()
   return odd_use;
 }
 
+// Except for instructions that decide about the way through the program or the state of the CPU,
+// and the two that make addresses and values for those.
+static bool LeaveOutInstruction(const Case& c)
+{
+  static const std::set<u32> s_kept_opcodes{15, 16, 18, 19, 24, 31};
+  const u32 index = Rng(c.seed * 15485863).U(c.code.size());
+  const u32 inst = c.code[index];
+  if (s_kept_opcodes.contains(inst >> 26) || c.needed.contains(index))
+    return false;
+  WriteGuest32(CODE + index * 4, NOP);
+  return inst != NOP;
+}
+
 // Runs the program with a few different states. Returns the differences.
 static std::string RunCase(const Case& c, bool verbose)
 {
   std::string diffs;
   HarnessAccess::Forget(*g_jit, c.seed, CODE, u32(CODE + c.code.size() * 4));
   g_jit->ClearCache();
+  g_free_memory = c.seed / 64 % 8 == 0 ? LITTLE_FREE_MEMORY : MUCH_FREE_MEMORY;
   const int variants = getenv("VARIANTS") ? atoi(getenv("VARIANTS")) : 4;
   for (int variant = 0; variant < variants && diffs.empty(); ++variant)
   {
@@ -2036,6 +2051,8 @@ static std::string RunCase(const Case& c, bool verbose)
     memset(g_ram + 0x4000, 0, 0xC000);
     for (size_t i = 0; i < c.code.size(); ++i)
       WriteGuest32(CODE + i * 4, c.code[i]);
+    // Other code for one of the runs. After that, the JIT may use its first blocks again.
+    const bool is_changed = variant == 2 && c.seed % 2 == 1 && LeaveOutInstruction(c);
     FillMemory(r, c.bits);
     RandomState(r, c.bits, c.odd_offset, c.globals, variant);
     if (variant > 0 && r.P(30))
@@ -2064,6 +2081,14 @@ static std::string RunCase(const Case& c, bool verbose)
     g_saw_subnormal = false;
     RunCore(false);
     const bool saw_subnormal = g_saw_subnormal;
+    // (The interpreter takes such exceptions late.)
+    g_is_misaligned = ReadGuest32(0x80000000 | ALIGNMENT_NOTE) != 0 ||
+                      (g_ppc->Exceptions & EXCEPTION_ALIGNMENT) != 0;
+    if (is_changed && (g_has_wrong_address || g_timeout || g_is_misaligned))
+    {
+      g_has_wrong_address = false;
+      continue;
+    }
     if (g_has_wrong_address)
       _exit(WRONG_PROGRAM);
     if (g_timeout)
@@ -2072,16 +2097,18 @@ static std::string RunCase(const Case& c, bool verbose)
         printf("  (endless in the interpreter)\n");
       return "";
     }
-    // (The interpreter takes such exceptions late.)
-    g_is_misaligned = ReadGuest32(0x80000000 | ALIGNMENT_NOTE) != 0 ||
-                      (g_ppc->Exceptions & EXCEPTION_ALIGNMENT) != 0;
     ref.Take();
     init.Restore();
     g_max_ticks = g_system->GetCoreTiming().GetTicks() + 400000;
+    if (variant == 3 && c.seed % 4 == 0)
+      RestartSession(c.seed % 32 == 0 ? std::optional(r.g()) : std::nullopt);
     // The code may have been changed by the last run; as if by the program that loads it.
+    // (That takes the blocks out of use. They're used again if the code is still the same.)
     g_system->GetJitInterface().InvalidateICache(CODE, 0xC000, true);
     if (with_handler)
       g_system->GetJitInterface().InvalidateICache(0x80000C00, 0x20, true);
+    if ((c.seed + variant) % 3 == 0)
+      g_system->GetJitInterface().ClearSafe();
     static const char* const history =
         getenv("HISTORY");  // percent of the branches that it remembers something about
     if (history)
@@ -2263,12 +2290,17 @@ int FuzzMain(int argc, char** argv)
     if (pid == 0)
     {
       freopen("/dev/null", "w", stderr);
+      const int compiled_before = shared[4];
+      const int revived_before = shared[5];
       for (u32 s = seed; s < first + count; ++s)
       {
         shared[0] = s;
         alarm(30);
         const std::string diff = RunCase(MakeCase(s), getenv("VERBOSE") != nullptr);
         shared[1]++;
+        const auto [compiled, revived] = HarnessAccess::GetBlockCounts(*g_jit);
+        shared[4] = compiled_before + g_old_blocks.first + compiled;
+        shared[5] = revived_before + g_old_blocks.second + revived;
         if (!diff.empty())
         {
           printf("in case %u, %s", s, diff.c_str());
@@ -2307,6 +2339,6 @@ int FuzzMain(int argc, char** argv)
          failures, shared[2]);
   if (shared[3] != 0)
     printf(", %d programs with wrong addresses left out", shared[3]);
-  printf("\n");
+  printf("; %d blocks compiled, %d used again\n", shared[4], shared[5]);
   return failures != 0;
 }

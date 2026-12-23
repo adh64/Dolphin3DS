@@ -68,6 +68,8 @@
 #include <initializer_list>
 #include <map>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -148,6 +150,7 @@ public:
 
 private:
   void OnCodeChange(u32 address, u32 length) override;
+  bool KeepBlock(JitBlock& block) override;
   void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
   void WriteDestroyBlock(const JitBlock& block) override;
 
@@ -187,6 +190,7 @@ public:
 
   bool HandleFault(uintptr_t access_address, SContext* ctx) override { return false; }
   void ClearCache() override;
+  void ClearSafe() override;
 
   void Run() override;
   void SingleStep() override;
@@ -200,9 +204,18 @@ public:
   static constexpr u32 WATCHING = 2;
   static constexpr u32 INTERPRETING = 3;
   static constexpr u32 REPORTING = 4;
+  static constexpr u32 REVIVING = 5;
   // Asks for a report in dolphin.log of what the CPU thread spends its time on, and of the game's
   // busiest code. There's one at the end, too.
   static void RequestProfile() { s_profile_requested.store(true, std::memory_order_relaxed); }
+
+  // Where the compiled code of the next game is between two sessions, or nothing. It's only used by
+  // the same build.
+  static void SetCodeFile(std::string path, u32 build)
+  {
+    s_code_file = std::move(path);
+    s_build = build;
+  }
 
   void EraseSingleBlock(const JitBlock& block) override;
   std::vector<MemoryStats> GetMemoryStats() const override;
@@ -345,6 +358,12 @@ private:
     bool Contains(const u8* code) const { return code >= begin && code < end; }
     size_t GetSize() const { return static_cast<size_t>(end - begin); }
     size_t GetFreeSpace() const { return static_cast<size_t>(oldest_block - next_block); }
+    // Where there are BlockHeaders, one after the other.
+    std::array<std::pair<u8*, u8*>, 2> GetUsedParts() const
+    {
+      u8* const last_end = oldest_block != end ? last_block_end : end;
+      return {{{begin, next_block}, {oldest_block, last_end}}};
+    }
     void Reset()
     {
       next_block = last_block_end = begin;
@@ -358,8 +377,6 @@ private:
   // takes as long as some dozens of runs in the interpreter, so that's where the first runs go.
   bool IsFirstRun(u32 address);
   void InterpretBlock();
-  // The program is at a function that only draws, and the frame won't be seen: goes back to where
-  // it was called from.
 
   // A game spends most of its time in a few hundred blocks. Those are compiled a second time, with
   // more effort: each becomes the way that the program usually goes from there. To know that, the
@@ -382,6 +399,7 @@ private:
     Interpret,  // the first runs of a block
     Watch,      // in the interpreter, too
     Compile,
+    Revive,
   };
   struct LastStep
   {
@@ -431,6 +449,58 @@ private:
   {
     const u32 page = m_host_page_table[address >> PowerPC::BAT_INDEX_SHIFT];
     return page != 0 ? page + address : 0;
+  }
+
+  // --- Blocks that are used again (JitArm11_KeptBlocks.cpp) ---
+
+  // What blocks are compiled for, apart from the program's code: they have to go when one of these
+  // changes.
+  struct Assumptions
+  {
+    std::array<RamArea, RAM_AREAS> ram_areas{};
+    std::array<u32, 32> bats{};
+    u32 hid4 = 0;
+    u32 steady_guests = 0;
+    bool is_data_cache_on = false;
+    bool is_so_possible = false;
+    bool operator==(const Assumptions&) const = default;
+  };
+  void UpdateAssumptions();
+  // Takes all blocks out of use.
+  void SetBlocksAside(bool is_code_running);
+  void PrepareToKeep(JitBlock* block);
+  bool CanBeKept(const JitBlock& block) const;
+  bool KeepBlock(JitBlock* block);
+  void EraseKeptBlocks();
+  static bool HasHook(const JitBlock& block);
+  u64 GetCodeChecksum(const JitBlock& block) const;
+  bool MayHaveKeptBlock(u32 address, bool is_first_run) const;
+  bool CanRevive(const JitBlock& block) const;
+  // Returns the entry of a block for the code at pc that can be used again, or nullptr.
+  const u8* ReviveBlock();
+  static std::array<u8*, 2> GetRedirectedCode(const JitBlock& block)
+  {
+    return {block.checked_entry, block.normalEntry};
+  }
+  static void RestoreEntries(JitBlock* block);
+
+  // --- Compiled code on the SD card (JitArm11_CodeFile.cpp) ---
+
+  struct CodeFileHeader;
+  struct SavedReturn;
+  struct SavedBlock;
+  CodeFileHeader MakeCodeFileHeader() const;
+  static u32 GetFileChecksum(const CodeFileHeader& header, std::span<const u8> records,
+                             std::span<const u8> code);
+  void LoadCode();
+  bool ReadCode(CodeFileHeader* header, std::vector<u8>* records);
+  void PlaceCode(std::span<JitBlock* const> blocks, const u8* packed_end);
+  void SaveCode();
+  bool WriteCode(const std::string& path);
+  std::vector<JitBlock*> FindBlocksToSave() const;
+  static u32 GetNumRanges(const JitBlock& block)
+  {
+    return static_cast<u32>(std::ranges::distance(block.physical_addresses));
   }
 
   // --- The profile (JitArm11_Profile.cpp) ---
@@ -1455,6 +1525,10 @@ private:
     const u8* entries_code = nullptr;
   };
   std::vector<FollowedCall> m_followed_calls;
+  // The addresses of all the calls in the block, plus CHECKED_DRAW_CALL if there's a check in front
+  // of it (see EmitDrawCallCheck).
+  static constexpr u32 CHECKED_DRAW_CALL = 1;
+  std::vector<u32> m_calls;
   s16 m_call_at_end = NO_CALL;
   u32 m_op_index = 0;
   const OpInfo* m_info = nullptr;
@@ -1483,8 +1557,9 @@ private:
   };
   PreparedDest m_dest;
   NextReads m_next_read;
-  NextReads m_first_read;    // m_next_read at the start of the block
-  u32 m_steady_written = 0;  // which of STEADY_GUESTS still have to be checked
+  NextReads m_first_read;      // m_next_read at the start of the block
+  u32 m_steady_written = 0;    // which of STEADY_GUESTS still have to be checked
+  u32 m_unchecked_guests = 0;  // which of them the block changes without a check
 
   std::array<s8, 16> m_fpr_cache_guest{};  // the FPR in each D register, or -1
   u32 m_fpr_cache_locked = 0;              // D registers this instruction uses
@@ -1536,6 +1611,7 @@ private:
   };
   FormatNotes& GetFormatNotes(u32 address);
   u64 GetFormatRetryTime(u32 retries) const;
+  void NoteDoubles(u32 address, u32 fprs);
   bool RetryFormats(u32 address);
   void RetryFormatsBefore(u32 address);
   std::unordered_map<u32, FormatNotes> m_format_notes;
@@ -1671,6 +1747,7 @@ private:
   // Since the last report.
   u32 m_compiled_blocks = 0;
   u32 m_compiled_hot_blocks = 0;
+  u32 m_revived_blocks = 0;
   u32 m_first_runs = 0;
   u32 m_slow_dispatches = 0;  // blocks that weren't in the dispatch table
   u32 m_slices = 0;
@@ -1683,7 +1760,15 @@ private:
   // needs would be compiled for the same frame.
   static constexpr u32 MIN_FIRST_RUNS = 16;
   static constexpr u32 MAX_INTERPRETED_INSTRUCTIONS = 512;
-  std::array<u8, 0x10000> m_runs;
+  struct FirstRuns
+  {
+    u8 count : 7;
+    bool has_kept_block : 1;  // or had one: it's worth looking for it
+  };
+  static_assert(sizeof(FirstRuns) == 1);
+  std::array<FirstRuns, 0x10000> m_runs;
+  static u32 GetRunsIndex(u32 address) { return ((address >> 2) ^ (address >> 18)) & 0xFFFF; }
+  static u32 GetMaxFirstRuns(u32 index) { return MIN_FIRST_RUNS + index % MIN_FIRST_RUNS; }
   bool m_interprets_first_runs = false;
 
   CodeRing m_usual_code;
@@ -1712,4 +1797,19 @@ private:
   std::array<HotCandidate, 1024> m_hot_candidates;
 
   JitArm11BlockCache m_block_cache;
+  // All that blocks were compiled for since the cache was cleared, and which of these counts now.
+  std::vector<Assumptions> m_known_assumptions;
+  u16 m_assumptions = 0;
+  bool m_assumptions_changed = false;
+  // Whether there's enough free memory for blocks that aren't in use.
+  bool m_has_memory_for_kept_blocks = false;
+  u32 m_blocks_until_memory_check = 0;
+
+  static std::string s_code_file;
+  static u32 s_build;
+  u32 m_routines_checksum = 0;
+  bool m_has_to_load_code = false;
+  bool m_has_code_file = false;
+  u32 m_num_loaded_blocks = 0;
+  u32 m_num_new_blocks = 0;
 };

@@ -25,3 +25,8 @@ extern void (*g_flush_gpu)();
 // a second of the game has, and how long the 3DS is supposed to take for each of them.
 extern u32 g_ticks_per_second;
 extern double g_us_per_tick;
+
+// With little of it, the JIT doesn't keep blocks that aren't in use.
+constexpr size_t MUCH_FREE_MEMORY = 100 << 20;
+constexpr size_t LITTLE_FREE_MEMORY = 4 << 20;
+extern size_t g_free_memory;

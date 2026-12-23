@@ -97,6 +97,9 @@ void JitBaseBlockCache::Clear()
     DestroyBlock(e.second);
   }
   block_map.clear();
+#ifdef __3DS__
+  m_kept_blocks.clear();
+#endif
   links_to.clear();
   block_range_map.clear();
 
@@ -156,18 +159,6 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
                                       const PPCAnalyst::CodeBlock& code_block,
                                       const PPCAnalyst::CodeBuffer& code_buffer)
 {
-  size_t index = FastLookupIndexForAddress(block.effectiveAddress, block.feature_flags);
-  if (m_entry_points_ptr)
-  {
-    m_entry_points_arena.EnsureMemoryPageWritable(index * sizeof(u8*));
-    m_entry_points_ptr[index] = block.normalEntry;
-  }
-  else
-  {
-    m_fast_block_map_fallback[index] = &block;
-  }
-  block.fast_block_map_index = index;
-
   block.physical_addresses = code_block.m_physical_addresses;
 
   block.originalSize = code_block.m_num_instructions;
@@ -180,6 +171,23 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
     block.original_buffer.assign(original_buffer_transform_view.begin(),
                                  original_buffer_transform_view.end());
   }
+
+  RegisterBlock(block, block_link);
+}
+
+void JitBaseBlockCache::RegisterBlock(JitBlock& block, bool block_link)
+{
+  size_t index = FastLookupIndexForAddress(block.effectiveAddress, block.feature_flags);
+  if (m_entry_points_ptr)
+  {
+    m_entry_points_arena.EnsureMemoryPageWritable(index * sizeof(u8*));
+    m_entry_points_ptr[index] = block.normalEntry;
+  }
+  else
+  {
+    m_fast_block_map_fallback[index] = &block;
+  }
+  block.fast_block_map_index = index;
 
   for (auto [range_start, range_end] : block.physical_addresses)
   {
@@ -401,17 +409,17 @@ void JitBaseBlockCache::ErasePhysicalRange(u32 address, u32 length)
         }
 
         // And remove the block.
+        const auto block_map_iter = FindInMap(block_map, *block);
+#ifdef __3DS__
+        block->is_kept = KeepBlock(*block);
+#endif
         DestroyBlock(*block);
-        auto block_map_iter = block_map.equal_range(block->physicalAddress);
-        while (block_map_iter.first != block_map_iter.second)
-        {
-          if (&block_map_iter.first->second == block)
-          {
-            block_map.erase(block_map_iter.first);
-            break;
-          }
-          block_map_iter.first++;
-        }
+#ifdef __3DS__
+        if (block->is_kept)
+          m_kept_blocks.insert(block_map.extract(block_map_iter));
+        else
+#endif
+          block_map.erase(block_map_iter);
         iter = start->second.erase(iter);
       }
       else
@@ -428,12 +436,19 @@ void JitBaseBlockCache::ErasePhysicalRange(u32 address, u32 length)
   }
 }
 
+JitBaseBlockCache::BlockMap::iterator JitBaseBlockCache::FindInMap(BlockMap& map,
+                                                                   const JitBlock& block)
+{
+  const auto equal_range = map.equal_range(block.physicalAddress);
+  const auto it = std::ranges::find(equal_range.first, equal_range.second, &block,
+                                    [](const auto& kv) { return &kv.second; });
+  return it != equal_range.second ? it : map.end();
+}
+
 void JitBaseBlockCache::EraseSingleBlock(const JitBlock& block)
 {
-  const auto equal_range = block_map.equal_range(block.physicalAddress);
-  const auto block_map_iter = std::ranges::find(equal_range.first, equal_range.second, &block,
-                                                [](const auto& kv) { return &kv.second; });
-  if (block_map_iter == equal_range.second) [[unlikely]]
+  const auto block_map_iter = FindInMap(block_map, block);
+  if (block_map_iter == block_map.end()) [[unlikely]]
     return;
 
   JitBlock& mutable_block = block_map_iter->second;
@@ -449,6 +464,76 @@ void JitBaseBlockCache::EraseSingleBlock(const JitBlock& block)
 }
 
 #ifdef __3DS__
+void JitBaseBlockCache::SetAllAside()
+{
+  links_to.clear();
+  block_range_map.clear();
+  valid_block.Clear();
+  while (!block_map.empty())
+  {
+    BlockMap::node_type node = block_map.extract(block_map.begin());
+    JitBlock& block = node.mapped();
+    block.is_kept = KeepBlock(block);
+    DestroyBlock(block);
+    if (block.is_kept)
+      m_kept_blocks.insert(m_kept_blocks.end(), std::move(node));
+  }
+  OnCodeChange(0, 0xFFFFFFFF);
+}
+
+JitBlock* JitBaseBlockCache::FindKeptBlock(u32 em_address, CPUEmuFeatureFlags feature_flags,
+                                           const std::function<bool(const JitBlock&)>& is_usable)
+{
+  if (m_kept_blocks.empty())
+    return nullptr;
+  u32 physical_address = em_address;
+  if ((feature_flags & FEATURE_FLAG_MSR_IR) != 0)
+  {
+    const auto translated = m_jit.m_mmu.JitCache_TranslateAddress(em_address);
+    if (!translated.valid)
+      return nullptr;
+    physical_address = translated.address;
+  }
+
+  const auto [begin, end] = m_kept_blocks.equal_range(physical_address);
+  for (auto it = end; it != begin;)
+  {
+    JitBlock& block = (--it)->second;
+    if (block.effectiveAddress == em_address && block.feature_flags == feature_flags &&
+        is_usable(block))
+    {
+      return &block;
+    }
+  }
+  return nullptr;
+}
+
+void JitBaseBlockCache::ReviveBlock(JitBlock& block, bool block_link)
+{
+  block_map.insert(m_kept_blocks.extract(FindInMap(m_kept_blocks, block)));
+  block.is_kept = false;
+  for (JitBlock::LinkData& e : block.linkData)
+  {
+    WriteLinkBlock(e, nullptr);
+    e.linkStatus = false;
+  }
+  RegisterBlock(block, block_link);
+}
+
+JitBlock& JitBaseBlockCache::AddKeptBlock(const JitBlockData& data)
+{
+  JitBlock& block = m_kept_blocks.emplace(data.physicalAddress, m_jit.IsProfilingEnabled())->second;
+  static_cast<JitBlockData&>(block) = data;
+  block.is_kept = true;
+  return block;
+}
+
+void JitBaseBlockCache::EraseKeptBlock(const JitBlock& block)
+{
+  if (const auto it = FindInMap(m_kept_blocks, block); it != m_kept_blocks.end())
+    m_kept_blocks.erase(it);
+}
+
 namespace
 {
 struct ValidBlockRegion

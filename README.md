@@ -40,6 +40,8 @@ a new renderer that draws with the 3DS's GPU.
 - **GameCube and Wii games** in one app, with a game list on the 3DS
 - **ARM11 JIT** made for the New 3DS: busy code is compiled again along the path that the game really
   takes
+- **Compiles each part of a game once:** the compiled code stays on the SD card for the next time, so
+  there should be fewer stutters where you've been before
 - **3DS GPU renderer:** lighting, texture coordinates and the GameCube's texture combiners run on the
   3DS's PICA200
 - **Uses three CPU cores:** the game on one, video on the next, sound and disc reads on the third
@@ -108,7 +110,8 @@ sdmc:/3ds/Dolphin/
   Saves/      GC/ (memory cards) and Wii/ (the Wii's memory with its saves)
   Config/     settings, controller mappings, and GameSettings/ (settings for single games)
   Load/       for mods (nothing uses it yet)
-  Cache/      made again when needed: Boost/ (what Boost knows about your games), Logs/dolphin.log
+  Cache/      made again when needed: Boost/ (what Boost knows about your games), JIT/ (their compiled
+              code), Logs/dolphin.log
 ```
 
 </details>
@@ -149,6 +152,9 @@ If something goes wrong with it, tap SELECT again to switch it off.
 | **SELECT, a tap** | **[Boost](#boost)** | **[Boost](#boost)** |
 | **SELECT, held** | **Back to the game list** | **Back to the game list** |
 
+Hold SELECT before you turn the console off: that's when the game's compiled code goes to the SD card, which
+can take a few seconds.
+
 You can change them in `Config/GCPadNew.ini` and `Config/WiimoteNew.ini`.
 
 In the game list:
@@ -171,6 +177,7 @@ Dolphin3DS remembers what you choose with Y, R and L.
 | A game is too slow | Tap **SELECT** to switch [Boost](#boost) on. |
 | Something goes wrong with Boost | Tap **SELECT** again to switch it off. If the game doesn't get that far any more, delete the folder `sdmc:/3ds/Dolphin/Cache/Boost/`. |
 | A game crashes or behaves strangely | Press **Y** in the game list until it says `JIT (compat.)`. It's slower, but does without the JIT's riskier tricks. |
+| A game goes wrong every time, but it didn't before | Delete the folder `sdmc:/3ds/Dolphin/Cache/JIT/`. Dolphin3DS compiles the game's code again. |
 | Something looks wrong | Press **R** until it says `3DS GPU (compat.)`. If it's still wrong, `software` shows whether the 3DS GPU is to blame, very slowly. |
 | A game hangs, or its picture flickers | Press **L** until it says `always, in step`. |
 | There's no sound | `sdmc:/3ds/dspfirm.cdc` is missing. Run DSP1. |

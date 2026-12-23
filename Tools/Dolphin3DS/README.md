@@ -61,8 +61,9 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
 | `buttons` | The 3DS build itself: each button arrives at the GameCube controller, the Wii Remote and the Nunchuk |
 
-The JIT's tests run in four ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
-compiled again along the usual path, and as `compatible`, like the app's `JIT (compat.)`.
+The JIT's tests run in five ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
+compiled again along the usual path, as `compatible`, like the app's `JIT (compat.)`, and with `sessions`:
+the programs run again with the compiled code that the JIT has kept in a file.
 
 ## When a test fails
 

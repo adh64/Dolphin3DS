@@ -1210,7 +1210,6 @@ bool JitArm11::CompileDcbf(UGeckoInstruction inst)
   constexpr u32 MEM2_SIZE = JitArm11BlockCache::VALID_BLOCK_MEM2_SIZE;
   constexpr u32 LINE_SHIFT = 5;
 
-  const u32* const lines_with_blocks = m_block_cache.GetBlockBitSet();
   if (!CanUseFastMemory() || !CanCheckForBlocks())
     return false;
 
@@ -1225,7 +1224,7 @@ bool JitArm11::CompileDcbf(UGeckoInstruction inst)
 
   // Whatever isn't in MEM1 or MEM2 is left to the interpreter, too.
   CMP(R0, Operand2::Imm(MEM1_SIZE + MEM2_SIZE));
-  MOVI2R(R1, reinterpret_cast<u32>(lines_with_blocks));
+  LDR(R1, PPC_REG, CTX_OFF(lines_with_blocks));
   ADD(R1, R1, Operand2::Reg(R0, ST_LSR, LINE_SHIFT + 3), CC_LO);
   LDRB(R1, R1, 0, CC_LO);
   MOV(R1, Operand2::Imm(0xFF), CC_HS);

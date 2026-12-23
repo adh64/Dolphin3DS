@@ -15,6 +15,7 @@
 #include "Common/Align.h"
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
+#include "Common/Hash.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/ScopeGuard.h"
@@ -151,8 +152,13 @@ void JitArm11BlockCache::DestroyBlock(JitBlock& block)
   m_destroying = &block;
   JitBaseBlockCache::DestroyBlock(block);
   m_destroying = nullptr;
-  if (block.near_begin != block.near_end)
+  if (block.near_begin != block.near_end && !block.is_kept)
     JitArm11::GetHeader(block.near_begin)->block = nullptr;
+}
+
+bool JitArm11BlockCache::KeepBlock(JitBlock& block)
+{
+  return m_arm11.KeepBlock(&block);
 }
 
 void JitArm11BlockCache::WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest)
@@ -271,6 +277,7 @@ bool JitArm11::Init()
   m_reported_details.clear();
   m_compiled_blocks = 0;
   m_compiled_hot_blocks = 0;
+  m_revived_blocks = 0;
   m_first_runs = 0;
   m_slow_dispatches = 0;
   m_slices = 0;
@@ -282,6 +289,13 @@ bool JitArm11::Init()
   m_watches_left.clear();
   m_branch_history.Clear();
   m_step_count = 0;
+  m_known_assumptions.clear();
+  m_assumptions_changed = true;
+  m_blocks_until_memory_check = 0;
+  m_has_to_load_code = true;
+  m_has_code_file = false;
+  m_num_loaded_blocks = 0;
+  m_num_new_blocks = 0;
 
   // The dispatcher and its entry and exit go at the start of the region; blocks use the rest,
   // which is all that ClearCache clears.
@@ -292,6 +306,8 @@ bool JitArm11::Init()
   m_catches_aborts = !m_is_compatible && TestAccessExits();
   UseRegion(code_region, size);
   GenerateAsmRoutines();
+  m_routines_checksum =
+      Common::ComputeCRC32(code_region, static_cast<size_t>(GetCodePtr() - code_region));
   u8* const blocks = reinterpret_cast<u8*>((reinterpret_cast<uintptr_t>(GetCodePtr()) + 63) & ~63U);
   UseRegion(blocks, size - static_cast<size_t>(blocks - code_region));
   u8* const hot_blocks = code_region + size - size / 4;
@@ -316,6 +332,7 @@ bool JitArm11::Init()
 
   if (!m_block_cache.Init())
     return false;
+  m_context.lines_with_blocks = m_block_cache.GetBlockBitSet();
 
   code_block.m_stats = &js.st;
   code_block.m_gpa = &js.gpa;
@@ -332,6 +349,7 @@ bool JitArm11::Init()
 void JitArm11::Shutdown()
 {
   LogProfile();
+  SaveCode();
   CpuProfile::s_mark = &CpuProfile::s_first_mark;
   m_block_cache.Shutdown();
   FreeDispatchTable();
@@ -499,7 +517,9 @@ void JitArm11::PrepareToRun()
     m_clear_requested = true;
   }
   if (m_clear_requested)
-    ClearCache();
+    SetBlocksAside(false);
+  if (m_assumptions_changed)
+    UpdateAssumptions();
 }
 
 // At the end of a timing slice, between two blocks: whether the code can go on with the next one
@@ -526,6 +546,9 @@ bool JitArm11::StartNextSlice()
 
 void JitArm11::Run()
 {
+  // (What runs before this only gets the game from the disc.)
+  if (std::exchange(m_has_to_load_code, false))
+    LoadCode();
   auto& core_timing = m_system.GetCoreTiming();
   const CPU::State* const state_ptr = m_system.GetCPU().GetStatePtr();
   const CpuProfile::Scope outside(CpuProfile::Activity::Compile);
@@ -573,19 +596,26 @@ void JitArm11::RunCode(const u8* entry)
 
 void JitArm11::RunBlock()
 {
-  if (IsFirstRun(m_ppc_state.pc))
+  const u32 address = m_ppc_state.pc;
+  const bool is_first_run = IsFirstRun(address);
+  const u8* entry = is_first_run ? nullptr : m_block_cache.Dispatch();
+  if (entry)
+    ++m_slow_dispatches;
+  else if (MayHaveKeptBlock(address, is_first_run))
+    entry = ReviveBlock();
+
+  if (entry)
+  {
+    RememberInDispatchTable(address, entry);
+    RunCode(entry);
+  }
+  else if (is_first_run)
   {
     InterpretBlock();
   }
-  else if (const u8* const entry = m_block_cache.Dispatch())
-  {
-    ++m_slow_dispatches;
-    RememberInDispatchTable(m_ppc_state.pc, entry);
-    RunCode(entry);
-  }
   else
   {
-    Jit(m_ppc_state.pc);
+    Jit(address);
   }
 }
 
@@ -762,7 +792,11 @@ bool JitArm11::MakeRoom(CodeRing* ring, size_t size)
     else
     {
       const BlockHeader& header = *GetHeader(ring->oldest_block);
-      if (header.block)
+      if (header.block && header.block->is_kept)
+      {
+        m_block_cache.EraseKeptBlock(*header.block);
+      }
+      else if (header.block)
       {
         // It has to prove once more that it's hot.
         if (is_hot)
@@ -867,6 +901,7 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
       Common::AlignUp(static_cast<size_t>(b->near_end - begin), sizeof(BlockHeader));
   ring->next_block = std::min(begin + size, ring->oldest_block);
   *GetHeader(begin) = {.block = b, .next = ring->next_block};
+  m_steady_unchecked |= m_unchecked_guests;
 
   // Linking patches the new block's exits (flushed with the block) and other blocks' exits to it.
   // FlushCode takes care of those, and of the exits to blocks that made room for this one.
@@ -875,6 +910,7 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
   m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
   m_new_block_begin = m_new_block_end = nullptr;
   FlushCode(code_begin, b->near_end);
+  PrepareToKeep(b);
   return true;
 }
 
@@ -890,6 +926,7 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
   m_far_code.clear();
   m_access_exits.clear();
   m_exit_formats.clear();
+  m_unchecked_guests = 0;
   m_block_ended = false;
 
   AnalyzeBlock(next_pc);
@@ -1810,4 +1847,9 @@ void JitArm11::ClearCache()
   m_clear_requested = false;
   RefreshConfig();
   Host_JitCacheInvalidation();
+}
+
+void JitArm11::ClearSafe()
+{
+  SetBlocksAside(true);
 }

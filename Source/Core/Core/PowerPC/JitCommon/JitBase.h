@@ -218,6 +218,10 @@ public:
 
   virtual void Jit(u32 em_address) = 0;
 
+  // After a change of the address translation, or of anything else that all blocks rely on. Running
+  // code can call this.
+  virtual void ClearSafe() { GetBlockCache()->Clear(); }
+
   virtual void EraseSingleBlock(const JitBlock& block) = 0;
 
   // Memory region name, free size, and fragmentation ratio

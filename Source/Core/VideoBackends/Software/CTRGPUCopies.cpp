@@ -4,7 +4,13 @@
 #include "VideoBackends/Software/CTRGPUInternal.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include <fmt/format.h>
 
 #include "Common/Logging/Log.h"
 #include "Core/HW/Memmap.h"
@@ -47,6 +53,29 @@ struct EfbCopy
 
 std::array<EfbCopy, 24> s_copies;
 u64 s_next_stamp = 0;
+
+// Copies that change emulated RAM make the game wait for the video core. So there's a line in the
+// log about the first ones: only one for each address, as most copies are made in every frame.
+std::array<u32, 16> s_logged_addresses;
+size_t s_num_logged = 0;
+
+std::string Describe(u32 address, u32 width, u32 height, TextureFormat format)
+{
+  return fmt::format("{:08x} ({}x{}, format {})", address, width, height, u32(format));
+}
+
+void LogCopyToRam(const EfbCopy& copy, std::string_view reason)
+{
+  const auto logged = std::span(s_logged_addresses).first(s_num_logged);
+  if (logged.size() == s_logged_addresses.size() ||
+      std::ranges::find(logged, copy.address) != logged.end())
+  {
+    return;
+  }
+  s_logged_addresses[s_num_logged++] = copy.address;
+  NOTICE_LOG_FMT(VIDEO, "EFB copy to {}: {}",
+                 Describe(copy.address, copy.width, copy.height, copy.format), reason);
+}
 
 void ReleaseTexture(EfbCopy& copy)
 {
@@ -391,11 +420,8 @@ const C3D_Tex* FindCopyTexture(u32 address, u32 size, TextureFormat format, u32 
     }
     // Used in another way than as the texture it was made for (another format, or as a part of a
     // larger texture). That needs the pixels in RAM: the next copies to this place go there.
-    INFO_LOG_FMT(VIDEO,
-                 "EFB copy at {:08x} ({}x{}, format {}) used as {:08x} ({}x{}, format {}): "
-                 "copying it to RAM from now on",
-                 copy.address, copy.width, copy.height, u32(copy.format), address, width, height,
-                 u32(format));
+    LogCopyToRam(copy, fmt::format("used as {}, so it goes to RAM from now on",
+                                   Describe(address, width, height, format)));
     ReleaseTexture(copy);
     copy.to_ram = true;
   }
@@ -451,7 +477,10 @@ bool CopyEfb(const FramebufferCopyResolvedData& copy)
   entry.overwritten = false;
   entry.copied_frame = GetPictureCount();
   if (!g_ActiveConfig.bSkipEFBCopyToRam || raw.dest_stride < copy.bytes_per_row)
+  {
+    LogCopyToRam(entry, "goes to RAM");
     entry.to_ram = true;
+  }
   if (entry.to_ram)
   {
     ReleaseTexture(entry);
@@ -478,7 +507,11 @@ bool CopyEfb(const FramebufferCopyResolvedData& copy)
   if (!has_stamp || !known)
     WriteStamp(entry, ram);
   if (!has_stamp)
+  {
+    if (used_before)
+      LogCopyToRam(entry, "the game has put something else there since the last one");
     fifo.OnRamWrite();
+  }
   return true;
 }
 
@@ -490,5 +523,6 @@ void ReleaseCopies()
       C3D_TexDelete(&copy.tex);
     copy = EfbCopy();
   }
+  s_num_logged = 0;
 }
 }  // namespace SW::CTRGPU

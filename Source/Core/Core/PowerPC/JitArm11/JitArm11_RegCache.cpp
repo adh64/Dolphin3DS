@@ -1384,7 +1384,7 @@ s32 JitArm11::ChooseGlobals(u32 guest) const
 
 void JitArm11::EmitSteadyGuestUpdates(u32 resume_pc, u32 cycles)
 {
-  m_steady_unchecked |= m_steady_written & ~m_steady;
+  m_unchecked_guests |= m_steady_written & ~m_steady;
   for (u32 index = 0; index < STEADY_GUESTS.size(); ++index)
   {
     if (((m_steady & m_steady_written) >> index & 1) == 0)
@@ -1425,7 +1425,7 @@ void JitArm11::UpdateSteadyGuests()
   if (!ram.usable)
   {
     // (All code has to go for this reason already.)
-    m_steady = 0;
+    m_assumptions_changed |= std::exchange(m_steady, 0) != 0;
     return;
   }
   for (u32 index = 0; index < STEADY_GUESTS.size(); ++index)
@@ -1455,6 +1455,7 @@ void JitArm11::UpdateSteadyGuests()
     {
       // Blocks that change it without a check have to go first.
       m_steady |= bit;
+      m_assumptions_changed = true;
       if ((m_steady_unchecked & bit) != 0)
         m_clear_requested = true;
     }

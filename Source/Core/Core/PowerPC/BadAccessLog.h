@@ -31,6 +31,7 @@ public:
   // Comes before the exception that this raises.
   void AddJump(Core::System& system, u32 address);
   u64 GetCount() const { return m_count; }
+  bool IsEmpty() const { return m_count == 0 && m_jumps == 0; }
 
 private:
   // The instructions that have been in the log.

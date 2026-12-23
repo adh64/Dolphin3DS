@@ -641,6 +641,7 @@ static int GameMain(int argc, char** argv)
   const u32 only = getenv("ONLY") ? strtoul(getenv("ONLY"), nullptr, 16) : 0;
   const int shown_case = getenv("CASE") ? atoi(getenv("CASE")) : -1;
   const int max_failures = getenv("FAILURES") ? atoi(getenv("FAILURES")) : 20;
+  const bool has_sessions = getenv("SESSIONS") != nullptr;
   ChooseMultiplyAdds();
   g_nan_to_zero = true;
   g_abi_compare = g_abi;
@@ -678,6 +679,8 @@ static int GameMain(int argc, char** argv)
     g_jit->ClearCache();
     for (u32 i = 0; i < cases && failures < max_failures; ++i)
     {
+      if (has_sessions && i % 200 == 199)
+        RestartSession();
       const u32 entry = only ? only : program.entries[r.U(program.entries.size())];
       // Several calls in a row, so that the JIT finds out more and more about it.
       const u32 repeats = 1 + r.U(8);

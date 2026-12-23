@@ -710,10 +710,12 @@ elseif(NINTENDO_3DS)
     PowerPC/JitArm11/JitArm11_AccessExits.cpp
     PowerPC/JitArm11/JitArm11_Analysis.cpp
     PowerPC/JitArm11/JitArm11_Branch.cpp
+    PowerPC/JitArm11/JitArm11_CodeFile.cpp
     PowerPC/JitArm11/JitArm11_DrawCode.cpp
     PowerPC/JitArm11/JitArm11_FloatingPoint.cpp
     PowerPC/JitArm11/JitArm11_FPRCache.cpp
     PowerPC/JitArm11/JitArm11_Integer.cpp
+    PowerPC/JitArm11/JitArm11_KeptBlocks.cpp
     PowerPC/JitArm11/JitArm11_LastSteps.cpp
     PowerPC/JitArm11/JitArm11_LoadStore.cpp
     PowerPC/JitArm11/JitArm11_LoadStoreFloating.cpp

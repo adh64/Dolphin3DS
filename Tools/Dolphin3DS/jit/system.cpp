@@ -327,7 +327,7 @@ bool FreeLargeBlock(void*)
 }
 size_t GetFreeAppMemory()
 {
-  return 100 << 20;
+  return g_free_memory;
 }
 }  // namespace Common::CTR
 
@@ -528,6 +528,25 @@ CommandProcessor::CommandProcessorManager& Core::System::GetCommandProcessor() c
 // be read like any other.
 #include <mbedtls/base64.h>
 #include <zlib.h>
+uLong crc32_z(uLong crc, const Bytef* data, size_t size)
+{
+  static const std::array<u32, 256> s_table = [] {
+    std::array<u32, 256> table;
+    for (u32 i = 0; i < table.size(); ++i)
+    {
+      table[i] = i;
+      for (u32 bit = 0; bit < 8; ++bit)
+        table[i] = table[i] >> 1 ^ (table[i] & 1 ? 0xEDB88320 : 0);
+    }
+    return table;
+  }();
+  if (!data)
+    return 0;
+  crc = ~crc;
+  for (; size != 0; --size)
+    crc = crc >> 8 ^ s_table[(crc ^ *data++) & 0xFF];
+  return ~crc;
+}
 uLong compressBound(uLong size)
 {
   return size + (size / 0xFFFF + 1) * 5 + 6;
