@@ -8,6 +8,7 @@
 #include <functional>
 #include <iosfwd>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -78,6 +79,9 @@ public:
   // Memory region name, free size, and fragmentation ratio
   using MemoryStats = std::pair<std::string_view, std::pair<std::size_t, double>>;
   std::vector<MemoryStats> GetMemoryStats() const;
+
+  // For the log, when the game has crashed.
+  std::string DescribeLastSteps() const;
 
   // Disassemble the recompiled code from a JIT block. Returns the disassembled instruction count.
   std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const;

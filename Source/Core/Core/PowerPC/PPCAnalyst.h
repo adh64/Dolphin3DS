@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -149,6 +150,9 @@ struct CodeBlock
 
   // Did we have a memory_exception?
   bool m_memory_exception = false;
+
+  // From AnalyzeUsualPath: does a busy wait loop start where the block ends?
+  bool m_leads_to_busy_wait = false;
 
   // Which GQRs this block uses, if any.
   BitSet8 m_gqr_used;
@@ -333,6 +337,11 @@ private:
   void AddInstruction(CodeBlock* block, CodeOp* op, u32 address, UGeckoInstruction inst) const;
   void FinishBlock(CodeBlock* block, CodeOp* code, u32 instructions) const;
   bool IsBusyWaitLoop(CodeBlock* block, CodeOp* code, size_t instructions) const;
+  // Whether these instructions, which lead from the start of a block back to it, are a busy wait
+  // loop that starts at another one of them. (That's so if the block starts after a call within the
+  // loop: what the call returned is still used, but the next round loads it again.) call_of: which
+  // of the block's calls each instruction belongs to.
+  std::optional<u32> FindStartOfBusyWait(CodeOp* code, std::span<const u8> call_of) const;
   bool IsShortFunction(u32 address) const;
 
   // The usual path from an address, before a block is made of it.

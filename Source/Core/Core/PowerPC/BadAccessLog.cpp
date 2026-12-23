@@ -12,11 +12,14 @@
 
 #include <fmt/format.h>
 
+#include "Common/Align.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/Swap.h"
 #include "Core/HW/Memmap.h"
+#include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 
@@ -25,6 +28,7 @@ namespace PowerPC
 namespace
 {
 constexpr size_t MAX_REPORTS = 12;
+constexpr u32 MAX_JUMP_REPORTS = 2;
 constexpr size_t MAX_CALLS = 16;
 constexpr size_t CALLS_WITH_CODE = 4;
 constexpr u32 WORDS_PER_LINE = 8;
@@ -143,5 +147,36 @@ void BadAccessLog::Add(Core::System& system, u32 address, bool write)
   }
   m_reported.push_back(pc);
   WARN_LOG_FMT(MASTER_LOG, "Invalid {} {:08x} at {:08x}. {}", kind, address, pc, Describe(system));
+}
+
+void BadAccessLog::AddJump(Core::System& system, u32 address)
+{
+  const PowerPCState& state = system.GetPPCState();
+  // For games that use a page table, it's normal that there's no memory yet.
+  if (state.spr[SPR_SDR] != 0 || m_jumps++ >= MAX_JUMP_REPORTS)
+    return;
+
+  Memory::MemoryManager& memory = system.GetMemory();
+  std::string text = Describe(system);
+  text += "\nThe stack:";
+  AddWords(&text, memory, Common::AlignDown(u32(state.gpr[1]), 32) - 128, 96);
+  // Where the SDK keeps the address of the registers of the current thread or interrupt handler.
+  constexpr u32 CURRENT_CONTEXT = 0x800000D4;
+  constexpr u32 CONTEXT_WORDS = 0x72;
+  if (const std::optional<u32> context = ReadWord(memory, CURRENT_CONTEXT))
+  {
+    text += "\nThe current context:";
+    AddWords(&text, memory, *context, CONTEXT_WORDS);
+  }
+  WARN_LOG_FMT(MASTER_LOG, "The game went on at {:08x}, where there's no code. {}", address, text);
+  WARN_LOG_FMT(MASTER_LOG, "The last exceptions, {}",
+               system.GetPowerPC().GetExceptionHistory().Describe());
+  WARN_LOG_FMT(MASTER_LOG, "{}", system.GetJitInterface().DescribeLastSteps());
+  if (m_jumps == 1)
+  {
+    PanicAlertFmtT("The game has crashed: it went on at {0:#010x}, where there's no code. This is "
+                   "probably a mistake of the emulator's. dolphin.log has the details.",
+                   address);
+  }
 }
 }  // namespace PowerPC

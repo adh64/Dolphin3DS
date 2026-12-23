@@ -754,65 +754,105 @@ static bool DoesBranchUseCtr(CodeOp* code)
     return false;
 }
 
+namespace
+{
+// Very basic algorithm to detect busy wait loops:
+//   * It loops to itself and does not contain any other branches.
+//   * It does not write to memory.
+//   * It only reads from registers it wrote to earlier in the loop, or it
+//     does not write to these registers.
+//
+// Would benefit a lot from basic inlining support - a lot of the most
+// used busy loops are DSP register interactions, which are bl/cmp/bne
+// (with the bl target a pure function that follows the above rules). We
+// don't detect these at the moment. (AnalyzeUsualPath does, as such a function is in its blocks.)
+class BusyWaitRules
+{
+public:
+  // Whether a busy wait loop may go on with this instruction.
+  bool Allow(CodeOp* op)
+  {
+    const bool is_conditional = m_conditional != 0;
+    if (is_conditional)
+      --m_conditional;
+
+    if (op->opinfo->type == OpType::Branch)
+    {
+      if (op->branchAction == BranchAction::Skip || op->branchAction == BranchAction::SkipElse)
+        m_conditional = op->skipCount;
+      return !DoesBranchUseCtr(op);
+    }
+    // A `nop` is actually a `ori r0, r0, 0`, which would violate the rules (unless `r0` was written
+    // earlier).
+    if (op->inst.hex == 0x60000000)
+      return true;
+    // In the future, some subsets of other instruction types might get
+    // supported. Right now, only try loops that have this very
+    // restricted instruction set.
+    if (op->opinfo->type != OpType::Integer && op->opinfo->type != OpType::Load)
+      return false;
+
+    for (int reg : op->regsIn)
+    {
+      if (reg != -1 && !m_written_regs[reg])
+        m_write_disallowed_regs[reg] = true;
+    }
+    for (int reg : op->regsOut)
+    {
+      if (reg == -1)
+        continue;
+      if (m_write_disallowed_regs[reg])
+        return false;
+      // If the instruction may be skipped, the register can still have its old value.
+      if (!is_conditional)
+        m_written_regs[reg] = true;
+    }
+    return true;
+  }
+
+private:
+  std::bitset<32> m_write_disallowed_regs;
+  std::bitset<32> m_written_regs;
+  // How many of the next instructions may be skipped.
+  u32 m_conditional = 0;
+};
+}  // namespace
+
 bool PPCAnalyzer::IsBusyWaitLoop(CodeBlock* block, CodeOp* code, size_t instructions) const
 {
-  // Very basic algorithm to detect busy wait loops:
-  //   * It loops to itself and does not contain any other branches.
-  //   * It does not write to memory.
-  //   * It only reads from registers it wrote to earlier in the loop, or it
-  //     does not write to these registers.
-  //
-  // Would benefit a lot from basic inlining support - a lot of the most
-  // used busy loops are DSP register interactions, which are bl/cmp/bne
-  // (with the bl target a pure function that follows the above rules). We
-  // don't detect these at the moment.
-  std::bitset<32> write_disallowed_regs;
-  std::bitset<32> written_regs;
+  if (code[instructions].branchTo != block->m_address)
+    return false;
+  BusyWaitRules rules;
   for (size_t i = 0; i <= instructions; ++i)
   {
     if (!m_finds_register_use)
       SetGPRUse(&code[i]);
-    if (code[i].opinfo->type == OpType::Branch)
-    {
-      if (DoesBranchUseCtr(&code[i]))
-        return false;
-      if (code[i].branchTo == block->m_address && i == instructions)
-        return true;
-    }
-    // A `nop` is actually a `ori r0, r0, 0`, which would violate the rules (unless `r0` was written
-    // earlier).
-    else if (code[i].inst.hex == 0x60000000)
-    {
-      continue;
-    }
-    else if (code[i].opinfo->type != OpType::Integer && code[i].opinfo->type != OpType::Load)
-    {
-      // In the future, some subsets of other instruction types might get
-      // supported. Right now, only try loops that have this very
-      // restricted instruction set.
+    if (!rules.Allow(&code[i]))
       return false;
-    }
-    else
-    {
-      for (int reg : code[i].regsIn)
-      {
-        if (reg == -1)
-          continue;
-        if (written_regs[reg])
-          continue;
-        write_disallowed_regs[reg] = true;
-      }
-      for (int reg : code[i].regsOut)
-      {
-        if (reg == -1)
-          continue;
-        if (write_disallowed_regs[reg])
-          return false;
-        written_regs[reg] = true;
-      }
-    }
   }
-  return false;
+  return code[instructions].opinfo->type == OpType::Branch;
+}
+
+std::optional<u32> PPCAnalyzer::FindStartOfBusyWait(CodeOp* code, std::span<const u8> call_of) const
+{
+  const u32 instructions = static_cast<u32>(call_of.size());
+  if (!m_finds_register_use)
+  {
+    for (CodeOp& op : std::span(code, instructions))
+      SetGPRUse(&op);
+  }
+  for (u32 start = 1; start < instructions; ++start)
+  {
+    if (call_of[start] != 0 || code[start].address == code[start - 1].address + 4)
+      continue;
+    BusyWaitRules rules;
+    u32 i = 0;
+    while (i < instructions && rules.Allow(&code[(start + i) % instructions]))
+      ++i;
+    if (i == instructions)
+      return start;
+  }
+  return std::nullopt;
 }
 
 void InstructionReader::Clear()
@@ -1058,6 +1098,7 @@ void PPCAnalyzer::BeginBlock(u32 address, CodeBlock* block) const
   // Reset our block state
   block->m_broken = false;
   block->m_memory_exception = false;
+  block->m_leads_to_busy_wait = false;
   block->m_num_instructions = 0;
   block->m_gqr_used = BitSet8(0);
   block->m_physical_addresses.clear();
@@ -1785,6 +1826,13 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
   // Where another path that isn't rare may join. That ends the block, unless it goes around.
   Common::SmallVector<u32, MAX_JOINS> joins;
 
+  const auto end_before = [&](u32 instruction) {
+    for (const CodeOp& op : std::span(code, count).subspan(instruction))
+      block->m_stats->numCycles -= op.opinfo->num_cycles;
+    count = instruction;
+    address = code[instruction].address;
+  };
+
   while (!found_exit && (count < MAX_USUAL_PATH || count < skip_end))
   {
     const u8 call = calls[returns.GetDepth()];
@@ -1792,6 +1840,15 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
     {
       if (address == block->m_address && call == 0)
       {
+        if (round_start == 0)
+        {
+          if (const std::optional<u32> start = FindStartOfBusyWait(code, call_of))
+          {
+            end_before(*start);
+            block->m_leads_to_busy_wait = true;
+            break;
+          }
+        }
         if (rounds_left == 0)
           break;
         --rounds_left;
@@ -1811,12 +1868,7 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
       {
         start = FindStartOfPiece(code, start);
         if (start >= code + MIN_BLOCK_BEFORE_LOOP)
-        {
-          for (const CodeOp* op = start; op != code + count; ++op)
-            block->m_stats->numCycles -= op->opinfo->num_cycles;
-          count = static_cast<u32>(start - code);
-          address = start->address;
-        }
+          end_before(static_cast<u32>(start - code));
         break;
       }
     }

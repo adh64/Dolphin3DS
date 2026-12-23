@@ -54,6 +54,8 @@ struct alignas(32) JitArm11Context
   // after a branch in the block that used it up.
   Common::CTR::CpuProfile::Mark mark{};
   const u8* slice_end = nullptr;
+  // Where the code was left the last time.
+  const u8* exit = nullptr;
   // Where the entries that calls leave on the stack begin (see JitArm11::EmitCallExit).
   const void* return_stack = nullptr;
   // Nobody will see the frame that the game is drawing (see DrawCode::Skipper).

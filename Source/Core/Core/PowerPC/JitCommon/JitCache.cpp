@@ -538,6 +538,17 @@ void JitBaseBlockCache::WriteDestroyBlock(const JitBlock& block)
 // Can be faster by doing a queue for blocks to link up, and only process those
 // Should probably be done
 
+std::vector<u32> JitBaseBlockCache::GetSources(u32 address) const
+{
+  std::vector<u32> sources;
+  if (const auto it = links_to.find(address); it != links_to.end())
+  {
+    for (const JitBlock* const block : it->second)
+      sources.push_back(block->effectiveAddress);
+  }
+  return sources;
+}
+
 void JitBaseBlockCache::LinkBlockExits(JitBlock& block)
 {
   for (auto& e : block.linkData)

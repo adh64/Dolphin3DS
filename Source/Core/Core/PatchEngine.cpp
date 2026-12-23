@@ -26,6 +26,7 @@
 #include "Core/AchievementManager.h"
 #include "Core/ActionReplay.h"
 #include "Core/CheatCodes.h"
+#include "Core/Config/MainSettings.h"
 #include "Core/Config/SessionSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
@@ -323,11 +324,27 @@ static void ApplyStartupPatches(Core::System& system)
   ApplyPatches(guard, s_on_frame);
 }
 
+// Without any, there's no need to wait for a good moment, which may take a while.
+static bool HasFramePatches()
+{
+  const auto is_enabled = [](const Patch& patch) { return patch.enabled; };
+  if (std::ranges::any_of(s_on_frame, is_enabled))
+    return true;
+  {
+    std::lock_guard lock(s_on_frame_memory_mutex);
+    if (!s_on_frame_memory.empty())
+      return true;
+  }
+  return Config::AreCheatsEnabled();
+}
+
 bool ApplyFramePatches(Core::System& system)
 {
   const auto& ppc_state = system.GetPPCState();
 
   ASSERT(Core::IsCPUThread());
+  if (!HasFramePatches())
+    return true;
   Core::CPUThreadGuard guard(system);
 
   // Because we're using the VI Interrupt to time this instead of patching the game with a

@@ -38,8 +38,10 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | --- | --- |
 | `jit-programs-*` | C and C++ programs from GCC and Clang with different settings, and random ones from [Csmith](https://github.com/csmith-project/csmith). They run with Dolphin's interpreter and with the real JIT, whose ARM11 code runs in a small simulator. Registers and memory have to be the same |
 | `jit-system-*` | A small operating system with threads, interrupts, timers and exceptions, written the way the GameCube's is. It checks itself |
-| `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers. Some programs have many accesses to arrays, with addresses that come from an index or from pointers that move |
+| `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers. Some programs have many accesses to arrays, with addresses that come from an index or from pointers that move. In others, functions with stack frames call each other |
 | `jit-frames` | [Boost](../../docs/How-It-Works.md#boost) with a small game that draws the way real ones do. The functions that only draw have to be skipped, none of the others may be, and everything else in the game has to stay as it was |
+| `jit-waits` | Loops in which a game waits for an interrupt, in different ways. The JIT has to skip that time, but not in loops that do something meanwhile |
+| `jit-formats` | Loops with matrices and vectors that get NaNs, tiny numbers or doubles at first, where single floats are usual. The JIT must never leave them to the interpreter, and has to be as fast as ever once the numbers are usual again |
 | `jit-time` | The time base register |
 | `vertices` | Vertices in random formats, with random matrices, lights and texture coordinates. What the vertex converter and the shader for the 3DS GPU make of them has to be the same as with Dolphin's vertex loader, transform unit and clipper |
 | `vertices-changes` | The same if the converter is only told what changed since the last draw |
@@ -55,6 +57,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `ahead` | Made-up games and the video core on two real threads, with the games running ahead of the video. Some of them don't like that |
 | `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port |
 | `mixer` | A made-up game with sound: mixing on another core has to give the same memory, mails and interrupts as mixing right away |
+| `output` | What goes to the 3DS's speakers. Made-up sounds of all sources come and go, at times too slowly. The mixer has to make the same of them as Dolphin's, but silent sources may not take any time |
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
 | `buttons` | The 3DS build itself: each button arrives at the GameCube controller, the Wii Remote and the Nunchuk |
 
@@ -71,12 +74,19 @@ with finding the reason (all of them are environment variables, unless they are 
 | `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it. With `MIN=1`, it's reduced to the instructions that matter first. The settings have to be those of the test that failed: `ABI=1`, `IRQ=997`, `ARRAYS=50` and so on |
 | `jit ELF` | `WATCH=80001234` lists what writes to this address, `TRACEPC=1` every jump. `SHOW=1` prints what the program says |
 | `jit frames ELF` | `SHOW=1` prints which functions were called from where and why they can or can't be skipped, `LOG=file` writes Dolphin's log, `LEARN=ticks` is when the game gets watched |
+| `jit waits ELF` | `KIND=n` runs only one of the loops, `SHOW=1` prints how much of the time was skipped in each, `PATHS=1` the way through each hot block |
+| `jit formats ELF` | `SHOW=1` prints how fast the loops are with each kind of numbers |
 | `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |
 | `vertices` | The third argument is how many failures it shows |
 | `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |
 | `timing`, `fifo` | `CASE=n` with `OPS=1` (`timing`), `DUMP=n` with `OPS=1` (`fifo`) |
 
-Three more tests aren't part of `run-tests.py`, as there's no simple right or wrong for them:
+One more test needs the log of a real game: `jit game SEED COUNT dolphin.log` calls each function that the
+log has the code of, with made-up arguments in made-up memory, and compares what the interpreter and the JIT
+make of it. `ONLY=80012345` tries only that function, `CASES=n` is how many calls there are for each seed.
+With `TIERS=1`, `FIRSTRUNS=1`, `ABI=1` and `IRQ=n`, the JIT does what it does on a 3DS.
+
+Three others aren't part of `run-tests.py`, as there's no simple right or wrong for them:
 
 - `gpu pixels CASES SEED` compares the colours of random materials with Dolphin's. The 3DS GPU can't do all
   that a GameCube can, so a few of them are only close.
@@ -143,6 +153,6 @@ Three differences are known and allowed for:
 | `arm` | A simulator for the ARM11 code that the JIT and the vertex converter write |
 | `gpu` | The model of the 3DS GPU and the tests with it |
 | `vertices`, `copies`, `commands`, `ahead`, `frameskip` | Video |
-| `mixer`, `voices` | Sound |
+| `mixer`, `output`, `voices` | Sound |
 | `timing`, `fifo`, `original.patch` | Tests against the code from before the port. The patch makes that compile in here |
 | `elf` | Runs functions of the finished 3DS build, one ARM instruction at a time |

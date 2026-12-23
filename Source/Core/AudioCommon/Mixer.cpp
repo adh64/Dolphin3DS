@@ -66,6 +66,8 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
   constexpr u32 INDEX_HALF = 0x80000000;
   constexpr DT_s FADE_IN_RC = DT_s(0.008);
   constexpr DT_s FADE_OUT_RC = DT_s(0.064);
+  // It takes more than this to change a sample by 1.
+  constexpr float INAUDIBLE_VOLUME = 1.0f / (1 << 18);
 
   // We need at least a double because the index jump has 24 bits of fractional precision.
   const double out_sample_rate = m_mixer->m_output_sample_rate;
@@ -100,6 +102,19 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
 
   while (num_samples-- > 0)
   {
+    // Without new samples, the last ones are repeated and fade out. After most of a second, all
+    // that matters is when the next granule begins. Most games only ever use one or two of the
+    // FIFOs, and mixing the silence of all others takes a third of the time of a 3DS core.
+    if (fade_audio && m_fade_volume < INAUDIBLE_VOLUME && index_jump != 0)
+    {
+      const u32 distance = INDEX_HALF - (m_current_index & (INDEX_HALF - 1));
+      const std::size_t skipped =
+          std::min(num_samples, static_cast<std::size_t>((distance - 1) / index_jump));
+      m_current_index += static_cast<u32>(skipped) * index_jump;
+      num_samples -= skipped;
+      samples += skipped * 2;
+    }
+
     // The indexes for the front and back buffers are offset by 50% of the granule size.
     // We use the modular nature of 32-bit integers to wrap around the granule size.
     m_current_index += index_jump;

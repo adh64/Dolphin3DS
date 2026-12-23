@@ -147,6 +147,10 @@ void Interpreter::rfi(Interpreter& interpreter, UGeckoInstruction inst)
     return;
   }
 
+#ifdef __3DS__
+  interpreter.m_system.GetPowerPC().GetExceptionHistory().Add(ppc_state, true);
+#endif
+
   // Restore saved bits from SRR1 to MSR.
   // Gecko/Broadway can save more bits than explicitly defined in ppc spec
   const u32 mask = 0x87C0FFFF;

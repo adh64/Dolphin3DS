@@ -1004,7 +1004,7 @@ void JitArm11::AnalyzeBases()
     if (op.skip)
       continue;
     const u32 ra = op.inst.RA;
-    const bool has_base = IsBaseAccess(op.inst);
+    const bool has_base = IsBaseAccess(op.inst) && !info.restores_return_address;
     if (has_base || IsIndexedAccess(op.inst))
     {
       const auto noted = m_access_targets.find(op.address);
@@ -1208,7 +1208,7 @@ void JitArm11::AnalyzeCalls()
   m_followed_calls.clear();
   s16 call = NO_CALL;
   // The last instruction in the current function that has set LR, if that's a mtlr.
-  OpInfo* sets_lr = nullptr;
+  std::optional<u32> sets_lr;
   for (u32 i = 0; i < code_block.m_num_instructions; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
@@ -1222,25 +1222,45 @@ void JitArm11::AnalyzeCalls()
       // (So whatever that mtlr has got from the stack is what the call put into LR.)
       if (sets_lr)
       {
-        sets_lr->restores_return_address = true;
-        sets_lr->effects.in = {};
+        m_op_info[*sets_lr].restores_return_address = true;
+        if (OpInfo* const load = FindReturnAddressLoad(*sets_lr))
+        {
+          load->restores_return_address = true;
+          load->effects.in = {};
+        }
       }
       call = m_followed_calls[call].caller;
-      sets_lr = nullptr;
+      sets_lr.reset();
     }
     else if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 467 && GetSPR(op.inst) == SPR_LR)  // mtspr
     {
-      sets_lr = &info;
+      sets_lr = i;
     }
     else if (op.branchAction == PPCAnalyst::BranchAction::Follow && op.inst.LK &&
              op.branchTo != op.address + 4)
     {
       m_followed_calls.push_back({.return_address = op.address + 4, .caller = call});
       call = static_cast<s16>(m_followed_calls.size() - 1);
-      sets_lr = nullptr;
+      sets_lr.reset();
     }
   }
   m_call_at_end = call;
+}
+
+// The lwz that gets the return address from the stack for this mtlr. (The register is needed until
+// then: the block may be left between the two.)
+JitArm11::OpInfo* JitArm11::FindReturnAddressLoad(u32 mtlr)
+{
+  const u64 guest = LiveGuest(m_code_buffer[mtlr].inst.RS);
+  for (u32 i = mtlr; i-- > 0 && m_op_info[i].call == m_op_info[mtlr].call;)
+  {
+    OpInfo& info = m_op_info[i];
+    if (m_code_buffer[i].skip || (info.effects.out.regs & guest) == 0)
+      continue;
+    const bool is_load = m_code_buffer[i].inst.OPCD == 32;
+    return is_load && !info.conditional && !info.hooked ? &info : nullptr;
+  }
+  return nullptr;
 }
 
 void JitArm11::AnalyzeBlock(u32 next_pc)

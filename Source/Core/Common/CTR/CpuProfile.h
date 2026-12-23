@@ -73,7 +73,6 @@ private:
 // MAX_VIDEO_PHASES. Start() forgets what was found before.
 constexpr u32 MAX_VIDEO_PHASES = 8;
 void Start(const std::atomic<u32>* video_phase);
-// On the main thread, once the game has stopped.
 void Stop();
 
 // How often each kind of work was found, since Start().

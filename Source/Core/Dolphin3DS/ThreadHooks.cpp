@@ -134,7 +134,8 @@ extern "C" void Dolphin3DS_OnThreadNamed(const char* name)
   }
 
   // The emulated CPU may have to wait for this one. It shares its core with threads that can be
-  // busy for a while, for example to decompress what they read from the disc.
+  // busy for a while: to decompress what they read from the disc, or to mix what's played in the
+  // next 20 ms (NDSPStream, WORKER_PRIORITY - 1). None of that is as urgent.
   if (thread_name == "DSP HLE work")
-    svcSetThreadPriority(CUR_THREAD_HANDLE, WORKER_PRIORITY - 1);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, WORKER_PRIORITY - 2);
 }

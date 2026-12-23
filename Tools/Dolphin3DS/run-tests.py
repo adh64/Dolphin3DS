@@ -31,13 +31,14 @@ JIT_SETTINGS = {
 }
 
 # What there's more of in random programs, in percent: accesses to arrays and loops with pointers,
-# or short branches. The last ones keep to the rules for function calls, start in the interpreter,
-# and only sometimes take the usual path of their hot blocks.
+# or short branches, or functions with a stack frame, which call others. The last ones keep to the
+# rules for function calls, start in the interpreter, and only sometimes take the usual path of their
+# hot blocks.
 RANDOM_PROGRAMS = [
-    {},
+    {"FRAMES": "80"},
     {"ARRAYS": "50"},
     {"ARRAYS": "40", "SKIPS": "20"},
-    {"ABI": "1", "FIRSTRUNS": "1", "HISTORY": "60"},
+    {"ABI": "1", "FIRSTRUNS": "1", "FRAMES": "50", "HISTORY": "60"},
 ]
 
 # LEARN is when to find out which code can be skipped.
@@ -48,6 +49,9 @@ FRAMES_SETTINGS = [
     {"IRQ": "7001", "LEARN": "300000"},
     {"IRQ": "33000", "LEARN": "5000000", "COMPAT": "1"},
 ]
+
+# Also for the programs whose numbers are unusual at first.
+WAITS_SETTINGS = [{"ABI": "1"}, {"TIERS": "1"}, {"TIERS": "1", "FIRSTRUNS": "1"}]
 
 
 @dataclasses.dataclass
@@ -120,6 +124,16 @@ def tests(programs, guests, elf, scale, seed):
         if settings.get("IRQ") != "1501" or "-O0" not in path.name
     ]
 
+    waits = sorted(guests.glob("waits/*.elf"))
+    yield "jit-waits", [
+        program("jit", "waits", *waits, settings=settings) for settings in WAITS_SETTINGS
+    ]
+    formats = sorted(guests.glob("formats/*.elf"))
+    yield "jit-formats", [
+        program("jit", "formats", path, settings=settings)
+        for path, settings in zip(formats, WAITS_SETTINGS)
+    ]
+
     yield "jit-time", [program("jit", "time", count(20000), seeds[0])]
 
     yield "vertices", [program("vertices", count(20000), seeds[0])]
@@ -157,6 +171,7 @@ def tests(programs, guests, elf, scale, seed):
         ]
 
     yield "mixer", [program("mixer", str(seed + 10 * i), count(10), "200") for i in range(4)]
+    yield "output", [program("output", str(seed + 10 * i), count(10), "1000") for i in range(4)]
     yield "voices", [program("voices", count(20000), seeds[0])]
     yield "voices-arm11", [program("voices-arm11", count(20000), seeds[0])]
 

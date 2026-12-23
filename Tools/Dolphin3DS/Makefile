@@ -100,8 +100,9 @@ $(JIT_PATCHED)/%: $(CORE)/% $(HERE)/jit/patch.py
 
 JIT_CORE := $(addprefix Core/, CPUThreadConfigCallback Config/MainSettings CoreTiming \
     Debugger/BranchWatch Debugger/PPCDebugInterface HW/CPU HW/MMIO) \
-  $(addprefix Core/PowerPC/, BadAccessLog BreakPoints ConditionRegister Expression JitCommon/JitBase \
-    JitCommon/JitCache JitInterface MMU PPCAnalyst PPCCache PPCSymbolDB PPCTables PowerPC) \
+  $(addprefix Core/PowerPC/, BadAccessLog BreakPoints ConditionRegister ExceptionHistory Expression \
+    JitCommon/JitBase JitCommon/JitCache JitInterface MMU PPCAnalyst PPCCache PPCSymbolDB PPCTables \
+    PowerPC) \
   $(addprefix Core/PowerPC/DrawCode/, CallRecord CommandReader DrawFunctions FrameRecorder \
     FrameRecorder_Plain RecordDump Skipper) \
   $(addprefix Core/PowerPC/Interpreter/Interpreter, _Branch _Integer _LoadStore \
@@ -177,12 +178,14 @@ $(eval $(call program,frameskip,./frameskip/test_frameskip,$(FLAGS_64),))
 
 # ---- Timed events and the FIFO, against the code from before the port ----
 
-ORIGINAL_FILES := $(addprefix Core/, CoreTiming.cpp CoreTiming.h DSP/DSPAccelerator.cpp \
+ORIGINAL_FILES := AudioCommon/Mixer.cpp AudioCommon/Mixer.h \
+  $(addprefix Core/, CoreTiming.cpp CoreTiming.h DSP/DSPAccelerator.cpp \
     DSP/DSPAccelerator.h) \
   $(foreach name, AudioInterface DSP GPFifo ProcessorInterface SystemTimers VideoInterface, \
     Core/HW/$(name).cpp Core/HW/$(name).h) \
   Core/HW/DSPHLE/UCodes/AXVoice.h VideoCommon/CommandProcessor.cpp VideoCommon/CommandProcessor.h
-$(ORIGINAL)/done: $(HERE)/original.patch
+# (This file has the list of them.)
+$(ORIGINAL)/done: $(HERE)/original.patch $(HERE)/Makefile
 	@mkdir -p $(sort $(dir $(addprefix $(ORIGINAL)/,$(ORIGINAL_FILES))))
 	for file in $(ORIGINAL_FILES); do \
 	  git -C $(ORIGINAL_REPOSITORY) show $(ORIGINAL_COMMIT):Source/Core/$$file > $(ORIGINAL)/$$file || exit 1; \
@@ -215,6 +218,21 @@ $(objects-fifo-original): | $(ORIGINAL)/done
 $(eval $(call program,mixer,$(patsubst $(CORE)/%.cpp,%,$(wildcard $(CORE)/Core/HW/DSPHLE/UCodes/*.cpp)) \
   Common/IOFile Common/Timer Core/DSP/DSPAccelerator Core/HW/DSPHLE/DSPHLE \
   Core/HW/DSPHLE/MailHandler ./mixer/stubs ./mixer/test_mixer,$(FLAGS_64) $(ON_3DS) -fwrapv))
+
+# Today's mixer for the sound output, and the one from before the port.
+OUTPUT_FLAGS := $(FLAGS_32) $(ON_3DS)
+OUTPUT_ORIGINAL := -I$(ORIGINAL) -DMixer=OriginalMixer -DFUNCTION=MakeOriginalSide
+OUTPUT_OBJECTS := $(OUT)/output/original-mixer.o $(OUT)/output/original-side.o
+$(OUT)/output/original-mixer.o: $(ORIGINAL)/AudioCommon/Mixer.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(OUTPUT_ORIGINAL) $(OUTPUT_FLAGS) $(INCLUDES) -MMD -MP -c $< -o $@
+$(OUT)/output/original-side.o: $(HERE)/output/side.cpp | $(ORIGINAL)/done
+	@mkdir -p $(@D)
+	$(CXX) $(OUTPUT_ORIGINAL) $(OUTPUT_FLAGS) $(INCLUDES) -MMD -MP -c $< -o $@
+$(eval $(call program,output,AudioCommon/Mixer Core/Config/MainSettings \
+  $(addprefix ./output/, side stubs test_output),$(OUTPUT_FLAGS) -DFUNCTION=MakeNewSide, \
+  $(LINK_32),$(OUTPUT_OBJECTS) $(COMMON_OBJECTS)))
+-include $(OUTPUT_OBJECTS:.o=.d)
 
 # The code for one voice is compiled for the GameCube and for the Wii: as it was before the port, as it is
 # now, and as it is now with the ARM11's instructions written out in arm_acle.h.

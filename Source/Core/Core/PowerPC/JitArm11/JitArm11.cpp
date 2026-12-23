@@ -221,6 +221,7 @@ bool JitArm11::Init()
   m_context.steady_hosts = {};
   m_context.mark = {};
   m_context.slice_end = nullptr;
+  m_context.exit = nullptr;
   m_context.skips_drawing = false;
   CpuProfile::s_mark = &m_context.mark;
   m_context.one = 1.0f;
@@ -248,6 +249,7 @@ bool JitArm11::Init()
   m_access_targets.clear();
   m_format_notes.clear();
   m_format_repairs = 0;
+  m_format_changes = 0;
   m_gqr_failures.clear();
   m_samples.clear();
   m_sample_ticks = 0;
@@ -259,6 +261,7 @@ bool JitArm11::Init()
   m_compiled_hot_blocks = 0;
   m_first_runs = 0;
   m_slow_dispatches = 0;
+  m_slices = 0;
   m_logged_blocks.clear();
   m_runs = {};
   m_interprets_first_runs = !m_is_compatible && !IsDebuggingEnabled();
@@ -266,6 +269,7 @@ bool JitArm11::Init()
   m_hot_candidates = {};
   m_watches_left.clear();
   m_branch_history.Clear();
+  m_step_count = 0;
 
   // The dispatcher and its entry and exit go at the start of the region; blocks use the rest,
   // which is all that ClearCache clears.
@@ -385,6 +389,7 @@ void JitArm11::GenerateAsmRoutines()
   m_exit_to_r0 = GetCodePtr();
   SETEND(false);
   const u8* const store_pc = GetCodePtr();
+  STR(LR, PPC_REG, CTX_OFF(exit));  // (for the log)
   STR(R0, PPC_REG, PPCSTATE_OFF(pc));
   STR(R0, PPC_REG, PPCSTATE_OFF(npc));
   m_dispatcher_exit = GetCodePtr();
@@ -417,6 +422,7 @@ void JitArm11::GenerateAsmRoutines()
   LDR(R1, EXIT_REG, offsetof(SpeculationExit, cycles_and_speculation));
   LDR(R0, EXIT_REG, offsetof(SpeculationExit, resume_pc));
   SUB(DOWNCOUNT_REG, DOWNCOUNT_REG, Operand2::Reg(R1, ST_LSR, 8));
+  MOV(LR, Op(EXIT_REG));
   B(store_pc);
 
   // There's at least one batch in the gather pipe. Called with BL.
@@ -510,14 +516,13 @@ void JitArm11::Run()
 void JitArm11::RunCode(const u8* entry)
 {
   const CpuProfile::Scope game(CpuProfile::Activity::Game);
-  if (!m_system.GetCoreTiming().GetSampleClock().IsTimed())
-  {
-    EnterCode(entry);
-    return;
-  }
-  const u64 start = CpuProfile::GetTicks();
+  const u32 address = m_ppc_state.pc;
+  const bool is_timed = m_system.GetCoreTiming().GetSampleClock().IsTimed();
+  const u64 start = is_timed ? CpuProfile::GetTicks() : 0;
   EnterCode(entry);
-  m_sample_ticks += static_cast<u32>(CpuProfile::GetTicks() - start);
+  if (is_timed)
+    m_sample_ticks += static_cast<u32>(CpuProfile::GetTicks() - start);
+  AddStep(Step::Run, address);
 }
 
 void JitArm11::RunBlock()
@@ -742,6 +747,7 @@ void JitArm11::Jit(u32 address)
     s_compile_time.fetch_add(Common::Timer::NowUs() - start_time, std::memory_order_relaxed);
   });
 
+  AddStep(Step::Compile, address);
   m_is_hot = IsHot(address);
   if (m_is_hot)
     ++m_compiled_hot_blocks;
@@ -785,6 +791,9 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
   }
   if (!CheckCalls())
     ClearCache();
+  // The way around that loop is known now, and only a hot block may take it.
+  if (code_block.m_leads_to_busy_wait && !IsHot(next_pc))
+    MakeHot(next_pc);
 
   if (!MakeRoom(ring, room))
     return false;
@@ -1015,11 +1024,13 @@ void JitArm11::DestroyBlockEntry(const JitBlock& block)
 
 // --- Leaving a block ---
 
+// All ways out of a block use BL, so that the log can say which one it was (see AddStep).
+
 // The way out through the dispatcher or to C++: R0 = address, then on to target.
 void JitArm11::EmitJumpWithAddress(u32 address, const u8* target)
 {
   LDR(R0, PC, 0);  // the word after the branch
-  B(target);
+  BL(target);
   Write32(Common::swap32(address));
 }
 
@@ -1269,7 +1280,7 @@ void JitArm11::EmitNpcExit(const RegState& regs, u32 cycles)
 {
   EmitExitStores(regs, LIVE_ALL);
   EmitSubtractCycles(cycles);
-  B(m_dispatch_npc);
+  BL(m_dispatch_npc);
 }
 
 void JitArm11::EmitExceptionExit(const RegState& regs, u32 pc, u32 cycles)
@@ -1281,7 +1292,7 @@ void JitArm11::EmitExceptionExit(const RegState& regs, u32 pc, u32 cycles)
   EmitSubtractCycles(cycles);
   LDR(R0, PPC_REG, CTX_OFF(power_pc));
   EmitTimedCall(reinterpret_cast<const void*>(&CheckExceptionsHelper));
-  B(m_dispatcher);
+  BL(m_dispatcher);
 }
 
 void JitArm11::EmitSlowExit(const RegState& regs, u32 resume_pc, u32 cycles)
@@ -1426,7 +1437,7 @@ bool JitArm11::HandleFunctionHooking(u32 address)
   EmitSubtractCycles(js.downcountAmount + js.st.numCycles);
   LDR(R0, PPC_REG, PPCSTATE_OFF(npc));
   REV(R0, R0);
-  B(m_exit_to_r0);
+  BL(m_exit_to_r0);
   m_steady_written = 0;
   m_block_ended = true;
   return true;

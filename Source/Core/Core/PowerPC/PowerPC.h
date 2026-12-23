@@ -17,6 +17,7 @@
 #include "Core/Debugger/PPCDebugInterface.h"
 #ifdef __3DS__
 #include "Core/PowerPC/BigEndianState.h"
+#include "Core/PowerPC/ExceptionHistory.h"
 #include "Core/PowerPC/JitArm11/JitArm11Context.h"
 #endif
 #include "Core/PowerPC/BreakPoints.h"
@@ -335,6 +336,10 @@ public:
   const PPCSymbolDB& GetSymbolDB() const { return m_symbol_db; }
   Core::BranchWatch& GetBranchWatch() { return m_branch_watch; }
   const Core::BranchWatch& GetBranchWatch() const { return m_branch_watch; }
+#ifdef __3DS__
+  ExceptionHistory& GetExceptionHistory() { return m_exception_history; }
+  const ExceptionHistory& GetExceptionHistory() const { return m_exception_history; }
+#endif
 
 private:
   void InitializeCPUCore(CPUCore cpu_core);
@@ -353,6 +358,9 @@ private:
   PPCSymbolDB m_symbol_db;
   PPCDebugInterface m_debug_interface;
   Core::BranchWatch m_branch_watch;
+#ifdef __3DS__
+  ExceptionHistory m_exception_history;
+#endif
 
   CPUThreadConfigCallback::ConfigChangedCallbackID m_registered_config_callback_id;
 

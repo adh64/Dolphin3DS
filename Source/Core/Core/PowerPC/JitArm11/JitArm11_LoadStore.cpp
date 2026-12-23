@@ -896,10 +896,9 @@ bool JitArm11::CompileLoadStore(UGeckoInstruction inst)
   if (update && (inst.RA == 0 || (!store && inst.RA == inst.RD)))
     return false;
 
-  // Nobody needs a return address that the block knows already.
-  if (!store && !update && !indexed && IsSteady(inst.RA) &&
-      ((m_info->live_after | m_info->live_exit).regs & LiveGuest(inst.RD)) == 0)
+  if (m_info->restores_return_address)
   {
+    FinishConstant(inst.RD, m_followed_calls[m_info->call].return_address);
     return true;
   }
   if (CompileLoadStorePair(inst))

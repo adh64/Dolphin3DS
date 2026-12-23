@@ -769,7 +769,7 @@ bool JitArm11::CompileMtmsr(UGeckoInstruction inst)
     StorePC(pc, pc + 4);
     EmitInterpreterCall(inst, info);
     EmitSubtractCycles(cycles);
-    B(m_dispatch_npc);
+    BL(m_dispatch_npc);
   };
   AddFarCode(other_bits.branch, [interpret, regs = other_bits.regs] { interpret(regs); });
   AddFarCode(pending.branch, [interpret, regs = pending.regs] { interpret(regs); });
