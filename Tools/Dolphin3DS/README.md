@@ -52,7 +52,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `gpu-textures`, `gpu-depth` | Converted textures, and depth from textures |
 | `copies` | The colours of all formats for copies of the screen |
 | `commands`, `commands-ahead` | The fast reader for the game's graphics commands does the same as Dolphin's, in the same order |
-| `ahead` | A made-up game and the video core on two real threads, with the game running ahead of the video |
+| `ahead` | Made-up games and the video core on two real threads, with the games running ahead of the video. Some of them don't like that |
 | `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port |
 | `mixer` | A made-up game with sound: mixing on another core has to give the same memory, mails and interrupts as mixing right away |
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
@@ -73,7 +73,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | `jit frames ELF` | `SHOW=1` prints which functions were called from where and why they can or can't be skipped, `LOG=file` writes Dolphin's log, `LEARN=ticks` is when the game gets watched |
 | `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |
 | `vertices` | The third argument is how many failures it shows |
-| `ahead` | `RUN=n` for one of the games, `LOG=1` for Dolphin's log, `AHEAD=0` for a game that always waits for the video core |
+| `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |
 | `timing`, `fifo` | `CASE=n` with `OPS=1` (`timing`), `DUMP=n` with `OPS=1` (`fifo`) |
 
 Three more tests aren't part of `run-tests.py`, as there's no simple right or wrong for them:

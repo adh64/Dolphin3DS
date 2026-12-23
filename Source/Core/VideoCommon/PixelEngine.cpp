@@ -158,7 +158,7 @@ void PixelEngineManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
   // Token register, readonly.
   mmio->Register(base | PE_TOKEN_REG, MMIO::ComplexRead<u16>([](Core::System& system, u32) {
                    auto& pe = system.GetPixelEngine();
-                   if (pe.GetEarlyFinish() != NO_ADDRESS)
+                   if (system.GetFifo().IsGameAhead())
                    {
                      // The game expects the last token before the finish that it knows of.
                      system.GetFifo().CatchUp();
@@ -205,6 +205,7 @@ void PixelEngineManager::SetTokenFinish_OnMainThread(u64 userdata, s64 cycles_la
 {
   std::unique_lock lk(m_token_finish_mutex);
   m_event_raised = false;
+  m_system.GetFifo().OnTokenOrFinish(m_finish_interrupt_pending);
 
   if (m_token.load(std::memory_order_relaxed) != m_token_pending || m_token_interrupt_pending)
     FrameTrace::Add(FrameTrace::Event::Token, m_token_pending, m_token_interrupt_pending);
@@ -236,8 +237,6 @@ void PixelEngineManager::RaiseEvent(int cycles_into_future)
   if (m_event_raised)
     return;
 
-  m_event_raised = true;
-
   CoreTiming::FromThread from = CoreTiming::FromThread::NON_CPU;
   s64 cycles = 0;  // we don't care about timings for dual core mode.
   if (!m_system.IsDualCoreMode() || m_system.GetFifo().UseDeterministicGPUThread())
@@ -249,6 +248,9 @@ void PixelEngineManager::RaiseEvent(int cycles_into_future)
     cycles = std::max(500, cycles_into_future);
   }
   m_system.GetCoreTiming().ScheduleEvent(cycles, m_event_type_set_token_finish, 0, from);
+  // The CPU thread doesn't wait any more once it sees this, so the event has to be there. It can't
+  // be over yet, because that takes the mutex.
+  m_event_raised = true;
   m_system.GetFifo().OnEventRaised();
 }
 
@@ -274,8 +276,7 @@ void PixelEngineManager::SetFinish(int cycles_into_future, u32 fifo_address)
   DEBUG_LOG_FMT(PIXELENGINE, "VIDEO Set Finish");
   FrameTrace::Add(FrameTrace::Event::GpuFinish, fifo_address);
 
-  if (fifo_address != NO_ADDRESS && fifo_address == GetEarlyFinish())
-    m_system.GetFifo().OnLateFrameDone();
+  m_system.GetFifo().OnFrameDone();
 
   std::lock_guard lk(m_token_finish_mutex);
 
