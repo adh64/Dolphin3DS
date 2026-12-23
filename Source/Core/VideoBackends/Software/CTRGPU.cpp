@@ -686,7 +686,12 @@ void BeginBatch()
   const PixelProgram& program = GetPixelProgram();
   SetTarget(Target::Efb);
   SetScissor(area.scissor);
-  SetProgramTextures(program, &s_batch_needs);
+  if (!SetProgramTextures(program, &s_batch_needs))
+  {
+    MakeRoomForTextures();
+    SetTarget(Target::Efb);
+    SetProgramTextures(program, &s_batch_needs);
+  }
   SetCombiners(program.combiners);
   s_batch_depth = GetDepthEffect();
   // The software pipeline has already left out what isn't to be seen.

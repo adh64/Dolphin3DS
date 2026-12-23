@@ -55,6 +55,7 @@ u32 s_generation = 1;
 std::unordered_map<u64, CachedTexture> s_textures;
 size_t s_texture_bytes = 0;
 std::vector<u8> s_decoded;
+bool s_has_run_out = false;  // there was no room for a texture
 
 // Draws queued since the last wait for the GPU (or just before it, in a draw that needed one) may
 // still read this texture.
@@ -76,11 +77,13 @@ void Free(CachedTexture& texture)
   texture.bytes = 0;
 }
 
-// Makes room for `need` bytes: the textures that haven't been used for the longest time go first.
-void EvictTextures(size_t need)
+// Throws out textures until `is_enough` returns true. Those that haven't been used for the longest
+// time go first. Returns false if even all of them aren't enough.
+template <typename F>
+bool EvictTextures(F is_enough)
 {
-  if (s_texture_bytes + need <= TEXTURE_BUDGET)
-    return;
+  if (is_enough())
+    return true;
   std::vector<std::pair<u32, u64>> order;
   order.reserve(s_textures.size());
   for (const auto& [key, texture] : s_textures)
@@ -91,21 +94,13 @@ void EvictTextures(size_t need)
   std::ranges::sort(order);
   for (const auto& [picture, key] : order)
   {
-    if (s_texture_bytes + need <= TEXTURE_BUDGET)
-      break;
     const auto it = s_textures.find(key);
     Free(it->second);
     s_textures.erase(it);
+    if (is_enough())
+      return true;
   }
-}
-
-bool Allocate(C3D_Tex* tex, u32 width, u32 height, GPU_TEXCOLOR format)
-{
-  if (C3D_TexInit(tex, u16(width), u16(height), format))
-    return true;
-  // The memory is full, or in pieces that are too small: free all that can be freed.
-  EvictTextures(TEXTURE_BUDGET);
-  return C3D_TexInit(tex, u16(width), u16(height), format);
+  return false;
 }
 
 u32 Load32(const u8* p)
@@ -419,10 +414,14 @@ const C3D_Tex* LoadTexture(u32 texmap, float (&scale)[2])
       const size_t bytes = size_t(tex_width) * tex_height * GetBytesPerTexel(gpu_format);
       // So that it isn't thrown out itself.
       texture.used_sync = GetSyncCount();
-      EvictTextures(bytes);
-      if (!Allocate(&texture.tex, tex_width, tex_height, gpu_format))
+      EvictTextures([&] { return s_texture_bytes + bytes <= TEXTURE_BUDGET; });
+      // More than that is fine if this picture needs it and the memory has it.
+      if (!EvictTextures([&] {
+            return C3D_TexInit(&texture.tex, u16(tex_width), u16(tex_height), gpu_format);
+          }))
       {
         texture.used_sync = 0;
+        s_has_run_out = true;
         return nullptr;
       }
       texture.allocated = true;
@@ -481,6 +480,17 @@ std::optional<u32> GetOnlyTexel(u32 texmap)
     }
   }
   return first;
+}
+
+bool HasRunOutOfTextureMemory()
+{
+  return std::exchange(s_has_run_out, false);
+}
+
+void MakeRoomForTextures()
+{
+  SyncGpu();
+  SyncGpu();  // see InUse()
 }
 
 void OnTexturesMayHaveChanged()

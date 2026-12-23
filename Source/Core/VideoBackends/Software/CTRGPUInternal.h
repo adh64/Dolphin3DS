@@ -202,8 +202,9 @@ constexpr int ANY_ALPHA = -2;
 int GetCombinerAlpha();
 const PixelProgram& GetPixelProgram();
 DrawArea GetDrawArea();
-// Sets the textures of a program, and fills in what the vertices need for them.
-void SetProgramTextures(const PixelProgram& program, VertexNeeds* needs);
+// Sets the textures of a program, and fills in what the vertices need for them. Returns false if
+// there was no room for one of them.
+bool SetProgramTextures(const PixelProgram& program, VertexNeeds* needs);
 
 // ---- Textures (CTRGPUTextures.cpp) ----
 
@@ -217,6 +218,11 @@ u32 TiledIndex(u32 x, u32 memory_row, u32 width);
 // The GPU texture for the game's texture map `texmap`, or null if it can't be used. `scale` turns
 // the game's texels into texture coordinates.
 const C3D_Tex* LoadTexture(u32 texmap, float (&scale)[2]);
+// Whether LoadTexture didn't find room for a texture since the last call of this.
+bool HasRunOutOfTextureMemory();
+// Lets the GPU finish all draws so far, as their textures can't be thrown out before that. The next
+// draw has to set everything again.
+void MakeRoomForTextures();
 // The colour (0xAABBGGRR) of the game's texture map `texmap`, if it's a small one that has the same
 // everywhere.
 std::optional<u32> GetOnlyTexel(u32 texmap);

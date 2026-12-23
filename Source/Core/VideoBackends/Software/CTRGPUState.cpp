@@ -990,8 +990,9 @@ DrawArea GetDrawArea()
   return area;
 }
 
-void SetProgramTextures(const PixelProgram& program, VertexNeeds* needs)
+bool SetProgramTextures(const PixelProgram& program, VertexNeeds* needs)
 {
+  bool has_room = true;
   *needs = VertexNeeds();
   needs->num_units = program.num_units;
   needs->rgb = program.rgb;
@@ -1003,6 +1004,7 @@ void SetProgramTextures(const PixelProgram& program, VertexNeeds* needs)
     {
       needs->coord[unit] = program.coord[unit];
       texture = LoadTexture(program.texmap[unit], needs->scale[unit]);
+      has_room &= texture || !HasRunOutOfTextureMemory();
     }
     if (!texture)
     {
@@ -1019,5 +1021,6 @@ void SetProgramTextures(const PixelProgram& program, VertexNeeds* needs)
     needs->repeats[unit][1] = mode.wrap_t != WrapMode::Clamp;
     SetTexture(unit, bound);
   }
+  return has_room;
 }
 }  // namespace SW::CTRGPU

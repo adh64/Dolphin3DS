@@ -163,9 +163,9 @@ void PixelEngineManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                      // The game expects the last token before the finish that it knows of.
                      system.GetFifo().CatchUp();
                      std::lock_guard lk(pe.m_token_finish_mutex);
-                     pe.m_token = pe.m_token_pending;
+                     pe.m_token.store(pe.m_token_pending, std::memory_order_relaxed);
                    }
-                   return pe.m_token;
+                   return pe.m_token.load(std::memory_order_relaxed);
                  }),
                  MMIO::InvalidWrite<u16>());
 
@@ -206,9 +206,9 @@ void PixelEngineManager::SetTokenFinish_OnMainThread(u64 userdata, s64 cycles_la
   std::unique_lock lk(m_token_finish_mutex);
   m_event_raised = false;
 
-  if (m_token != m_token_pending || m_token_interrupt_pending)
+  if (m_token.load(std::memory_order_relaxed) != m_token_pending || m_token_interrupt_pending)
     FrameTrace::Add(FrameTrace::Event::Token, m_token_pending, m_token_interrupt_pending);
-  m_token = m_token_pending;
+  m_token.store(m_token_pending, std::memory_order_relaxed);
 
   if (m_token_interrupt_pending)
   {
@@ -283,7 +283,9 @@ void PixelEngineManager::SetFinish(int cycles_into_future, u32 fifo_address)
   m_passed_finish = fifo_address;
   if (fifo_address != NO_ADDRESS && fifo_address == m_early_finish.load(std::memory_order_relaxed))
   {
-    // The game knows.
+    // The game knows. From now on, the token register shows it the tokens from before the finish
+    // without a call of CatchUp().
+    m_token.store(m_token_pending, std::memory_order_relaxed);
     m_early_finish.store(NO_ADDRESS, std::memory_order_release);
     m_early_finish_passed.Set();
     return;
