@@ -157,6 +157,7 @@ void JitArm11::ForgetPointerCalls()
 // There's other code now, or there will be.
 void JitArm11::OnCodeChange(u32 address, u32 length)
 {
+  ++m_code_changes;
   if (!m_skipper.IsOn())
     return;
   if (length > CODE_LINE_SIZE)

@@ -14,7 +14,7 @@
 
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
-#include "Common/RangeSet.h"
+#include "Common/FlatRangeSet.h"
 #include "Common/SmallVector.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCTables.h"
@@ -165,7 +165,7 @@ struct CodeBlock
   BitSet32 m_gpr_inputs;
 
   // Which memory locations are occupied by this block.
-  Common::RangeSet<u32> m_physical_addresses;
+  Common::FlatRangeSet<u32> m_physical_addresses;
 };
 
 // Reads the instructions that are looked at to compile a block, a cache line at a time: compiling

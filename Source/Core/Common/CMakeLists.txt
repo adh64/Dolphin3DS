@@ -73,6 +73,7 @@ add_library(common
   FileUtil.h
   FixedSizeQueue.h
   Flag.h
+  FlatRangeSet.h
   FloatUtils.cpp
   FloatUtils.h
   Functional.h

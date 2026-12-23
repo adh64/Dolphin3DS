@@ -28,6 +28,7 @@
 #include "Common/BitUtils.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
+#include "Common/ScopeGuard.h"
 #include "Core/HLE/HLE.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
@@ -164,18 +165,21 @@ u16 JitArm11::FindCodeAtExit(const PPCAnalyst::CodeOp& op, ReturnTracker returns
 // Reads up to the next branch, or until nothing is undecided.
 void JitArm11::ReadCodeAhead(u16 index, int* instructions_left)
 {
-  CodeAhead code = m_code_ahead[index];
-  code.is_read = true;
-  u32 address = code.address;
-  ReturnTracker returns = code.returns;
+  u32 address = m_code_ahead[index].address;
+  ReturnTracker returns = m_code_ahead[index].returns;
+  const LiveSet undecided = m_code_ahead[index].undecided;
+  LiveSet decided;
+  LiveSet live;
   LiveSet live_at_end = LIVE_ALL;
+  LiveSet returned;
+  std::array<u16, 2> next = {NO_CODE, NO_CODE};
   while (true)
   {
-    if ((code.undecided & ~code.decided).IsEmpty())
+    if ((undecided & ~decided).IsEmpty())
     {
       // Something else may get here with more.
       live_at_end = {};
-      code.next[0] = FindCodeAhead(address, returns);
+      next[0] = FindCodeAhead(address, returns);
       break;
     }
     if (*instructions_left == 0)
@@ -201,8 +205,8 @@ void JitArm11::ReadCodeAhead(u16 index, int* instructions_left)
       m_looked_at.push_back({result.physical_address, end});
 
     const Effects e = GetEffects(inst, info);
-    code.live |= e.in & ~code.decided;
-    code.decided |= e.in | e.out;
+    live |= e.in & ~decided;
+    decided |= e.in | e.out;
     address += 4;
     if (inst.OPCD != 16 && inst.OPCD != 18 && !IsReturn(inst))
     {
@@ -221,23 +225,27 @@ void JitArm11::ReadCodeAhead(u16 index, int* instructions_left)
         UpdateReturns(&returns_there, inst, address - 4);
         returns.Update(inst, 0);
       }
-      code.next[1] = FindCodeAhead(GetBranchTarget(inst, address - 4), returns_there);
+      next[1] = FindCodeAhead(GetBranchTarget(inst, address - 4), returns_there);
     }
     else if (const std::optional<u32> return_address = returns_there.Return())
     {
-      code.next[1] = FindCodeAhead(*return_address, returns_there);
+      next[1] = FindCodeAhead(*return_address, returns_there);
     }
     else
     {
       live_at_end = LiveAfterReturn(address - 4);
-      code.returned = LIVE_ALL & ~code.decided;
+      returned = LIVE_ALL & ~decided;
     }
     if (inst.OPCD != 18 && !IsUnconditional(inst))
-      code.next[0] = FindCodeAhead(address, returns);
+      next[0] = FindCodeAhead(address, returns);
     break;
   }
-  code.live |= live_at_end & ~code.decided;
-  m_code_ahead[index] = code;
+  CodeAhead& code = m_code_ahead[index];
+  code.is_read = true;
+  code.next = next;
+  code.decided = decided;
+  code.live = live | (live_at_end & ~decided);
+  code.returned = returned;
 }
 
 // Finds out what's needed after all of m_exits.
@@ -323,15 +331,24 @@ bool JitArm11::CheckCalls()
 // The same for the call at address.
 bool JitArm11::CheckCall(UGeckoInstruction inst, u32 address)
 {
+  CheckedCall& checked_call = m_checked_calls[(address / 4) % m_checked_calls.size()];
+  if (checked_call.address == address && checked_call.code_changes == m_code_changes)
+    return true;
   const ReadsAfterCall all_reads =
       FindReads(address + 4, LIVE_ALL & ~m_live_after_return, CALL_CHECK_BRANCHES);
   LiveSet reads = all_reads.known | all_reads.interrupted;
+  // (What's known to be needed after a return only ever gets more.)
+  checked_call = {address, m_code_changes};
   if (reads.IsEmpty())
     return true;
   bool is_news = false;
-  const std::optional<SimpleFunction> function =
-      inst.OPCD == 16 || inst.OPCD == 18 ? LookAtFunction(GetBranchTarget(inst, address)) :
-                                           std::nullopt;
+  std::optional<SimpleFunction> function;
+  if (inst.OPCD == 16 || inst.OPCD == 18)
+  {
+    const u32 target = GetBranchTarget(inst, address);
+    function = LookAtFunction(target);
+    m_block_cache.WatchCode(target, FUNCTION_LIMIT * sizeof(UGeckoInstruction));
+  }
   if (function)
   {
     // Functions that save or restore registers don't touch those that they aren't told to: what's
@@ -367,11 +384,9 @@ void JitArm11::CheckInterpretedCall(u32 address)
 {
   if (!m_follows_convention || LR(m_ppc_state) != address + 4)
     return;
-  const u32 next = m_mmu.TryReadInstruction(address + 4).hex;
-  CheckedCall& checked_call = m_checked_calls[(address / 4) % m_checked_calls.size()];
-  if (checked_call.address == address && checked_call.next == next)
+  const CheckedCall& checked_call = m_checked_calls[(address / 4) % m_checked_calls.size()];
+  if (checked_call.address == address && checked_call.code_changes == m_code_changes)
     return;
-  checked_call = {address, next};
   analyzer.ForgetInstructions();
   const UGeckoInstruction inst = analyzer.ReadInstruction(address).hex;
   if (SetsLR(inst) && !CheckCall(inst, address))
@@ -379,10 +394,15 @@ void JitArm11::CheckInterpretedCall(u32 address)
 }
 
 // Which of these registers the code at address reads before it overwrites them, as far as a look at
-// the next instructions tells.
+// the next instructions tells. OnCodeChange() is called when that code changes.
 JitArm11::ReadsAfterCall JitArm11::FindReads(u32 address, LiveSet registers, int branches,
-                                             bool has_jumped) const
+                                             bool has_jumped)
 {
+  u32 start = address;  // of what's one after the other
+  const auto watch_code = [&] {
+    m_block_cache.WatchCode(start, address + sizeof(UGeckoInstruction) - start);
+  };
+  Common::ScopeGuard watch_rest([&] { watch_code(); });
   LiveSet reads;
   int limit = CALL_CHECK_LIMIT;
   for (int i = 0; i < limit && !registers.IsEmpty(); ++i)
@@ -431,7 +451,8 @@ JitArm11::ReadsAfterCall JitArm11::FindReads(u32 address, LiveSet registers, int
       if (inst.LK)
         limit = std::min(limit, i + CALL_CHECK_LIMIT_IN_CALL);
       registers = registers_there;
-      address = target;
+      watch_code();
+      start = address = target;
       has_jumped = true;
       continue;
     }

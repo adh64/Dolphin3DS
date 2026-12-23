@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <elf.h>
+#include <functional>
 #include <malloc.h>
 #include <map>
 #include <memory>
@@ -642,8 +643,18 @@ namespace CoreTiming
 {
 extern int g_max_slice_length;
 }
-bool g_ref_nonfused = false;   // the interpreter rounds the products of multiply-adds, like the JIT
-bool g_nan_to_zero = false;    // fctiw of a NaN
+bool g_ref_nonfused = false;  // the interpreter rounds the products of multiply-adds, like the JIT
+bool g_nan_to_zero = false;   // fctiw of a NaN
+// ACC=1 tests the JIT's exact multiply-adds, which are slow. With FUSED=1, the simulator's CPU is
+// better than the 3DS's, so that the usual ones are exact, too: the differences that are left have
+// other causes.
+static void ChooseMultiplyAdds(bool is_fused = false)
+{
+  if (const char* const fused = getenv("FUSED"))
+    is_fused = atoi(fused) != 0;
+  g_sim.is_fused = is_fused;
+  g_ref_nonfused = !getenv("ACC") && !is_fused;
+}
 bool g_saw_subnormal = false;  // the interpreter had to do with a subnormal single
 
 // (From fuzz.inc) How often the event changes the format of FPRs: the JIT has to cope with any.
@@ -975,7 +986,8 @@ static void InitGuest(u32 msr)
 }
 
 // Runs the current guest state to the end. Returns emulated ticks.
-static u64 RunCore(bool use_jit)
+// With `step`, that runs one instruction in the interpreter.
+static u64 RunCore(bool use_jit, const std::function<void()>& step = {})
 {
   auto& ct = g_system->GetCoreTiming();
   ct.RemoveAllEvents(g_ev_poll);
@@ -990,7 +1002,14 @@ static u64 RunCore(bool use_jit)
   *g_cpu_state = CPU::State::Running;
   g_phase = use_jit ? "jit" : "interpreter";
   if (use_jit)
+  {
     g_jit->Run();
+  }
+  else if (step)
+  {
+    while (*g_cpu_state == CPU::State::Running)
+      step();
+  }
   else if (const char* watch = getenv("WATCH"))  // which instructions change this word of MEM1
   {
     const u8* const word = g_ram + (strtoul(watch, nullptr, 16) & 0x01FFFFFC);
@@ -1612,6 +1631,7 @@ static int HotMain(int argc, char** argv)
 
 int FuzzMain(int argc, char** argv);
 static int GameMain(int argc, char** argv);
+static int CompileMain(int argc, char** argv);
 static int FormatsMain(int argc, char** argv);
 // A call of C++, with the state at the time.
 static void TraceCall(uint32_t target)
@@ -1848,7 +1868,7 @@ int main(int argc, char** argv)
   CoreTiming::g_max_slice_length = getenv("MAXSLICE") ? atoi(getenv("MAXSLICE")) : MAX_SLICE_LENGTH;
   if (getenv("FPTOL"))
     g_fp_tolerance = atof(getenv("FPTOL"));
-  g_ref_nonfused = !getenv("ACC");
+  ChooseMultiplyAdds();
   const bool is_fuzz = argc > 1 && !strcmp(argv[1], "fuzz");
   g_abi = getenv("ABI") ? atoi(getenv("ABI")) != 0 : !is_fuzz;
   g_abi_compare = g_abi && !is_fuzz;
@@ -1872,6 +1892,12 @@ int main(int argc, char** argv)
   if (argc > 4 && !strcmp(argv[1], "game"))
   {
     const int rc = GameMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (argc > 3 && !strcmp(argv[1], "compile"))
+  {
+    const int rc = CompileMain(argc - 1, argv + 1);
     fflush(stdout);
     _exit(rc);
   }

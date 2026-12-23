@@ -9,6 +9,7 @@ namespace Fuzz
 {
 static constexpr u32 CODE = 0x80004000, WINDOW = 0x80010000, WINDOW2 = 0x90010000;
 static constexpr u32 INT_MID = 0x10000, FP_MID = 0x30000, SNAP = 0x50000;
+static constexpr u32 L1_SNAP = 0x4000;  // of the locked cache
 static constexpr u32 NOP = 0x60000000;
 static int* g_shared = nullptr;              // case, cases run, differences ignored, wrong programs
 static constexpr u32 ALIGNMENT_NOTE = 0x1C;  // not 0 after an alignment exception
@@ -1753,7 +1754,7 @@ static void FillMemory(Rng& r, bool bits)
     }
 }
 
-// Of MEM1 and MEM2, what isn't in a Shot. Hardly any program gets there.
+// What isn't in a Shot. Hardly any program gets there.
 static void ClearOtherMemory()
 {
   for (const auto& [memory, size] : {std::pair{g_ram, RAM_SIZE}, std::pair{g_exram, EXRAM_SIZE}})
@@ -1764,6 +1765,8 @@ static void ClearOtherMemory()
       _exit(4);
     }
   }
+  Memory::MemoryManager& memory = g_system->GetMemory();
+  memset(memory.GetL1Cache() + L1_SNAP, 0, memory.GetL1CacheSize() - L1_SNAP);
 }
 
 struct Shot
@@ -1775,7 +1778,7 @@ struct Shot
     s.Take(SNAP);
     ex.assign(g_exram, g_exram + SNAP);
     const u8* c = g_system->GetMemory().GetL1Cache();
-    l1.assign(c, c + 0x4000);
+    l1.assign(c, c + L1_SNAP);
   }
   void Restore()
   {
@@ -1919,6 +1922,71 @@ static bool HasSubnormalSingle(const Snapshot& s)
   return false;
 }
 
+// Some things are different in the JIT on purpose, because no compiler makes programs that need
+// them. Runs a program in the interpreter once more to see whether it does one of these. Returns
+// nullptr if it doesn't.
+static const char* FindOddUse()
+{
+  const auto is_single = [](const auto& number) {
+    const double value = number.PS0AsDouble();
+    if (std::isnan(value))
+      return (number.PS0AsU64() & 0x1FFFFFFF) == 0;
+    return static_cast<double>(static_cast<float>(value)) == value;
+  };
+  // (The CPU may take them for 0, too, so this looks at the bits.)
+  const auto is_subnormal_double = [](const auto& number) {
+    return (number.PS0AsU64() << 1) != 0 && (number.PS0AsU64() << 1 >> 53) == 0;
+  };
+  const char* odd_use = nullptr;
+  RunCore(false, [&] {
+    const u32 address = g_ppc->pc;
+    const UGeckoInstruction inst = ReadGuest32(address);
+    const GekkoOPInfo& info = *PPCTables::GetOpInfo(inst, address);
+    const auto reads = [&](const auto& is_wanted) {
+      return ((info.flags & FL_IN_FLOAT_A) != 0 && is_wanted(g_ppc->ps[inst.FA])) ||
+             ((info.flags & FL_IN_FLOAT_B) != 0 && is_wanted(g_ppc->ps[inst.FB])) ||
+             ((info.flags & FL_IN_FLOAT_C) != 0 && is_wanted(g_ppc->ps[inst.FC])) ||
+             ((info.flags & FL_IN_FLOAT_S) != 0 && is_wanted(g_ppc->ps[inst.FS]));
+    };
+    const bool is_paired = info.type == OpType::PS || info.type == OpType::StorePS;
+    const bool is_single_store =
+        info.type == OpType::StoreFP &&
+        (inst.OPCD == 52 || inst.OPCD == 53 ||
+         (inst.OPCD == 31 && (inst.SUBOP10 == 663 || inst.SUBOP10 == 695)));
+    if ((is_paired || is_single_store || info.type == OpType::SingleFP) &&
+        reads([&](const auto& number) { return !is_single(number); }))
+    {
+      odd_use = "it uses a double as a single";
+    }
+    const bool is_arithmetic =
+        info.type == OpType::PS || info.type == OpType::SingleFP || info.type == OpType::DoubleFP;
+    if (is_arithmetic && reads(is_subnormal_double))
+      odd_use = "there are subnormal doubles";
+    if ((inst.OPCD == 63 && (inst.SUBOP10 == 583 || inst.SUBOP10 == 64)) ||
+        (is_arithmetic && inst.Rc))
+    {
+      odd_use = "it reads the FPSCR";
+    }
+    if (inst.OPCD == 31 && inst.SUBOP10 == 146 && UReg_MSR(g_ppc->gpr[inst.RS]).POW)
+      odd_use = "it waits for an interrupt";
+
+    g_system->GetInterpreter().SingleStep();
+
+    constexpr u64 COPIES = FL_IN_FLOAT_A_BITEXACT | FL_IN_FLOAT_B_BITEXACT | FL_IN_FLOAT_C_BITEXACT;
+    // (The result of fctiw and fctiwz looks like one.)
+    const bool is_conversion = inst.OPCD == 63 && (inst.SUBOP10 == 14 || inst.SUBOP10 == 15);
+    const auto result = g_ppc->ps[inst.FD];
+    if (is_arithmetic && !is_conversion &&
+        (info.flags & (FL_OUT_FLOAT_D | COPIES)) == FL_OUT_FLOAT_D &&
+        (std::isnan(result.PS0AsDouble()) ||
+         (info.type != OpType::DoubleFP && std::isnan(result.PS1AsDouble()))))
+    {
+      odd_use = "there are NaNs";
+    }
+  });
+  return odd_use;
+}
+
 // Runs the program with a few different states. Returns the differences.
 static std::string RunCase(const Case& c, bool verbose)
 {
@@ -2052,11 +2120,24 @@ static std::string RunCase(const Case& c, bool verbose)
     diff += CompareWindow(ref.l1, jit.l1, 0xE0000000, !c.bits);
     if (timeout)
       diff += "  only the JIT timed out\n";
-    if (!diff.empty() && (saw_subnormal || (!c.bits && HasSubnormalSingle(ref.s))))
+    const char* odd_use = nullptr;
+    if (!diff.empty())
+    {
+      if (saw_subnormal || (!c.bits && HasSubnormalSingle(ref.s)))
+      {
+        odd_use = "there are subnormal singles";
+      }
+      else
+      {
+        init.Restore();
+        g_max_ticks = g_system->GetCoreTiming().GetTicks() + 200000;
+        odd_use = FindOddUse();
+      }
+    }
+    if (odd_use)
     {
       if (verbose)
-        printf("case %u, variant %d:\n%s  (ignored: there are subnormal singles)\n", c.seed,
-               variant, diff.c_str());
+        printf("case %u, variant %d:\n%s  (ignored: %s)\n", c.seed, variant, diff.c_str(), odd_use);
       if (g_shared)
         g_shared[2]++;
       continue;
@@ -2144,7 +2225,7 @@ int FuzzMain(int argc, char** argv)
   const u32 first = argc > 1 ? strtoul(argv[1], nullptr, 0) : 1;
   const u32 count = argc > 2 ? strtoul(argv[2], nullptr, 0) : 1000;
   const int max_failures = getenv("FAILURES") ? atoi(getenv("FAILURES")) : 1;
-  g_ref_nonfused = !getenv("ACC");
+  ChooseMultiplyAdds(true);
   g_nan_to_zero = true;
   Common::RegisterMsgAlertHandler([](const char*, const char* text, bool, Common::MsgType) {
     fprintf(stderr, "%s\n", text);
@@ -2222,7 +2303,7 @@ int FuzzMain(int argc, char** argv)
     RunIsolated(c, false);
     seed++;
   }
-  printf("%d cases run, %d failures, %d differences with subnormal singles ignored", shared[1],
+  printf("%d cases run, %d failures, %d differences with odd uses of numbers ignored", shared[1],
          failures, shared[2]);
   if (shared[3] != 0)
     printf(", %d programs with wrong addresses left out", shared[3]);

@@ -116,45 +116,29 @@ JitArm11::Effects JitArm11::GetEffects(UGeckoInstruction inst, const GekkoOPInfo
     return e;
   const u64 flags = info->flags;
 
-  // GPRs.
+  // GPRs. (This looks at every instruction a few times, so the usual ones have to be quick.)
+  u32 gprs_in = 0;
+  u32 gprs_out = 0;
   if ((flags & FL_IN_A) != 0 || ((flags & FL_IN_A0) != 0 && inst.RA != 0))
-    e.in.regs |= LiveGPR(inst.RA);
+    gprs_in |= 1U << inst.RA;
   if ((flags & FL_IN_B) != 0)
-    e.in.regs |= LiveGPR(inst.RB);
+    gprs_in |= 1U << inst.RB;
   if ((flags & FL_IN_C) != 0)
-    e.in.regs |= LiveGPR(inst.RC);
+    gprs_in |= 1U << inst.RC;
   if ((flags & FL_IN_S) != 0)
-    e.in.regs |= LiveGPR(inst.RS);
+    gprs_in |= 1U << inst.RS;
   if ((flags & FL_OUT_A) != 0)
-    e.out.regs |= LiveGPR(inst.RA);
+    gprs_out |= 1U << inst.RA;
   if ((flags & FL_OUT_D) != 0)
-    e.out.regs |= LiveGPR(inst.RD);
+    gprs_out |= 1U << inst.RD;
+  e.in.regs = gprs_in;
+  e.out.regs = gprs_out;
 
-  // CR fields and the carry.
-  if ((flags & FL_READ_ALL_CR) != 0)
-    e.in.regs |= LiveCR(0) * 0xFF;
-  if ((flags & FL_READ_CRn) != 0)
-    e.in.regs |= LiveCR(inst.CRFS);
-  if ((flags & FL_READ_CR_BI) != 0 && ChecksCondition(inst))
-    e.in.regs |= LiveCR(inst.BI >> 2);
-  if ((flags & FL_SET_ALL_CR) != 0)
-    e.out.regs |= LiveCR(0) * 0xFF;
-  if ((flags & FL_SET_CRn) != 0)
-    e.out.regs |= LiveCR(inst.CRFD);
-  if ((flags & FL_SET_CR0) != 0 || ((flags & FL_RC_BIT) != 0 && inst.Rc))
-    e.out.regs |= LiveCR(0);
-  if ((flags & FL_SET_CR1) != 0 || ((flags & FL_RC_BIT_F) != 0 && inst.Rc))
-    e.out.regs |= LiveCR(1);
-  if (info->type == OpType::CR)
+  if ((flags & (FL_READ_CRx | FL_SET_CRx | FL_READ_CA | FL_SET_CA)) != 0 ||
+      ((flags & (FL_RC_BIT | FL_RC_BIT_F)) != 0 && inst.Rc) || info->type == OpType::CR)
   {
-    // These change one bit of a field, so the rest of it counts as read.
-    e.in.regs |= LiveCR(inst.CRBA >> 2) | LiveCR(inst.CRBB >> 2) | LiveCR(inst.CRBD >> 2);
-    e.out.regs |= LiveCR(inst.CRBD >> 2);
+    AddFlagEffects(inst, info, &e);
   }
-  if ((flags & FL_READ_CA) != 0)
-    e.in.regs |= LIVE_CA;
-  if ((flags & FL_SET_CA) != 0)
-    e.out.regs |= LIVE_CA;
 
   switch (inst.OPCD)
   {
@@ -238,6 +222,38 @@ JitArm11::Effects JitArm11::GetEffects(UGeckoInstruction inst, const GekkoOPInfo
 }
 
 // Which halves of the FPRs an instruction reads and overwrites.
+// The CR fields and the carry.
+void JitArm11::AddFlagEffects(UGeckoInstruction inst, const GekkoOPInfo* info, Effects* effects)
+{
+  const u64 flags = info->flags;
+  u64& in = effects->in.regs;
+  u64& out = effects->out.regs;
+  if ((flags & FL_READ_ALL_CR) != 0)
+    in |= LiveCR(0) * 0xFF;
+  if ((flags & FL_READ_CRn) != 0)
+    in |= LiveCR(inst.CRFS);
+  if ((flags & FL_READ_CR_BI) != 0 && ChecksCondition(inst))
+    in |= LiveCR(inst.BI >> 2);
+  if ((flags & FL_SET_ALL_CR) != 0)
+    out |= LiveCR(0) * 0xFF;
+  if ((flags & FL_SET_CRn) != 0)
+    out |= LiveCR(inst.CRFD);
+  if ((flags & FL_SET_CR0) != 0 || ((flags & FL_RC_BIT) != 0 && inst.Rc))
+    out |= LiveCR(0);
+  if ((flags & FL_SET_CR1) != 0 || ((flags & FL_RC_BIT_F) != 0 && inst.Rc))
+    out |= LiveCR(1);
+  if (info->type == OpType::CR)
+  {
+    // These change one bit of a field, so the rest of it counts as read.
+    in |= LiveCR(inst.CRBA >> 2) | LiveCR(inst.CRBB >> 2) | LiveCR(inst.CRBD >> 2);
+    out |= LiveCR(inst.CRBD >> 2);
+  }
+  if ((flags & FL_READ_CA) != 0)
+    in |= LIVE_CA;
+  if ((flags & FL_SET_CA) != 0)
+    out |= LIVE_CA;
+}
+
 void JitArm11::AddFloatEffects(UGeckoInstruction inst, Effects* effects)
 {
   u64& in = effects->in.fprs;

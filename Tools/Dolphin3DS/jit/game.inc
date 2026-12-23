@@ -126,6 +126,27 @@ static Program ReadProgram(int argc, char** argv)
   return program;
 }
 
+// Unknown functions return, and all other code that isn't known ends the run.
+static void FillGaps(const Program& program)
+{
+  for (u32 page = 0; page < RAM_SIZE / PAGE; ++page)
+  {
+    const u32 base = 0x80000000 + page * PAGE;
+    if (base < 0x80170000 || program.code_pages.contains(base / PAGE))
+    {
+      for (u32 address = base; address < base + PAGE; address += 4)
+        if (!program.known.contains(address))
+          WriteGuest32(address, program.stubs.contains(address) ?
+                                    RETURN_WORD :
+                                    0x48000000 | ((END_PC - address) & 0x03FFFFFC));
+    }
+    else
+    {
+      memset(g_ram + page * PAGE, 0, PAGE);
+    }
+  }
+}
+
 static u32 FloatWord(Rng& r)
 {
   const u32 k = r.U(100);
@@ -620,7 +641,7 @@ static int GameMain(int argc, char** argv)
   const u32 only = getenv("ONLY") ? strtoul(getenv("ONLY"), nullptr, 16) : 0;
   const int shown_case = getenv("CASE") ? atoi(getenv("CASE")) : -1;
   const int max_failures = getenv("FAILURES") ? atoi(getenv("FAILURES")) : 20;
-  g_ref_nonfused = !getenv("ACC");
+  ChooseMultiplyAdds();
   g_nan_to_zero = true;
   g_abi_compare = g_abi;
   setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -633,22 +654,7 @@ static int GameMain(int argc, char** argv)
   });
   InitGuest(0x0000A032);
   Program program = ReadProgram(argc - 3, argv + 3);
-  for (u32 page = 0; page < RAM_SIZE / PAGE; ++page)
-  {
-    const u32 base = 0x80000000 + page * PAGE;
-    if (base < 0x80170000 || program.code_pages.contains(base / PAGE))
-    {
-      for (u32 address = base; address < base + PAGE; address += 4)
-        if (!program.known.contains(address))
-          WriteGuest32(address, program.stubs.contains(address) ?
-                                    RETURN_WORD :
-                                    0x48000000 | ((END_PC - address) & 0x03FFFFFC));
-    }
-    else
-    {
-      memset(g_ram + page * PAGE, 0, PAGE);
-    }
-  }
+  FillGaps(program);
   if (const char* const load_context = getenv("CONTEXT"))
     WriteGameHandlers(&program, getenv("FPUOFF") != nullptr, strtoul(load_context, nullptr, 16));
   else
@@ -700,4 +706,89 @@ static int GameMain(int argc, char** argv)
       "subnormal singles ignored, %u interrupts\n",
       results[0], results[1], results[2], results[3], results[4], results[5], u32(g_irqs));
   return failures != 0;
+}
+
+// Compiles these blocks again. (On its own, so that a profiler can tell it from the rest.)
+[[gnu::noinline]] static void CompileAgain(const std::vector<u32>& addresses)
+{
+  for (const u32 address : addresses)
+  {
+    g_ppc->pc = g_ppc->npc = address;
+    g_jit->Jit(address);
+  }
+}
+
+// How long it takes to compile a game's functions, and then its busy blocks once more. The checksum
+// tells whether the code is still the same after a change, and CODE=file writes all of it to a
+// file. (Without the addresses of the routines that all blocks call, and with addresses in a block
+// counted from its start: these aren't the same in every build of this program.)
+static int CompileMain(int argc, char** argv)
+{
+  using namespace GameCode;
+  const int rounds = atoi(argv[1]);
+  InitGuest(0x0000A032);
+  const Program program = ReadProgram(argc - 2, argv + 2);
+  FillGaps(program);
+  FILE* const f = fopen(argv[2], "r");
+  const std::vector<Report> reports = ReadReports(f);
+  fclose(f);
+
+  HarnessAccess::Prepare(*g_jit);
+  auto& cache = HarnessAccess::Blocks(*g_jit);
+  std::vector<u32> normal = program.entries;
+  std::set<u32> seen(normal.begin(), normal.end());
+  for (size_t i = 0; i < normal.size(); ++i)
+  {
+    CompileAgain({normal[i]});
+    const JitBlock* const block = cache.GetBlockFromStartAddress(normal[i], g_ppc->feature_flags);
+    if (!block)
+      continue;
+    for (const auto& link : block->linkData)
+      if (program.known.contains(link.exitAddress) && seen.insert(link.exitAddress).second)
+        normal.push_back(link.exitAddress);
+  }
+  std::vector<u32> hot;
+  if (!reports.empty())
+    std::ranges::copy_if(reports.back().hot_blocks, std::back_inserter(hot),
+                         [&](u32 address) { return program.known.contains(address); });
+  std::ranges::sort(hot);
+
+  FILE* const code_file = getenv("CODE") ? fopen(getenv("CODE"), "w") : nullptr;
+  for (const auto& [name, addresses] : {std::pair{"normal", &normal}, {"hot", &hot}})
+  {
+    if (addresses == &hot && !reports.empty())
+      HarnessAccess::SetPaths(*g_jit, reports.back().history, reports.back().hot_blocks);
+    timespec before, after;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &before);
+    for (int i = 0; i < rounds; ++i)
+    {
+      g_jit->ClearCache();
+      CompileAgain(*addresses);
+    }
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &after);
+    const double us = (after.tv_sec - before.tv_sec) * 1e6 + (after.tv_nsec - before.tv_nsec) / 1e3;
+    u32 blocks = 0, instructions = 0, bytes = 0, checksum = 0;
+    cache.RunOnBlocks(Core::CPUThreadGuard{*g_system}, [&](const JitBlock& block) {
+      ++blocks;
+      instructions += block.originalSize;
+      bytes += block.near_end - block.near_begin;
+      for (const u8* code = block.normalEntry; code != block.near_end; code += sizeof(u32))
+      {
+        u32 word = *reinterpret_cast<const u32*>(code);
+        if ((word & 0x0F000000) == 0x0B000000)
+          word &= 0xFF000000;
+        else if (word - u32(block.near_begin) < u32(block.near_end - block.near_begin))
+          word -= u32(block.near_begin);
+        checksum = std::rotl(checksum, 5) * 33 ^ word;
+        if (code_file)
+          fprintf(code_file, "%08x+%03x %08x\n", block.effectiveAddress,
+                  u32(code - block.normalEntry), word);
+      }
+    });
+    printf("%u %s blocks, %u instructions, %u bytes (%08x): %.1f us per block\n", blocks, name,
+           instructions, bytes, checksum, us / rounds / std::max<size_t>(addresses->size(), 1));
+  }
+  if (code_file)
+    fclose(code_file);
+  return 0;
 }
