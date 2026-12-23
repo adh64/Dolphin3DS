@@ -28,10 +28,14 @@
 #include <set>
 #include <string>
 #include <sys/mman.h>
+#include <tuple>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/GekkoDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Common/Logging/LogManager.h"
@@ -147,6 +151,15 @@ bool IsUnmapped(u32 address, u32 size)
   return true;
 }
 }  // namespace JitArm11Memory
+
+// The JIT's report, which looks like those in a dolphin.log.
+static FILE* g_report;
+
+void Common::CTR::BackgroundLog::Write(Common::Log::LogType, std::string text)
+{
+  if (g_report)
+    fprintf(g_report, "%s\n", text.c_str());
+}
 
 bool g_all_hot = !getenv("TIERS");
 
@@ -290,6 +303,22 @@ u64 Common::CTR::CpuProfile::GetTicks()
   return g_sim.now / 3;
 }
 
+// Only the game's code takes time here.
+std::array<u32, Common::CTR::CpuProfile::NUM_ACTIVITIES> Common::CTR::CpuProfile::GetSamples()
+{
+  return {1};
+}
+
+std::vector<Common::CTR::CpuProfile::Detail> Common::CTR::CpuProfile::GetDetails()
+{
+  return {};
+}
+
+std::string Common::CTR::CpuProfile::DescribeEvents(Core)
+{
+  return {};
+}
+
 struct HarnessAccess
 {
   static const JitBlock* BlockAt(const u8* code)
@@ -308,20 +337,31 @@ struct HarnessAccess
   }
   static size_t HotBlocks(JitArm11& j) { return j.m_hot_blocks.size(); }
   static std::string DescribeCalls(JitArm11& j) { return j.m_call_tree.Describe(); }
+  static void LogProfile(JitArm11& j) { j.LogProfile(); }
+  // What it learned about a program elsewhere.
+  static void SetPaths(JitArm11& j, const PPCAnalyst::BranchHistory& history,
+                       const std::unordered_set<u32>& hot_blocks)
+  {
+    j.m_branch_history = history;
+    j.m_hot_blocks = hot_blocks;
+  }
   // What the JIT's own profile says about a block: its shares of the time and of the ticks, in %.
   static std::pair<double, double> GetProfile(JitArm11& j, u32 address)
   {
     j.AssignSamples();
-    double samples = 0, ticks = 0;
-    for (const auto& [_, block] : j.m_block_samples)
+    double samples = 0, ticks = 0, block_samples = 0, block_ticks = 0;
+    for (const auto& [key, block] : j.m_block_samples)
     {
       samples += block.samples;
       ticks += block.ticks;
+      if (key.first != address)
+        continue;
+      block_samples += block.samples;
+      block_ticks += block.ticks;
     }
-    const auto it = j.m_block_samples.find(address);
-    if (it == j.m_block_samples.end())
+    if (block_samples == 0)
       return {};
-    return {it->second.ticks * 100 / ticks, it->second.samples * 100 / samples};
+    return {block_ticks * 100 / ticks, block_samples * 100 / samples};
   }
   // The tests are about compiled code, so everything is compiled the first time, unless
   // FIRSTRUNS=1.
@@ -992,6 +1032,7 @@ static void InitSystem()
       range(g_exram, EXRAM_SIZE, "MEM2"),
       range(g_stack, sizeof(g_stack), "stack"),
       range(&system.GetGPFifo(), sizeof(system.GetGPFifo()), "gather pipe"),
+      range(&g_test_fifo, sizeof(g_test_fifo), "FIFO"),
       range(system.GetMemory().GetL1Cache(), system.GetMemory().GetL1CacheSize(), "L1"),
   };
   g_sim.readable = {range(g_region, g_region_size, "code")};
@@ -1138,6 +1179,15 @@ int RunElf(const char* path, bool jit_only)
   }
   if (getenv("TIERS"))
     printf("  %zu hot blocks\n", HarnessAccess::HotBlocks(*g_jit));
+  if (const char* report = getenv("REPORT"))  // for HotMain
+  {
+    g_report = fopen(report, "w");
+    if (g_report)
+    {
+      HarnessAccess::LogProfile(*g_jit);
+      fclose(std::exchange(g_report, nullptr));
+    }
+  }
   if (getenv("TOP") &&
       !g_pc_costs.empty())  // TOP=n PROFILE=1 HOTPC=1: where the time goes, by block
   {
@@ -1287,10 +1337,104 @@ int RunElf(const char* path, bool jit_only)
   return diff.empty() ? 0 : 1;
 }
 
+// A report of the JIT's profile in a dolphin.log.
+struct Report
+{
+  std::vector<std::pair<u32, std::string>> blocks;  // the lines about the busiest ones
+  // Older ones don't have these.
+  bool has_paths = false;
+  PPCAnalyst::BranchHistory history;
+  std::unordered_set<u32> hot_blocks;
+};
+
+// Also writes the instructions that it finds to the emulated RAM.
+static std::vector<Report> ReadReports(FILE* f)
+{
+  std::vector<Report> reports;
+  enum class Part
+  {
+    Blocks,
+    Branches,
+    HotBlocks
+  } part = Part::Blocks;
+  u32 branch = 0;
+  static char line[1 << 16];
+  while (fgets(line, sizeof line, f))
+  {
+    if (line[0] != ' ')
+    {
+      part = Part::Blocks;
+      u32 address;
+      float share;
+      if (sscanf(line, "%x %f%%", &address, &share) == 2)
+      {
+        if (!reports.empty())
+          reports.back().blocks.push_back({address, std::string(line, strcspn(line, "\n"))});
+        continue;
+      }
+      const char* const profile = strstr(line, "Profile: ");
+      if (!profile)
+        continue;
+      if (strstr(profile, " samples in "))
+        reports.emplace_back();
+      if (reports.empty())
+        continue;
+      if (!strncmp(profile, "Profile: branches", 17))
+      {
+        part = Part::Branches;
+        branch = 0;
+        reports.back().has_paths = true;
+      }
+      else if (!strncmp(profile, "Profile: hot blocks", 19))
+      {
+        part = Part::HotBlocks;
+      }
+      continue;
+    }
+    char* p = line;
+    if (part == Part::HotBlocks)
+    {
+      for (char* end; strtoul(p, &end, 16), end != p; p = end)
+        reports.back().hot_blocks.insert(strtoul(p, nullptr, 16));
+      continue;
+    }
+    if (part == Part::Branches)
+    {
+      // From the last branch to this one, from there to where it leads, how often, and how often
+      // it led elsewhere.
+      u32 distance, count, count_elsewhere;
+      int offset, length;
+      while (sscanf(p, "%x,%x,%u,%u%n", &distance, &offset, &count, &count_elsewhere, &length) == 4)
+      {
+        p += length;
+        branch += distance;
+        for (u32 i = 0; i < count; ++i)
+          reports.back().history.Add(branch, branch + offset);
+        for (u32 i = 0; i < count_elsewhere; ++i)
+          reports.back().history.Add(branch, 0);
+      }
+      continue;
+    }
+    // The instructions are in lines like " 005b551c: 7c001fec 38630020".
+    u32 address = strtoul(p, &p, 16);
+    if (p != line + 9 || *p != ':')
+      continue;
+    for (++p; *p && *p != '\n'; address += 4)
+    {
+      const u32 word = strtoul(p, &p, 16);
+      WriteGuest32(0x80000000 | address, word);
+      while (*p == ' ')
+        ++p;
+    }
+  }
+  return reports;
+}
+
 // Compiles the blocks of the "Profile:" lines in a dolphin.log as if a game had come to them, and
-// writes their code to HOTDIR/hot_<address>.bin. With TICKS=n, runs each for about that long.
-// SETUP="r24=80500000 r30=1000 80bd4f58:80600000 ..." sets registers and words. With ROUNDS=n, the
-// JIT remembers that the program went along its loops that often.
+// writes their code to HOTDIR/hot_<address>.bin. LAST=1 leaves out all reports but the last one.
+// With TICKS=n, runs each for about that long. SETUP="r24=80500000 r30=1000 80bd4f58:80600000 ..."
+// sets registers and words. With ROUNDS=n, the JIT remembers that the program went along its loops
+// that often.
 static int HotMain(int argc, char** argv)
 {
   FILE* f = fopen(argv[1], "r");
@@ -1303,35 +1447,19 @@ static int HotMain(int argc, char** argv)
   // Code that the log doesn't show returns. Most of what games load into registers are pointers.
   for (u32 i = 0; i < RAM_SIZE; i += 4)
     WriteGuest32(0x80000000 | i, i < 0x00A00000 ? 0x4E800020 : 0x80A00000 | (i & 0xFFFC));
-  std::vector<std::pair<u32, std::string>> blocks;
-  static char line[1 << 16];
-  while (fgets(line, sizeof line, f))
-  {
-    u32 address, n = 0;
-    float share;
-    if (line[0] != ' ' && sscanf(line, "%x %f%%", &address, &share) == 2)
-    {
-      blocks.push_back({address, std::string(line, strcspn(line, "\n"))});
-      continue;
-    }
-    // The instructions are in lines like " 005b551c: 7c001fec 38630020".
-    char* p = line;
-    address = strtoul(p, &p, 16);
-    if (line[0] != ' ' || p != line + 9 || *p != ':')
-      continue;
-    for (++p; *p && *p != '\n'; address += 4)
-    {
-      const u32 word = strtoul(p, &p, 16);
-      WriteGuest32(0x80000000 | address, word);
-      ++n;
-      while (*p == ' ')
-        ++p;
-    }
-  }
+  std::vector<Report> reports = ReadReports(f);
   fclose(f);
+  if (getenv("LAST") && !reports.empty())
+    reports.erase(reports.begin(), reports.end() - 1);
+  std::vector<std::tuple<const Report*, u32, std::string>> blocks;
+  for (const Report& report : reports)
+  {
+    for (const auto& [address, head] : report.blocks)
+      blocks.emplace_back(&report, address, head);
+  }
   Snapshot init;
   init.Take(RAM_SIZE);
-  for (const auto& [address, head] : blocks)
+  for (const auto& [report, address, head] : blocks)
   {
     bool wanted = argc <= 2;
     for (int i = 2; i < argc; ++i)
@@ -1340,6 +1468,21 @@ static int HotMain(int argc, char** argv)
       continue;
     init.Restore();
     g_jit->ClearCache();
+    if (head.ends_with("FPU off"))
+    {
+      g_ppc->msr.FP = 0;
+      g_system->GetPowerPC().MSRUpdated();
+    }
+    g_all_hot = !report->has_paths;
+    if (report->has_paths)
+    {
+      std::unordered_set<u32> hot_blocks = report->hot_blocks;
+      if (head.find(", hot") != std::string::npos)
+        hot_blocks.insert(address);
+      else
+        hot_blocks.erase(address);
+      HarnessAccess::SetPaths(*g_jit, report->history, hot_blocks);
+    }
     for (u32 i = 0; i < 32; ++i)
     {
       g_ppc->gpr[i] = 0x80E00000 + i * 0x4000;

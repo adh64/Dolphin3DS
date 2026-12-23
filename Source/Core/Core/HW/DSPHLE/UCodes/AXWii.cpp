@@ -18,6 +18,10 @@
 #include "Core/HW/DSPHLE/UCodes/UCodes.h"
 #include "Core/HW/Memmap.h"
 
+#ifdef __3DS__
+#include "Common/CTR/CpuProfile.h"
+#endif
+
 namespace DSP::HLE
 {
 AXWiiUCode::AXWiiUCode(DSPHLE* dsphle, u32 crc)
@@ -28,6 +32,7 @@ AXWiiUCode::AXWiiUCode(DSPHLE* dsphle, u32 crc)
   for (u16& volume : m_last_aux_volumes)
     volume = 0x8000;
 
+  m_frame_time = 3000;
   m_old_axwii = crc == 0xfa450138 || crc == 0x7699af32;
   m_new_filter = crc == 0x347112ba || crc == 0x4cc52064;
 
@@ -498,6 +503,10 @@ void AXWiiUCode::ProcessPBList(u32 pb_addr)
                    m_coeffs_checksum ? m_coeffs.data() : nullptr, m_new_filter);
     }
 
+#ifdef __3DS__
+    if (pb.running == 1)
+      Common::CTR::CpuProfile::s_sound_work.CountVoice();
+#endif
     WritePB(memory, pb_addr, pb);
     pb_addr = HILO_TO_32(pb.next_pb);
   }

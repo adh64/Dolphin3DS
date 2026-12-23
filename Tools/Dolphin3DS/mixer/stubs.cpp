@@ -3,6 +3,7 @@
 
 // What the DSP HLE needs of the rest of Dolphin, for the test of mixing beside the emulated CPU.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -73,9 +74,12 @@ void DisplayMessage(std::string message, int)
 u8 g_ram[RAM_SIZE];
 u8 g_aram[ARAM_BYTES];
 bool g_with_thread = false;
+bool g_in_step = false;
 u32 g_errors = 0;
 u32 g_interrupts = 0;
 u32 g_boot_crc = 0;
+std::atomic<bool> g_hold_work = false;
+std::thread::id g_cpu_thread;
 
 namespace Memory
 {
@@ -85,6 +89,15 @@ static bool InRam(u32 address, size_t size)
 }
 u8* MemoryManager::GetPointerForRange(u32 address, size_t size) const
 {
+  for (int i = 0; g_hold_work && std::this_thread::get_id() != g_cpu_thread; ++i)
+  {
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    if (i == 20000 && g_hold_work.exchange(false))
+    {
+      std::printf("The game waited for the work too early.\n");
+      ++g_errors;
+    }
+  }
   if (!InRam(address, size))
   {
     std::printf("bad range %08x %zx\n", address, size);
@@ -334,16 +347,22 @@ std::string GetStringT(const char* s)
 namespace Config
 {
 const Info<bool> MAIN_DUMP_UCODE{{System::Main, "Core", "DumpUCode"}, false};
+const Info<bool> MAIN_GAME_AHEAD_OF_VIDEO{{System::Main, "Core", "GameAheadOfVideo"}, true};
 u64 GetConfigVersion()
 {
-  return 1;
+  // Each time, so that nothing remembers a value.
+  static u64 s_version = 0;
+  return ++s_version;
 }
-std::optional<std::string> GetAsString(const Location&)
+std::optional<std::string> GetAsString(const Location& location)
 {
+  if (location.key == "GameAheadOfVideo" && g_in_step)
+    return "False";
   return std::nullopt;
 }
 }  // namespace Config
-bool TryParse(const std::string&, bool*)
+bool TryParse(const std::string& text, bool* value)
 {
-  return false;
+  *value = text == "True";
+  return true;
 }

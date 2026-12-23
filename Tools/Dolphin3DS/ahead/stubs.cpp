@@ -15,6 +15,7 @@
 #include "Core/HW/SystemTimers.h"
 #undef private
 
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Core/AchievementManager.h"
@@ -394,6 +395,10 @@ void GenericLogFmtImpl(LogLevel level, LogType, const char*, int, fmt::string_vi
     printf("log: %s\n", fmt::vformat(format, args).c_str());
 }
 }  // namespace Log
+void CTR::BackgroundLog::Write(Log::LogType, std::string text)
+{
+  NOTICE_LOG_FMT(VIDEO, "{}", text);
+}
 bool MsgAlertFmtImpl(bool, MsgType, Log::LogType, const char*, int, fmt::string_view format,
                      const fmt::format_args& args)
 {

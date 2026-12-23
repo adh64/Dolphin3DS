@@ -109,7 +109,7 @@ public:
   void OnRamWrite();
 
   // For the video thread, when a command makes it read `size` bytes of emulated RAM.
-  void OnRamRead(const u8* data, u32 size);
+  void OnRamRead(const u8* data, u32 size, LateReadCheck::Kind kind);
 
   // For the video thread, when it comes to the end of a frame, before the game can hear of that
   // from it.

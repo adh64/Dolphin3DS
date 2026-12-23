@@ -9,6 +9,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/MsgHandler.h"
 #include "Common/Thread.h"
+#include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/DSPHLE/UCodes/UCodes.h"
@@ -18,6 +19,7 @@
 #ifdef __3DS__
 #include "Common/CTR/Cores.h"
 #include "Common/CTR/CpuProfile.h"
+#include "Common/Timer.h"
 #endif
 
 namespace DSP::HLE
@@ -57,7 +59,9 @@ bool DSPHLE::Initialize(bool wii, bool dsp_thread)
   m_dsp_state.Reset();
 
   m_event_type_finish_work = m_system.GetCoreTiming().RegisterEvent(
-      "DSPHLEFinishWork", [this](Core::System&, u64, s64) { FinishWork(); });
+      "DSPHLEFinishWork", [this](Core::System&, u64, s64) { TryToFinishWork(); });
+  // For games that need the same timing each time.
+  m_is_in_step = !Config::Get(Config::MAIN_GAME_AHEAD_OF_VIDEO);
   if (HasCoreToSpare())
     m_work_thread = std::thread(&DSPHLE::WorkThread, this);
 
@@ -92,13 +96,22 @@ void DSPHLE::WorkThread()
     if (!m_work)
       return;
 
+#ifdef __3DS__
+    const u64 start = Common::Timer::NowUs();
     m_work();
+    const u64 end = Common::Timer::NowUs();
+    Common::CTR::CpuProfile::s_sound_work.Add(static_cast<u32>(end - start),
+                                              static_cast<u32>(start - m_work_ready_time));
+#else
+    m_work();
+#endif
+    m_is_work_done.store(true, std::memory_order_release);
     m_work_done.Set();
   }
 }
 
-void DSPHLE::RunBesideCPU(std::function<void()> work, std::function<void()> finish,
-                          int microseconds)
+void DSPHLE::RunBesideCPU(std::function<void()> work, std::function<void()> finish, int min_time,
+                          int max_time)
 {
   if (!m_work_thread.joinable())
   {
@@ -111,11 +124,33 @@ void DSPHLE::RunBesideCPU(std::function<void()> work, std::function<void()> fini
   m_work = std::move(work);
   m_finish_work = std::move(finish);
   m_mail_handler.HoldMails();
+  m_is_work_done.store(false, std::memory_order_relaxed);
+#ifdef __3DS__
+  m_work_ready_time = Common::Timer::NowUs();
+#endif
   m_work_ready.Set();
 
+  ScheduleFinish(min_time);
+  m_time_after_first_try = m_is_in_step ? 0 : max_time - min_time;
+}
+
+void DSPHLE::ScheduleFinish(int microseconds)
+{
   const s64 ticks_per_microsecond = m_system.GetSystemTimers().GetTicksPerSecond() / 1'000'000;
   m_system.GetCoreTiming().ScheduleEvent(ticks_per_microsecond * microseconds,
                                          m_event_type_finish_work);
+}
+
+void DSPHLE::TryToFinishWork()
+{
+  // Emulated time passes quickly while the game does nothing. Then this is often too early for the
+  // work, but if the game has something else to do soon, it can do that first.
+  if (m_time_after_first_try != 0 && !m_is_work_done.load(std::memory_order_acquire))
+  {
+    ScheduleFinish(std::exchange(m_time_after_first_try, 0));
+    return;
+  }
+  FinishWork();
 }
 
 void DSPHLE::FinishWork()
@@ -124,9 +159,15 @@ void DSPHLE::FinishWork()
     return;
 
 #ifdef __3DS__
-  const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Audio);
+  namespace CpuProfile = Common::CTR::CpuProfile;
+  const CpuProfile::Scope scope(CpuProfile::Activity::Audio);
 #endif
-  m_work_done.Wait();
+  {
+#ifdef __3DS__
+    const CpuProfile::Scope waiting(CpuProfile::Activity::Audio, CpuProfile::ON_OTHER_CORE);
+#endif
+    m_work_done.Wait();
+  }
   m_system.GetCoreTiming().RemoveEvent(m_event_type_finish_work);
   m_mail_handler.SendHeldMails();
   std::exchange(m_finish_work, nullptr)();

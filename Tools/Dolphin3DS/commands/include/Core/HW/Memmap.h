@@ -30,6 +30,9 @@ public:
       std::abort();
     std::memcpy(data, pointer, size);
   }
+  u8* GetRAM() const { return m_ram; }
+  u8* GetEXRAM() const { return nullptr; }
+  u32 GetRamSizeReal() const { return SIZE; }
   u8* m_ram = nullptr;
 };
 }  // namespace Memory

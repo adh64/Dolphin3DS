@@ -204,7 +204,8 @@ $(objects-timing-original): | $(ORIGINAL)/done
 FIFO := Core/HW/GPFifo VideoCommon/CommandProcessor
 FIFO_REST := Core/HW/MMIO Core/HW/ProcessorInterface ./fifo/stubs ./fifo/test_fifo
 $(eval $(call program,fifo,$(FIFO) $(FIFO_REST), \
-  $(FLAGS_32) $(ON_3DS) -DLIMIT=GPFifo::GATHER_PIPE_BATCH_SIZE,$(LINK_32),$(COMMON_OBJECTS)))
+  $(FLAGS_32) $(ON_3DS) -DNEW_CODE -DLIMIT=GPFifo::GATHER_PIPE_BATCH_SIZE,$(LINK_32), \
+  $(COMMON_OBJECTS)))
 $(eval $(call program,fifo-original,$(addprefix original/,$(FIFO)) $(FIFO_REST), \
   -I$(ORIGINAL) $(FLAGS_32) $(ON_3DS) -DLIMIT=32,$(LINK_32),$(COMMON_OBJECTS)))
 $(objects-fifo-original): | $(ORIGINAL)/done
@@ -212,7 +213,7 @@ $(objects-fifo-original): | $(ORIGINAL)/done
 # ---- Sound ----
 
 $(eval $(call program,mixer,$(patsubst $(CORE)/%.cpp,%,$(wildcard $(CORE)/Core/HW/DSPHLE/UCodes/*.cpp)) \
-  Common/IOFile Core/DSP/DSPAccelerator Core/HW/DSPHLE/DSPHLE \
+  Common/IOFile Common/Timer Core/DSP/DSPAccelerator Core/HW/DSPHLE/DSPHLE \
   Core/HW/DSPHLE/MailHandler ./mixer/stubs ./mixer/test_mixer,$(FLAGS_64) $(ON_3DS) -fwrapv))
 
 # The code for one voice is compiled for the GameCube and for the Wii: as it was before the port, as it is

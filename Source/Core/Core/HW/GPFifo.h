@@ -20,18 +20,20 @@ constexpr u32 GATHER_PIPE_PHYSICAL_ADDRESS = 0x0C008000;
 
 constexpr u32 GATHER_PIPE_SIZE = 32;
 #ifdef __3DS__
-// Handing data over to the video thread takes as long for 32 bytes as it does for many more, so the
-// buffer may fill up to this size before that happens. Everything that could notice calls
-// FastCheckGatherPipe() first: accesses to hardware registers, the end of a timing slice, and idling.
-constexpr u32 GATHER_PIPE_BATCH_SIZE = GATHER_PIPE_SIZE * 16;
-constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 32;
-// This way, one bit of the write pointer tells whether there's a batch in the buffer.
-constexpr u32 GATHER_PIPE_ALIGNMENT = GATHER_PIPE_EXTRA_SIZE;
-static_assert(GATHER_PIPE_EXTRA_SIZE == 2 * GATHER_PIPE_BATCH_SIZE);
+// Handing data over to the video thread takes as long for 32 bytes as it does for many more, so
+// that only happens once there is this much. Everything that could notice calls
+// FastCheckGatherPipe() first: accesses to hardware registers, the end of a timing slice, and
+// idling.
+constexpr u32 GATHER_PIPE_BATCH_SIZE = GATHER_PIPE_SIZE * 64;
+constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 128;
+// While the FIFO has enough room, the game's commands go straight to their place in emulated RAM
+// instead of the buffer, which saves copying them. The FIFO's pointers only move with whole
+// batches, so nothing looks at what comes after them.
+constexpr bool GATHER_PIPE_IN_PLACE = true;
 #else
 constexpr u32 GATHER_PIPE_BATCH_SIZE = GATHER_PIPE_SIZE;
 constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 16;
-constexpr u32 GATHER_PIPE_ALIGNMENT = GATHER_PIPE_SIZE;
+constexpr bool GATHER_PIPE_IN_PLACE = false;
 #endif
 
 class GPFifoManager final
@@ -48,6 +50,9 @@ public:
   void UpdateGatherPipe();
   void CheckGatherPipe();
   void FastCheckGatherPipe();
+  // Before the game changes hardware registers: whole bursts are handed over, and the rest is in
+  // the buffer afterwards, as it may have to go somewhere else now.
+  void LeaveFifo();
 
   bool IsBNE() const;
 
@@ -67,10 +72,11 @@ public:
 
 private:
   size_t GetGatherPipeCount();
-  void SetGatherPipeCount(size_t size);
+  void SetGatherPipe(u8* base, size_t size);
+  u8* FindPlaceInFifo();
 
   // More room for the fastmodes
-  alignas(GATHER_PIPE_ALIGNMENT) u8 m_gather_pipe[GATHER_PIPE_EXTRA_SIZE]{};
+  alignas(GATHER_PIPE_SIZE) u8 m_gather_pipe[GATHER_PIPE_EXTRA_SIZE]{};
 
   Core::System& m_system;
 };

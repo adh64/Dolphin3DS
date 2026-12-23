@@ -409,7 +409,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
 
   if (flag == XCheckTLBFlag::Write && (em_address & 0xF8000000) == 0x08000000)
   {
-    m_system.GetGPFifo().FastCheckGatherPipe();
+    m_system.GetGPFifo().LeaveFifo();
     if (em_address < 0x0c000000)
     {
       EFB_Write(data, em_address);

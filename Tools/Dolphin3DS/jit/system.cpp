@@ -372,10 +372,11 @@ bool WantsDeterminism()
   return false;
 }
 }  // namespace Core
-// The write-gather pipe: the buffer works as in GPFifo.cpp, and what would go to the GPU is
-// recorded.
+// The write-gather pipe: what would go to the GPU is recorded. As in GPFifo.cpp, the data is
+// written to a buffer or to its place in the FIFO, which is somewhere else after each batch.
 std::vector<unsigned char> g_gather;
 unsigned g_gather_overflows = 0;
+alignas(GPFifo::GATHER_PIPE_SIZE) decltype(g_test_fifo) g_test_fifo;
 alignas(GPFifo::GPFifoManager) static unsigned char s_gpfifo[sizeof(GPFifo::GPFifoManager)];
 GPFifo::GPFifoManager& Core::System::GetGPFifo() const
 {
@@ -385,20 +386,36 @@ namespace GPFifo
 {
 size_t GPFifoManager::GetGatherPipeCount()
 {
-  return Core::System::GetInstance().GetPPCState().gather_pipe_ptr - m_gather_pipe;
+  const auto& ppc_state = Core::System::GetInstance().GetPPCState();
+  return ppc_state.gather_pipe_ptr - ppc_state.gather_pipe_base_ptr;
 }
-void GPFifoManager::SetGatherPipeCount(size_t size)
+void GPFifoManager::SetGatherPipe(u8* base, size_t size)
 {
-  Core::System::GetInstance().GetPPCState().gather_pipe_ptr = m_gather_pipe + size;
+  auto& ppc_state = Core::System::GetInstance().GetPPCState();
+  ppc_state.gather_pipe_ptr = base + size;
+  ppc_state.gather_pipe_base_ptr = base;
+  ppc_state.gather_pipe_limit = base + GATHER_PIPE_BATCH_SIZE;
+}
+u8* GPFifoManager::FindPlaceInFifo()
+{
+  static u32 s_batches = 0;
+  ++s_batches;
+  return s_batches % 4 == 0 ? nullptr : &g_test_fifo[s_batches * 0x1A60 % TEST_FIFO_SIZE];
 }
 void GPFifoManager::Init()
 {
-  Core::System::GetInstance().GetPPCState().gather_pipe_base_ptr = m_gather_pipe;
-  SetGatherPipeCount(0);
+  SetGatherPipe(m_gather_pipe, 0);
 }
 void GPFifoManager::ResetGatherPipe()
 {
-  SetGatherPipeCount(0);
+  SetGatherPipe(m_gather_pipe, 0);
+}
+void GPFifoManager::LeaveFifo()
+{
+  FastCheckGatherPipe();
+  const size_t count = GetGatherPipeCount();
+  memmove(m_gather_pipe, Core::System::GetInstance().GetPPCState().gather_pipe_base_ptr, count);
+  SetGatherPipe(m_gather_pipe, count);
 }
 bool GPFifoManager::IsBNE() const
 {
@@ -406,13 +423,16 @@ bool GPFifoManager::IsBNE() const
 }
 void GPFifoManager::UpdateGatherPipe()
 {
+  const u8* const data = Core::System::GetInstance().GetPPCState().gather_pipe_base_ptr;
   size_t count = GetGatherPipeCount(), done = 0;
   if (count > sizeof(m_gather_pipe))
     ++g_gather_overflows;
   for (; count - done >= GATHER_PIPE_SIZE; done += GATHER_PIPE_SIZE)
-    g_gather.insert(g_gather.end(), m_gather_pipe + done, m_gather_pipe + done + GATHER_PIPE_SIZE);
-  memmove(m_gather_pipe, m_gather_pipe + done, count - done);
-  SetGatherPipeCount(count - done);
+    g_gather.insert(g_gather.end(), data + done, data + done + GATHER_PIPE_SIZE);
+  u8* const place = FindPlaceInFifo();
+  u8* const next = place ? place : m_gather_pipe;
+  memmove(next, data + done, count - done);
+  SetGatherPipe(next, count - done);
 }
 void GPFifoManager::FastCheckGatherPipe()
 {

@@ -109,6 +109,9 @@ protected:
 
   u16 m_compressor_pos = 0;
 
+  // How often the game sends a command list, in microseconds.
+  int m_frame_time = 5000;
+
   std::unique_ptr<Accelerator> m_accelerator;
 
   // Constructs without any GC-specific state, so it can be used by the deriving AXWii.

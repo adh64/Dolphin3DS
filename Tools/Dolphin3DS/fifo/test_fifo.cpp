@@ -68,13 +68,26 @@ int main(int argc, char** argv)
 
   // As MMU.cpp does before each access to a hardware register.
   const auto see = [&] { pipe.FastCheckGatherPipe(); };
+  const auto before_write = [&] {
+#ifdef NEW_CODE
+    pipe.LeaveFifo();
+#else
+    pipe.FastCheckGatherPipe();
+#endif
+  };
   const auto w16 = [&](u32 a, u32 v) {
-    see();
+    before_write();
     mmio.Write<u16>(system, a, static_cast<u16>(v));
   };
   const auto w32 = [&](u32 a, u32 v) {
-    see();
+    before_write();
     mmio.Write<u32>(system, a, v);
+  };
+  // The new code writes incomplete bursts to emulated RAM, too. That only matters to the test, and
+  // only if the rest of a burst never comes.
+  const auto clear_incomplete_burst = [&] {
+    before_write();
+    memset(g_ram + pi.m_fifo_cpu_write_pointer, 0, GPFifo::GATHER_PIPE_SIZE);
   };
   const auto split = [&](u32 a, u32 v) {
     w16(0x0C000000 | a, v);
@@ -99,8 +112,10 @@ int main(int argc, char** argv)
       base[i] = 0x100000 * i + 32 * (r() % 64);
       end[i] = base[i] + 32 * (63 + r() % 1024);
     }
+    clear_incomplete_burst();
     pipe.ResetGatherPipe();
     const auto attach_cpu = [&](u32 i, bool wrap) {
+      clear_incomplete_burst();
       w32(0x0C00300C, base[i]);
       w32(0x0C003010, end[i]);
       w32(0x0C003014,
@@ -178,6 +193,7 @@ int main(int argc, char** argv)
       }
       else if (kind == 396)
       {
+        clear_incomplete_burst();
         pipe.ResetGatherPipe();
         printf("reset\n");
       }
@@ -219,6 +235,7 @@ int main(int argc, char** argv)
       }
     }
     show();
+    clear_incomplete_burst();
     printf("RAM %08x\n", Hash(0, RAM_SIZE));
     if (getenv("DUMP") && c == static_cast<u32>(atoi(getenv("DUMP"))))
     {

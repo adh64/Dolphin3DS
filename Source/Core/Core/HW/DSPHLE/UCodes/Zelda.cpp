@@ -20,6 +20,10 @@
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
 
+#ifdef __3DS__
+#include "Common/CTR/CpuProfile.h"
+#endif
+
 namespace DSP::HLE
 {
 // Uncomment this to have a strict version of the HLE implementation, which
@@ -636,8 +640,9 @@ void ZeldaUCode::RenderAudio()
     return;
 
   // This is one frame: it has 0x50 samples, which last for 2.5 ms.
-  constexpr int MICROSECONDS = 500;
-  m_dsphle->RunBesideCPU([this] { RenderFrames(); }, [this] { FinishRendering(); }, MICROSECONDS);
+  constexpr int MIN_TIME = 500, MAX_TIME = 2000;
+  m_dsphle->RunBesideCPU([this] { RenderFrames(); }, [this] { FinishRendering(); }, MIN_TIME,
+                         MAX_TIME);
 }
 
 void ZeldaUCode::FinishRendering()
@@ -1285,6 +1290,9 @@ void ZeldaAudioRenderer::AddVoice(u16 voice_id)
 
   if (!vpb.enabled || vpb.done)
     return;
+#ifdef __3DS__
+  Common::CTR::CpuProfile::s_sound_work.CountVoice();
+#endif
 
   MixingBuffer input_samples;
   LoadInputSamples(&input_samples, &vpb);

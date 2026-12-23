@@ -501,8 +501,34 @@ bool JitArm11::CompilePairedMove(UGeckoInstruction inst)
   {
     const u32 a_half = op >= 592 ? 1 : 0;
     const u32 b_half = op == 560 || op == 624 ? 1 : 0;
-    if (IsDoubleOperand(fa) || IsDoubleOperand(fb))
+    const bool a_is_double = IsDoubleOperand(fa);
+    const bool b_is_double = IsDoubleOperand(fb);
+    if ((a_is_double && a_half == 0) || (b_is_double && b_half == 0))
       return false;
+    if (a_is_double || b_is_double)
+    {
+      // Their ps1 is in PowerPCState, and that is always a single. (fd may be one of the operands.)
+      constexpr u32 SCRATCH = 0;
+      const auto load_half = [this](u32 half, u32 fpr, u32 fpr_half, bool is_double) {
+        const u32 dest = HalfReg(SCRATCH, half);
+        if (is_double)
+        {
+          VLDR_S(dest, PPC_REG, SingleOffset(fpr, 1));
+          return;
+        }
+        if (fpr_half == 1)
+          LoadPair(fpr);
+        else
+          LoadSingle(fpr);
+        VMOV_S(dest, SingleReg(fpr, fpr_half));
+      };
+      load_half(0, fa, a_half, a_is_double);
+      load_half(1, fb, b_half, b_is_double);
+      const u32 d = DestFPR(fd);
+      VMOV_D(d, SCRATCH);
+      FinishFPR(fd, d, FPForm::Pair);
+      return true;
+    }
     // (One operand may be used with both halves.)
     if (a_half == 1 || (fa == fb && b_half == 1))
       LoadPair(fa);

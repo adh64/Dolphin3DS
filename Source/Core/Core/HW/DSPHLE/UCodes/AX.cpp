@@ -26,6 +26,10 @@
 #define AX_GC
 #include "Core/HW/DSPHLE/UCodes/AXVoice.h"
 
+#ifdef __3DS__
+#include "Common/CTR/CpuProfile.h"
+#endif
+
 namespace DSP::HLE
 {
 AXUCode::AXUCode(DSPHLE* dsphle, u32 crc, bool dummy) : UCodeInterface(dsphle, crc)
@@ -503,6 +507,10 @@ void AXUCode::ProcessPBList(u32 pb_addr)
       }
     }
 
+#ifdef __3DS__
+    if (pb.running == 1)
+      Common::CTR::CpuProfile::s_sound_work.CountVoice();
+#endif
     WritePB(memory, pb_addr, pb);
     pb_addr = HILO_TO_32(pb.next_pb);
   }
@@ -748,9 +756,10 @@ void AXUCode::HandleMail(u32 mail)
     CopyCmdList(mail, m_cmdlist_size);
     m_cmdlist_size = 0;
     m_mail_state = MailState::WaitingForNextTask;
-    // Games expect the DSP to need some time for this (see SignalWorkEnd()). A frame has 3 ms on
-    // the Wii, and 5 ms on the GameCube.
-    m_dsphle->RunBesideCPU([this] { HandleCommandList(); }, [this] { SignalWorkEnd(); }, 1000);
+    // Games expect the DSP to need some time for this (see SignalWorkEnd()). It has time until the
+    // next frame starts.
+    m_dsphle->RunBesideCPU([this] { HandleCommandList(); }, [this] { SignalWorkEnd(); }, 1000,
+                           m_frame_time - 500);
     break;
 
   case MailState::WaitingForNextTask:

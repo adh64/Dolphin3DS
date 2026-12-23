@@ -96,8 +96,11 @@ cd ../../build-tests
 PROFILE=1 HOTPC=1 TOP=20 MAX=10000000 bin/jit guest-programs/game/game-O2.elf
 # The tree of function calls that dolphin.log has, for the same program
 CALLTREE=1 MAX=10000000 bin/jit guest-programs/game/game-O2.elf
-# The busiest blocks of a real game, 20,000 cycles of each
+# The busiest blocks of a real game, compiled like on the 3DS, and 20,000 cycles of each
+bin/jit hot dolphin.log
 TICKS=20000 bin/jit hot dolphin.log
+# A report like those in dolphin.log for a program
+REPORT=report.txt TIERS=1 JITONLY=1 MAX=60000000 bin/jit guest-programs/game/game-O2.elf
 # Reading the controls, converting vertices, and the "CPU speed" lines of the log
 bin/control-cost
 env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost

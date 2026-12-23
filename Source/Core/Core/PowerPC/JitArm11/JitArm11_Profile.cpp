@@ -24,6 +24,7 @@
 
 #include <fmt/format.h>
 
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/CTR/CpuProfile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
@@ -36,6 +37,7 @@
 #include "Core/PowerPC/PPCTables.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
+#include "VideoCommon/FrameSkip.h"
 
 namespace CpuProfile = Common::CTR::CpuProfile;
 
@@ -46,9 +48,10 @@ constexpr size_t SAMPLES_PER_STACK = 4;  // for the call tree
 // Something else ran on this core meanwhile if the code in front of a sample took longer.
 constexpr u32 MAX_SAMPLE_TICKS = 26800;  // 100 us
 constexpr size_t MAX_LOGGED_BLOCKS = 256;
-constexpr size_t MAX_LOGGED_CODE = 96;  // blocks whose code is logged, too
+constexpr size_t MAX_LOGGED_CODE = 160;  // blocks whose code is logged, too
 constexpr size_t BLOCKS_PER_MESSAGE = 32;
 constexpr size_t FUNCTIONS_PER_MESSAGE = 16;
+constexpr size_t BRANCHES_PER_LINE = 12;
 constexpr size_t MAX_LOGGED_DETAILS = 16;
 
 const char* GetActivityName(CpuProfile::Activity activity)
@@ -75,35 +78,60 @@ const char* GetActivityName(CpuProfile::Activity activity)
   return "?";
 }
 
-std::string GetDetailName(const CpuProfile::Detail& detail)
+void LogReport(std::string text)
 {
-  switch (detail.activity)
-  {
-  case CpuProfile::Activity::Interpreter:
-    return PPCTables::GetInstructionName(UGeckoInstruction(detail.detail), 0);
-  case CpuProfile::Activity::Events:
-    if (detail.detail != 0)
-      return *reinterpret_cast<const CoreTiming::EventType*>(detail.detail)->name;
-    return "timing";
-  default:
-    if (detail.activity == CpuProfile::Activity::Compile)
-    {
-      return detail.detail == JitArm11::COMPILING    ? "compiling" :
-             detail.detail == JitArm11::WATCHING     ? "watching the game" :
-             detail.detail == JitArm11::INTERPRETING ? "first runs" :
-                                                       "between blocks";
-    }
-    return fmt::format("{:08x}", detail.detail);
-  }
+  Common::CTR::BackgroundLog::Write(Common::Log::LogType::DYNA_REC, "Profile: " + std::move(text));
 }
 
-// How the time is divided up, and the most frequent details of each part.
-std::string DescribeActivities()
+// As fmt::format(" {:08x}", word) would do it, but there are many thousands of them.
+void AppendWord(std::string* text, u32 word)
 {
-  const auto samples = CpuProfile::GetSamples();
+  *text += ' ';
+  for (int shift = 28; shift >= 0; shift -= 4)
+    *text += "0123456789abcdef"[(word >> shift) & 0xF];
+}
+
+std::string GetDetailName(CpuProfile::Activity activity, u32 detail)
+{
+  switch (activity)
+  {
+  case CpuProfile::Activity::Interpreter:
+    return PPCTables::GetInstructionName(UGeckoInstruction(detail), 0);
+  case CpuProfile::Activity::Events:
+    return detail != 0 ? *reinterpret_cast<const CoreTiming::EventType*>(detail)->name : "timing";
+  case CpuProfile::Activity::Fifo:
+    return detail == CpuProfile::COPYING ? "copying" : "the rest";
+  case CpuProfile::Activity::Audio:
+    return detail == CpuProfile::ON_OTHER_CORE ? "waiting for the other core" : "the rest";
+  case CpuProfile::Activity::Compile:
+    return detail == JitArm11::COMPILING    ? "compiling" :
+           detail == JitArm11::WATCHING     ? "watching the game" :
+           detail == JitArm11::INTERPRETING ? "first runs" :
+           detail == JitArm11::REPORTING    ? "this report" :
+                                              "between blocks";
+  case CpuProfile::Activity::Wait:
+    if (detail == CpuProfile::FOR_DISC)
+      return "disc";
+    if (detail < CpuProfile::FOR_VIDEO)
+      return "speed limit";
+    return std::string(
+        FrameSkip::GetName(static_cast<FrameSkip::CpuWait>(detail - CpuProfile::FOR_VIDEO)));
+  default:
+    return fmt::format("{:08x}", detail);
+  }
+}
+}  // namespace
+
+// How the time since the last report is divided up, and the most frequent details of each part.
+std::string JitArm11::DescribeActivities()
+{
+  auto samples = CpuProfile::GetSamples();
   u32 total = 0;
-  for (const u32 count : samples)
-    total += count;
+  for (size_t i = 0; i < samples.size(); ++i)
+  {
+    samples[i] -= std::exchange(m_reported_activities[i], samples[i]);
+    total += samples[i];
+  }
   if (total == 0)
     return {};
   const auto percent = [total](u32 count) { return count * 100.0f / total; };
@@ -118,9 +146,16 @@ std::string DescribeActivities()
   // The same instruction comes with many different registers.
   std::map<std::pair<CpuProfile::Activity, std::string>, u32> named;
   for (const CpuProfile::Detail& detail : CpuProfile::GetDetails())
-    named[{detail.activity, GetDetailName(detail)}] += detail.samples;
-  for (const auto activity : {CpuProfile::Activity::Interpreter, CpuProfile::Activity::Memory,
-                              CpuProfile::Activity::Events, CpuProfile::Activity::Compile})
+  {
+    u32& reported = m_reported_details[{static_cast<u32>(detail.activity), detail.detail}];
+    const u32 count = detail.samples - std::exchange(reported, detail.samples);
+    if (count != 0)
+      named[{detail.activity, GetDetailName(detail.activity, detail.detail)}] += count;
+  }
+  for (const auto activity :
+       {CpuProfile::Activity::Interpreter, CpuProfile::Activity::Memory, CpuProfile::Activity::Fifo,
+        CpuProfile::Activity::Events, CpuProfile::Activity::Audio, CpuProfile::Activity::Compile,
+        CpuProfile::Activity::Wait})
   {
     std::vector<std::pair<u32, std::string>> sorted;
     for (const auto& [key, count] : named)
@@ -136,8 +171,6 @@ std::string DescribeActivities()
   }
   return text;
 }
-
-}  // namespace
 
 void JitArm11::CountSliceEnd()
 {
@@ -182,11 +215,13 @@ void JitArm11::CountHotCandidate(u32 address)
   m_watches_left[address] = WATCHES;
   // What was found out about the FPRs' formats may only be true for the start of the program.
   m_format_notes.erase(address);
-  // It's compiled again when it runs next, or rather after the program was watched there.
-  if (const JitBlock* const block =
-          m_block_cache.GetBlockFromStartAddress(address, m_ppc_state.feature_flags))
+  // It's compiled again when it runs next, or rather after the program was watched there. So is the
+  // block for the other state of the FPU: games turn it off when they switch between threads.
+  for (const u32 change : {0u, static_cast<u32>(FEATURE_FLAG_MSR_FP)})
   {
-    m_block_cache.EraseSingleBlock(*block);
+    const auto flags = static_cast<CPUEmuFeatureFlags>(m_ppc_state.feature_flags ^ change);
+    if (const JitBlock* const block = m_block_cache.GetBlockFromStartAddress(address, flags))
+      m_block_cache.EraseSingleBlock(*block);
   }
 }
 
@@ -276,7 +311,7 @@ void JitArm11::AssignSamples()
   std::ranges::sort(m_samples, {}, &Sample::address);
   auto sample = m_samples.cbegin();
   // The blocks from `begin` to `end` follow each other in memory.
-  const auto assign = [&](const u8* begin, const u8* end) {
+  const auto assign = [&](const u8* begin, const u8* end, bool is_hot) {
     while (begin != end)
     {
       const BlockHeader& header = *reinterpret_cast<const BlockHeader*>(begin);
@@ -286,41 +321,47 @@ void JitArm11::AssignSamples()
       {
         if (header.block)
         {
-          BlockSamples& block_samples = m_block_samples[header.block->effectiveAddress];
+          BlockSamples& block_samples =
+              m_block_samples[{header.block->effectiveAddress, header.block->feature_flags}];
           ++block_samples.samples;
           block_samples.ticks += sample->ticks;
+          if (is_hot)
+            block_samples.hot_ticks += sample->ticks;
         }
       }
       begin = header.next;
     }
   };
-  for (const CodeRing& ring : {m_usual_code, m_hot_code})
+  for (const CodeRing* const ring : {&m_usual_code, &m_hot_code})
   {
-    assign(ring.begin, ring.next_block);
-    if (ring.oldest_block != ring.end)
-      assign(ring.oldest_block, ring.last_block_end);
+    const bool is_hot = ring == &m_hot_code;
+    assign(ring->begin, ring->next_block, is_hot);
+    if (ring->oldest_block != ring->end)
+      assign(ring->oldest_block, ring->last_block_end, is_hot);
   }
   m_samples.clear();
 }
 
 void JitArm11::LogProfile()
 {
+  const CpuProfile::Scope reporting(CpuProfile::Activity::Compile, REPORTING);
   s_profile_requested.store(false, std::memory_order_relaxed);
   if (const std::string activities = DescribeActivities(); !activities.empty())
   {
-    NOTICE_LOG_FMT(DYNA_REC, "Profile: {}\n  CPU events {}", activities,
-                   CpuProfile::DescribeEvents(CpuProfile::Core::EmulatedCpu));
+    LogReport(fmt::format("{}\n  CPU events {}", activities,
+                          CpuProfile::DescribeEvents(CpuProfile::Core::EmulatedCpu)));
   }
 
-  NOTICE_LOG_FMT(DYNA_REC,
-                 "Profile: since the last report, compiled {} blocks, ran {} in the interpreter "
-                 "and looked up {}; compiled {} hot ones, now {} in {} KiB; changed the format of "
-                 "FPRs {} times",
-                 std::exchange(m_compiled_blocks, 0), std::exchange(m_first_runs, 0),
-                 std::exchange(m_slow_dispatches, 0), std::exchange(m_compiled_hot_blocks, 0),
-                 m_hot_blocks.size(), (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
-                 std::exchange(m_format_repairs, 0));
+  LogReport(fmt::format("since the last report, compiled {} blocks, ran {} in the interpreter and "
+                        "looked up {}; compiled {} hot ones, now {} in {} KiB; changed the format "
+                        "of FPRs {} times",
+                        std::exchange(m_compiled_blocks, 0), std::exchange(m_first_runs, 0),
+                        std::exchange(m_slow_dispatches, 0),
+                        std::exchange(m_compiled_hot_blocks, 0), m_hot_blocks.size(),
+                        (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
+                        std::exchange(m_format_repairs, 0)));
   LogBusyBlocks();
+  LogPaths();
   LogCalls();
 }
 
@@ -332,22 +373,33 @@ void JitArm11::LogBusyBlocks()
   struct BusyBlock
   {
     u32 address;
+    CPUEmuFeatureFlags flags;
     float time;
     float cycles;
   };
   std::vector<BusyBlock> blocks;
   float samples = 0;
   float ticks = 0;
-  for (const auto& [address, block] : m_block_samples)
+  float hot_ticks = 0;
+  float ticks_without_fpu = 0;
+  const auto has_fpu = [](CPUEmuFeatureFlags flags) { return (flags & FEATURE_FLAG_MSR_FP) != 0; };
+  for (const auto& [key, block] : m_block_samples)
   {
-    blocks.push_back({address, static_cast<float>(block.ticks), static_cast<float>(block.samples)});
+    const auto& [address, flags] = key;
+    blocks.push_back(
+        {address, flags, static_cast<float>(block.ticks), static_cast<float>(block.samples)});
     samples += block.samples;
     ticks += block.ticks;
+    hot_ticks += block.hot_ticks;
+    if (!has_fpu(flags))
+      ticks_without_fpu += block.ticks;
   }
   if (ticks == 0)
     return;
   std::ranges::sort(blocks, std::ranges::greater{}, &BusyBlock::time);
-  std::string text = fmt::format("{} samples in {} blocks", samples, blocks.size());
+  std::string text =
+      fmt::format("{} samples in {} blocks, {:.1f}% in hot ones, {:.1f}% while the FPU is off",
+                  samples, blocks.size(), hot_ticks * 100 / ticks, ticks_without_fpu * 100 / ticks);
   blocks.resize(std::min(blocks.size(), MAX_LOGGED_BLOCKS));
 
   const auto& memory = m_system.GetMemory();
@@ -355,35 +407,64 @@ void JitArm11::LogBusyBlocks()
   {
     if (i != 0 && i % BLOCKS_PER_MESSAGE == 0)
     {
-      NOTICE_LOG_FMT(DYNA_REC, "Profile: {}", text);
-      text = "more blocks";
+      LogReport(std::exchange(text, "more blocks"));
     }
     const u32 address = blocks[i].address;
     fmt::format_to(std::back_inserter(text), "\n{:08x} {:.2f}%", address,
                    blocks[i].time * 100 / ticks);
-    const JitBlock* const block =
-        m_block_cache.GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
+    const JitBlock* const block = m_block_cache.GetBlockFromStartAddress(address, blocks[i].flags);
     if (!block)
       continue;
-    fmt::format_to(std::back_inserter(text), " {} instructions, {} bytes, {:.2f}% of the cycles",
-                   block->originalSize, block->near_end - block->near_begin,
-                   blocks[i].cycles * 100 / samples);
+    const bool is_hot = block->near_begin >= m_hot_code.begin && block->near_begin < m_hot_code.end;
+    fmt::format_to(std::back_inserter(text),
+                   " {} instructions, {} bytes, {:.2f}% of the cycles{}{}", block->originalSize,
+                   block->near_end - block->near_begin, blocks[i].cycles * 100 / samples,
+                   is_hot ? ", hot" : "", has_fpu(blocks[i].flags) ? "" : ", FPU off");
     if (i >= MAX_LOGGED_CODE || !m_logged_blocks.insert(address).second)
       continue;
     for (const auto& [begin, end] : block->physical_addresses)
     {
       fmt::format_to(std::back_inserter(text), "\n {:08x}:", begin);
       for (u32 word = begin; word < end; word += 4)
-        fmt::format_to(std::back_inserter(text), " {:08x}", memory.Read_U32(word));
+        AppendWord(&text, memory.Read_U32(word));
     }
   }
-  NOTICE_LOG_FMT(DYNA_REC, "Profile: {}", text);
+  LogReport(std::move(text));
   m_block_samples.clear();
+}
+
+// With these, the same blocks can be compiled on a PC (Tools/Dolphin3DS). For each branch: how far
+// it is from the one before, where it usually leads from there, and how often it went there and
+// elsewhere.
+void JitArm11::LogPaths()
+{
+  std::string text = "branches";
+  u32 last_address = 0;
+  size_t count = 0;
+  for (const auto& entry : m_branch_history.GetEntries())
+  {
+    fmt::format_to(std::back_inserter(text), "{}{:x},{:x},{},{}",
+                   count++ % BRANCHES_PER_LINE == 0 ? "\n " : " ", entry.address - last_address,
+                   static_cast<s32>(entry.next - entry.address), entry.count,
+                   entry.count_elsewhere);
+    last_address = entry.address;
+  }
+  LogReport(std::exchange(text, "hot blocks"));
+
+  std::vector<u32> hot_blocks(m_hot_blocks.begin(), m_hot_blocks.end());
+  std::ranges::sort(hot_blocks);
+  count = 0;
+  for (const u32 address : hot_blocks)
+  {
+    fmt::format_to(std::back_inserter(text), "{}{:08x}",
+                   count++ % BRANCHES_PER_LINE == 0 ? "\n " : " ", address);
+  }
+  LogReport(std::move(text));
 }
 
 void JitArm11::LogCalls()
 {
-  NOTICE_LOG_FMT(DYNA_REC, "Profile: calls{}", m_call_tree.Describe());
+  LogReport("calls" + m_call_tree.Describe());
   const auto functions = m_call_tree.TakeBusyFunctions();
   m_call_tree.Clear();
 
@@ -399,11 +480,11 @@ void JitArm11::LogCalls()
                      instructions, address & 0x3FFFFFFF);
       for (u32 k = 0; k < instructions; ++k)
       {
-        fmt::format_to(std::back_inserter(text), " {:08x}",
-                       Common::swap32(reinterpret_cast<const u8*>(host_address) + k * sizeof(u32)));
+        AppendWord(&text,
+                   Common::swap32(reinterpret_cast<const u8*>(host_address) + k * sizeof(u32)));
       }
     }
     if ((i + 1) % FUNCTIONS_PER_MESSAGE == 0 || i + 1 == functions.size())
-      NOTICE_LOG_FMT(DYNA_REC, "Profile: functions{}", std::exchange(text, {}));
+      LogReport("functions" + std::exchange(text, {}));
   }
 }

@@ -121,7 +121,8 @@ void LoadIndexedXF(Opcode opcode, u32 value)
       g_main_cp_state.array_bases[array] + g_main_cp_state.array_strides[array] * index, count * 4);
   if (!data)
     return;
-  Core::System::GetInstance().GetFifo().OnRamRead(data, count * 4);
+  Core::System::GetInstance().GetFifo().OnRamRead(data, count * 4,
+                                                  Fifo::LateReadCheck::Kind::Matrices);
   if (LoadWords(reinterpret_cast<u32*>(&xfmem) + address, data, count))
     OnXFMemoryWrite(address, count);
 }
@@ -218,7 +219,7 @@ void RunDisplayList(u32 address, u32 size, Run& run)
     return;
 
   auto& fifo = system.GetFifo();
-  fifo.OnRamRead(data, size);
+  fifo.OnRamRead(data, size, Fifo::LateReadCheck::Kind::DisplayList);
   run.in_display_list = true;
   if (!fifo.IsGameAhead())
   {

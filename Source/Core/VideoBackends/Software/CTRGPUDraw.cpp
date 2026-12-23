@@ -468,7 +468,7 @@ void ReportArrayReads(const DirectDraw::Draws& draws, u32 src_stride)
     if (number++ % STEP != 0)
       continue;
     if (const u8* const data = s_converter.FindArrayData(DirectDraw::GetVertices(command)))
-      fifo.OnRamRead(data, 4);
+      fifo.OnRamRead(data, 4, Fifo::LateReadCheck::Kind::Vertices);
   }
 }
 
