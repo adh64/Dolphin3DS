@@ -101,6 +101,7 @@ void JitBaseBlockCache::Clear()
   block_range_map.clear();
 
   valid_block.Clear();
+  OnCodeChange(0, 0xFFFFFFFF);
 
   if (m_entry_points_ptr)
     m_entry_points_arena.Clear();

@@ -934,11 +934,14 @@ PPCAnalyzer::ShortSkip PPCAnalyzer::FindShortSkip(UGeckoInstruction inst, u32 ad
 }
 
 // Most blocks aren't in short loops. This finds out quickly: somewhere, a loop has to jump back
-// over its start, or to it.
+// over its start, or to it. That can't be after the end of the function.
 bool PPCAnalyzer::CanBeInLoop(u32 start) const
 {
   constexpr u32 MAX_SIZE = MAX_LOOP_INSTRUCTIONS * sizeof(UGeckoInstruction);
   constexpr u32 LINE_SIZE = InstructionReader::LINE_SIZE;
+  constexpr u32 BLR = 0x4E800020;
+  constexpr u32 BCTR = 0x4E800420;
+  u32 last_target = start;  // of the branches so far
   for (u32 offset = 0; offset < MAX_SIZE;)
   {
     const InstructionReader::Line& line = m_reader.ReadLine(start + offset);
@@ -951,11 +954,19 @@ bool PPCAnalyzer::CanBeInLoop(u32 start) const
       const UGeckoInstruction inst =
           line.instructions[address % LINE_SIZE / sizeof(UGeckoInstruction)];
       // Opcodes 16 and 18 (bc and b) differ in one bit. No LK.
-      if ((inst.hex & 0xF4000001) != 0x40000000)
-        continue;
-      const u32 target = EvaluateBranchTarget(inst, address);
-      if (target <= start && start - target < MAX_SIZE)
-        return true;
+      const bool is_branch = (inst.hex & 0xF4000001) == 0x40000000;
+      if (is_branch)
+      {
+        const u32 target = EvaluateBranchTarget(inst, address);
+        if (target <= start && start - target < MAX_SIZE)
+          return true;
+        last_target = std::max(last_target, target);
+      }
+      if ((is_branch ? inst.OPCD == 18 : inst.hex == BLR || inst.hex == BCTR) &&
+          last_target <= address)
+      {
+        return false;
+      }
     }
   }
   return false;

@@ -257,6 +257,7 @@ bool JitArm11::Init()
   if (m_follows_convention)
     m_live_after_return &= ~GetUndefinedAfterReturn();
   m_more_after_return.clear();
+  m_checked_calls = {};
   m_access_targets.clear();
   m_format_notes.clear();
   m_format_repairs = 0;

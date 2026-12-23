@@ -71,7 +71,7 @@ with finding the reason (all of them are environment variables, unless they are 
 
 | Program | For a closer look |
 | --- | --- |
-| `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it. With `MIN=1`, it's reduced to the instructions that matter first. The settings have to be those of the test that failed: `ABI=1`, `IRQ=997`, `ARRAYS=50` and so on. With `MAXSLICE=n`, the JIT stops after at most n cycles, even if there's no event |
+| `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it. With `MIN=1`, it's reduced to the instructions that matter first. The settings have to be those of the test that failed: `ABI=1`, `IRQ=997`, `ARRAYS=50` and so on. With `MAXSLICE=n`, the JIT stops after at most n cycles, even if there's no event. Unlike the 3DS's CPU, the simulated one doesn't round between the two steps of a multiply-add here, as that would hide other mistakes: `FUSED=0` turns that off |
 | `jit ELF` | `WATCH=80001234` lists what writes to this address, `TRACEPC=1` every jump. `SHOW=1` prints what the program says |
 | `jit frames ELF` | `SHOW=1` prints which functions were called from where and why they can or can't be skipped, `LOG=file` writes Dolphin's log, `LEARN=ticks` is when Boost is switched on |
 | `jit waits ELF` | `KIND=n` runs only one of the loops, `SHOW=1` prints how much of the time was skipped in each, `PATHS=1` the way through each hot block |
@@ -111,6 +111,9 @@ bin/jit hot dolphin.log
 TICKS=20000 bin/jit hot dolphin.log
 # A report like those in dolphin.log for a program
 REPORT=report.txt TIERS=1 JITONLY=1 MAX=60000000 bin/jit guest-programs/game/game-O2.elf
+# How long the JIT itself takes: it compiles all blocks of a real game 5 times. The checksums say
+# whether another version of it makes the same code, and CODE=file writes that.
+time bin/jit compile 5 dolphin.log
 # Reading the controls, converting vertices, and the "CPU speed" lines of the log
 bin/control-cost
 env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost

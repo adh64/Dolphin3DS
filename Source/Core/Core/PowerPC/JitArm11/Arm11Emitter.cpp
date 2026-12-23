@@ -13,9 +13,10 @@ namespace Arm11Gen
 {
 bool Operand2::TryImm(u32 value, Operand2* out)
 {
-  for (u32 rotation = 0; rotation < 16; ++rotation)
+  // value == imm8 rotated right by 2 * rotation. The first few may have bits of both of its ends.
+  const u32 first_rotations = (value >> 26) != 0 ? 4 : 1;
+  for (u32 rotation = 0; rotation < first_rotations; ++rotation)
   {
-    // value == imm8 rotated right by 2 * rotation
     const u32 imm8 = std::rotl(value, static_cast<int>(rotation * 2));
     if (imm8 < 0x100)
     {
@@ -23,7 +24,12 @@ bool Operand2::TryImm(u32 value, Operand2* out)
       return true;
     }
   }
-  return false;
+  const u32 shift = std::countr_zero(value) & ~1U;
+  const u32 imm8 = value >> shift;
+  if (shift == 0 || imm8 >= 0x100)
+    return false;
+  out->bits = (1U << 25) | ((16 - shift / 2) << 8) | imm8;
+  return true;
 }
 
 Operand2 Operand2::Imm(u32 value)
@@ -245,9 +251,12 @@ static int SplitImmediates(u32 value, u32 chunks[4])
   if (value == 0)
     return 0;
   // A chunk may have bits of both ends of the word: 0x80001234 only takes two if one of them is
-  // 0x80000034. So this tries all bits as the first ones.
+  // 0x80000034. So this tries all bits as the first ones if there are any at both ends.
+  const bool may_wrap = (value >> 26) != 0 && (value & 0x3F) != 0;
+  Operand2 op2;
+  const int least = Operand2::TryImm(value, &op2) ? 1 : 2;
   int best_count = 5;
-  for (int start = 0; start < 32; start += 2)
+  for (int start = std::countr_zero(value) & ~1; start < 32; start += 2)
   {
     u32 rest = std::rotr(value, start);
     if ((rest & 3) == 0)
@@ -265,6 +274,8 @@ static int SplitImmediates(u32 value, u32 chunks[4])
       best_count = count;
       std::copy_n(parts, count, chunks);
     }
+    if (!may_wrap || best_count == least)
+      break;
   }
   return best_count;
 }
@@ -292,7 +303,7 @@ void Arm11Emitter::MOVI2R(Reg rd, u32 value, Cond cond)
   u32 chunks[4];
   u32 inverted_chunks[4];
   const int count = SplitImmediates(value, chunks);
-  const int inverted_count = SplitImmediates(~value, inverted_chunks);
+  const int inverted_count = count == 2 ? count : SplitImmediates(~value, inverted_chunks);
   if (inverted_count < count)
   {
     MVN(rd, Operand2::Imm(inverted_chunks[0]), cond);
@@ -348,7 +359,7 @@ void Arm11Emitter::ADDI2R(Reg rd, Reg rn, u32 value)
   u32 chunks[4];
   u32 negative_chunks[4];
   const int count = SplitImmediates(value, chunks);
-  const int negative_count = SplitImmediates(0U - value, negative_chunks);
+  const int negative_count = count == 1 ? count : SplitImmediates(0U - value, negative_chunks);
   if (count <= negative_count)
   {
     for (int i = 0; i < count; ++i)

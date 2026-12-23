@@ -5,6 +5,7 @@
 // pointers used directly, calls out of the code region run the real host function. Also estimates
 // cycles with a simple ARM11 MPCore model (single issue, result latencies, branch and cache costs).
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +45,8 @@ struct ArmSimulator
   uint32_t r[16]{};
   bool N = false, Z = false, C = false, V = false;
   bool E = false;  // data accesses are big-endian
+  // Multiply-adds only round the result, unlike on the real CPU.
+  bool is_fused = false;
   uint64_t d[16]{};
   bool fN = false, fZ = false, fC = false, fV = false;
 
@@ -713,12 +716,18 @@ struct ArmSimulator
       float result;
       switch (opc1)
       {
-      case 0:
-        result = b6 ? S(sd) - product : S(sd) + product;
-        break;  // VMLA / VMLS
-      case 1:
-        result = b6 ? -S(sd) - product : -S(sd) + product;
-        break;  // VNMLS / VNMLA
+      case 0:  // VMLA / VMLS
+        if (is_fused)
+          result = std::fmaf(b6 ? -a : a, b, S(sd));
+        else
+          result = b6 ? S(sd) - product : S(sd) + product;
+        break;
+      case 1:  // VNMLS / VNMLA
+        if (is_fused)
+          result = std::fmaf(b6 ? -a : a, b, -S(sd));
+        else
+          result = b6 ? -S(sd) - product : -S(sd) + product;
+        break;
       case 2:
         result = b6 ? -product : product;
         break;
@@ -743,6 +752,11 @@ struct ArmSimulator
       UseD(vd);
       UseD(vn);
       UseD(vm);
+      if (is_fused)
+      {
+        d[vd] = FromD(std::fma(b6 ? -D(vn) : D(vn), D(vm), D(vd)));
+      }
+      else
       {
         volatile double p = D(vn) * D(vm);
         d[vd] = FromD(b6 ? D(vd) - p : D(vd) + p);
@@ -754,6 +768,11 @@ struct ArmSimulator
       UseD(vd);
       UseD(vn);
       UseD(vm);
+      if (is_fused)
+      {
+        d[vd] = FromD(std::fma(b6 ? -D(vn) : D(vn), D(vm), -D(vd)));
+      }
+      else
       {
         volatile double p = D(vn) * D(vm);
         d[vd] = FromD(b6 ? -D(vd) - p : -D(vd) + p);

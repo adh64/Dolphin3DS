@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <chrono>
@@ -12,12 +13,11 @@
 #include <memory>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Common/FlatRangeSet.h"
 #include "Common/LazyMemoryRegionBitSet.h"
-#include "Common/RangeSet.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -123,7 +123,7 @@ struct JitBlock : public JitBlockData
 #endif
 
   // This set stores all physical addresses of all occupied instructions.
-  Common::RangeSet<u32> physical_addresses;
+  Common::FlatRangeSet<u32> physical_addresses;
 
   // This is only available when debugging is enabled. It is a trimmed-down copy of the
   // PPCAnalyst::CodeBuffer used to recompile this block, including repeat instructions.
@@ -201,6 +201,7 @@ public:
 protected:
   virtual void DestroyBlock(JitBlock& block);
   // After code was invalidated that there may have been blocks with. This is an effective address.
+  // Also after the cache was cleared, which ends every WatchCode().
   virtual void OnCodeChange(u32 address, u32 length) {}
 
   JitBase& m_jit;
@@ -219,9 +220,27 @@ private:
   // Fast but risky block lookup based on fast_block_map.
   size_t FastLookupIndexForAddress(u32 address, u32 msr);
 
+  // Usually a few blocks. All that's done with one block gets done at once, so if it's here
+  // already, it's the last one.
+  class BlockSet : public std::vector<JitBlock*>
+  {
+  public:
+    using std::vector<JitBlock*>::erase;
+    void insert(JitBlock* block)
+    {
+      if (empty() || back() != block)
+        push_back(block);
+    }
+    void erase(const JitBlock* block)
+    {
+      if (const auto it = std::ranges::find(*this, block); it != end())
+        erase(it);
+    }
+  };
+
   // links_to hold all exit points of all valid blocks in a reverse way.
   // It is used to query all blocks which links to an address.
-  std::unordered_map<u32, std::unordered_set<JitBlock*>> links_to;  // destination_PC -> number
+  std::unordered_map<u32, BlockSet> links_to;  // destination_PC -> number
 
   // Map indexed by the physical address of the entry point.
   // This is used to query the block based on the current PC in a slow way.
@@ -232,7 +251,7 @@ private:
   // in macro blocks of each 0x100 bytes.
   static constexpr u32 BLOCK_RANGE_SIZE = 0x100;
   static constexpr u32 BLOCK_RANGE_MAP_MASK = ~(BLOCK_RANGE_SIZE - 1);
-  std::map<u32, std::unordered_set<JitBlock*>> block_range_map;
+  std::map<u32, BlockSet> block_range_map;
 
   // This bitset shows which cachelines overlap with any blocks.
   // It is used to provide a fast way to query if no icache invalidation is needed.

@@ -453,6 +453,7 @@ private:
   static constexpr u16 NEVER = 0xFFFF;
   static constexpr s16 NO_CALL = -1;
 
+  static void AddFlagEffects(UGeckoInstruction inst, const GekkoOPInfo* info, Effects* effects);
   static void AddFloatEffects(UGeckoInstruction inst, Effects* effects);
 
   struct OpInfo
@@ -594,8 +595,7 @@ private:
     LiveSet known;
     LiveSet interrupted;  // what the program that was interrupted gets back
   };
-  ReadsAfterCall FindReads(u32 address, LiveSet registers, int branches,
-                           bool has_jumped = false) const;
+  ReadsAfterCall FindReads(u32 address, LiveSet registers, int branches, bool has_jumped = false);
   LiveSet LiveAfterReturn(u32 address) const;
   struct SimpleFunction
   {
@@ -1586,13 +1586,14 @@ private:
   LiveSet m_live_after_return = LIVE_ALL;
   // What more is needed after some of the return instructions, by their addresses.
   std::unordered_map<u32, LiveSet> m_more_after_return;
-  // Calls that ran in the interpreter and that CheckInterpretedCall doesn't need to look at again.
+  // Calls that don't need to be looked at again until some code changes.
   struct CheckedCall
   {
     u32 address = 0;
-    u32 next = 0;  // the instruction behind it: games load other code to the same place
+    u32 code_changes = 0;
   };
   std::array<CheckedCall, 2048> m_checked_calls;
+  u32 m_code_changes = 0;  // how often it did
 
   // Code is compiled for XER[SO] = 0 until it's seen set (games never do that).
   bool m_so_possible = false;
