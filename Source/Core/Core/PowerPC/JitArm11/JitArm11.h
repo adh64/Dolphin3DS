@@ -188,6 +188,7 @@ public:
   // Details of CpuProfile::Activity::Compile. The rest of that is the way from block to block.
   static constexpr u32 COMPILING = 1;
   static constexpr u32 WATCHING = 2;
+  static constexpr u32 INTERPRETING = 3;
   // Asks for a report in dolphin.log of what the CPU thread spends its time on, and of the game's
   // busiest code. There's one at the end, too.
   static void RequestProfile() { s_profile_requested.store(true, std::memory_order_relaxed); }
@@ -284,6 +285,11 @@ private:
   bool MakeRoom(CodeRing* ring, size_t size);
   bool CompileBlock(u32 address, CodeRing* ring, size_t room);
 
+  // Much of a game's code runs only a few times, above all while it's loading. Compiling a block
+  // takes as long as some dozens of runs in the interpreter, so that's where the first runs go.
+  bool IsFirstRun(u32 address);
+  void InterpretBlock();
+
   // A game spends most of its time in a few hundred blocks. Those are compiled a second time, with
   // more effort: each becomes the way that the program usually goes from there. To know that, the
   // interpreter runs the program for a while the next times it gets there. Hot blocks have a ring
@@ -357,10 +363,12 @@ private:
   static constexpr u64 LIVE_CA = u64{1} << (GUEST_COUNT + 8);
   static constexpr u64 LIVE_ALL_REGS = (u64{1} << (GUEST_COUNT + 9)) - 1;
   static constexpr u64 LiveGuest(u32 guest) { return u64{1} << guest; }
-  static constexpr u64 LiveCR(u32 field) { return u64{1} << (GUEST_COUNT + field); }
+  // (Shifting a 32-bit number is a lot faster, and these are used all the time.)
+  static constexpr u64 LiveGPR(u32 gpr) { return u64{1U << gpr}; }
+  static constexpr u64 LiveCR(u32 field) { return u64{1U << (GUEST_COUNT - 32 + field)} << 32; }
   // And a second mask for the FPRs: their ps0 in bits 0-31, their ps1 in bits 32-63.
-  static constexpr u64 LivePS0(u32 fpr) { return u64{1} << fpr; }
-  static constexpr u64 LivePS1(u32 fpr) { return u64{1} << (fpr + 32); }
+  static constexpr u64 LivePS0(u32 fpr) { return u64{1U << fpr}; }
+  static constexpr u64 LivePS1(u32 fpr) { return u64{1U << fpr} << 32; }
   static constexpr u64 LivePS(u32 fpr) { return LivePS0(fpr) | LivePS1(fpr); }
 
   struct LiveSet
@@ -432,6 +440,8 @@ private:
     s16 call = NO_CALL;
     // mtlr: that function's return address, which its caller has saved, comes back.
     bool restores_return_address = false;
+    // A load in a loop: how far from its address the data for a later round is, or 0.
+    s16 prefetch = 0;
   };
   // For each guest register and half of an FPR, the index of the next instruction that reads it.
   struct NextReads
@@ -451,6 +461,10 @@ private:
   void AnalyzeLoop(u32 next_pc);
   static u32 ExitAddress(const PPCAnalyst::CodeOp& op);
   void AnalyzeBases();
+  using Steps = std::array<std::optional<s32>, 32>;  // see JitArm11_Prefetch.cpp
+  static std::optional<s32> GetResultStep(UGeckoInstruction inst, const Effects& effects,
+                                          const Steps& steps);
+  void AnalyzePrefetches();
   // What the GPRs will have at some point of a block that's about to run for the first time, as far
   // as that's easy to tell. Only good for guesses.
   struct ValueHints
@@ -881,7 +895,8 @@ private:
   void LinkExit(const JitBlock::LinkData& source, const JitBlock* dest);
   void DestroyBlockEntry(const JitBlock& block);
   void PatchBranch(u8* location, u32 opcode, const void* target);
-  void CommitPatches();  // makes patched exits visible to instruction fetch
+  // Makes new code and patched exits visible to instruction fetch.
+  void FlushCode(const u8* begin, const u8* end);
 
   // Calls from generated code into C++, which wants the CPU in little-endian mode. Anything that
   // may look at the time, or change how long the slice lasts, needs the downcount.
@@ -1021,6 +1036,7 @@ private:
   bool PrepareBaseAccess(Reg* base, s32* offset, u32 size, bool writeback);
   Reg FoldOffset(Reg base, s32* offset, s32 limit, Reg scratch);
   Reg EmitPageLookup(Reg reg, s32 offset);
+  void EmitPrefetch(Reg base, s32 offset);
 
   // Loads leave the value in dest. byte_reverse is for lwbrx and lhbrx.
   void EmitLoad(const Address& address, u32 size, bool sign_extend, bool byte_reverse, Reg dest);
@@ -1339,9 +1355,18 @@ private:
   // Since the last report.
   u32 m_compiled_blocks = 0;
   u32 m_compiled_hot_blocks = 0;
+  u32 m_first_runs = 0;
   u32 m_slow_dispatches = 0;                // blocks that weren't in the dispatch table
   std::unordered_set<u32> m_logged_blocks;  // their code is in the log
   static inline std::atomic<bool> s_profile_requested{false};
+
+  // How often blocks ran in the interpreter, by a part of their addresses. This many are enough, or
+  // up to twice as many: if the number was the same for all blocks, everything that a new scene
+  // needs would be compiled for the same frame.
+  static constexpr u32 MIN_FIRST_RUNS = 16;
+  static constexpr u32 MAX_INTERPRETED_INSTRUCTIONS = 512;
+  std::array<u8, 0x10000> m_runs;
+  bool m_interprets_first_runs = false;
 
   CodeRing m_usual_code;
   CodeRing m_hot_code;

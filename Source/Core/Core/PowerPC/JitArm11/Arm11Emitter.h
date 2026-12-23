@@ -283,6 +283,8 @@ public:
   void STR_Post(Reg rt, Reg rn, u32 offset) { MemPost(0xE4800000, rt, rn, offset); }
   void STRB_Post(Reg rt, Reg rn, u32 offset) { MemPost(0xE4C00000, rt, rn, offset); }
   void STRH_Post(Reg rt, Reg rn, u32 offset) { MemPost(0xE0C000B0, rt, rn, offset); }
+  // Asks for the cache line at [rn + offset], if there is one, but doesn't wait for it.
+  void PLD(Reg rn, s32 offset);
   // rt (even) and rt+1; the address must be 8-byte aligned. Offsets -255..255.
   void LDRD(Reg rt, Reg rn, s32 offset = 0) { MemH(false, 0xD, rt, rn, offset, CC_AL); }
   void STRD(Reg rt, Reg rn, s32 offset = 0) { MemH(false, 0xF, rt, rn, offset, CC_AL); }

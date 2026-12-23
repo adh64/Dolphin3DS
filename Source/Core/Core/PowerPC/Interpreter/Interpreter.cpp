@@ -8,6 +8,7 @@
 
 #include <fmt/format.h>
 
+#include "Common/Align.h"
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
 #include "Common/GekkoDisassembler.h"
@@ -38,6 +39,17 @@ bool IsPairedSingleQuantizedNonIndexedInstruction(UGeckoInstruction inst)
 bool IsPairedSingleInstruction(UGeckoInstruction inst)
 {
   return inst.OPCD == 4 || IsPairedSingleQuantizedNonIndexedInstruction(inst);
+}
+
+// Whether an instruction can change the ones behind it in the same cache line, or how to run them.
+bool AffectsNextInstructions(UGeckoInstruction inst, const GekkoOPInfo& opinfo)
+{
+  if (opinfo.type == OpType::SPR)
+  {
+    const u32 spr = (inst.SPRU << 5) | (inst.SPRL & 0x1F);
+    return spr != SPR_LR && spr != SPR_CTR;
+  }
+  return opinfo.type == OpType::System || opinfo.type == OpType::InstructionCache;
 }
 }  // namespace
 
@@ -193,6 +205,55 @@ int Interpreter::SingleStepInner()
   PowerPC::UpdatePerformanceMonitor(opinfo->num_cycles, (opinfo->flags & FL_LOADSTORE) != 0,
                                     (opinfo->flags & FL_USE_FPU) != 0, m_ppc_state);
   return opinfo->num_cycles;
+}
+
+bool Interpreter::CanRunPlainly() const
+{
+  const auto& hid2 = HID2(m_ppc_state);
+  return m_ppc_state.msr.FP && hid2.PSE && hid2.LSQE && MMCR0(m_ppc_state).Hex == 0 &&
+         MMCR1(m_ppc_state).Hex == 0 && !m_start_trace;
+}
+
+void Interpreter::RunUntilJump(u32 max_instructions)
+{
+  std::array<u32, 8> line;
+  constexpr u32 LINE_SIZE = sizeof(line);
+  constexpr u32 NO_LINE = 1;
+  u32 line_address = NO_LINE;
+  bool runs_plainly = false;
+  for (u32 i = 0; i < max_instructions; ++i)
+  {
+    const u32 address = m_ppc_state.pc;
+    if (Common::AlignDown(address, LINE_SIZE) != line_address)
+    {
+      line_address = Common::AlignDown(address, LINE_SIZE);
+      runs_plainly = CanRunPlainly() && !HLE::HasHook(line_address, LINE_SIZE) &&
+                     m_mmu.TryReadInstructionLine(address, line).valid;
+    }
+
+    const UGeckoInstruction inst =
+        runs_plainly ? line[address % LINE_SIZE / sizeof(UGeckoInstruction)] : 0;
+    if (inst.hex == 0)
+    {
+      m_ppc_state.downcount -= SingleStepInner();
+      line_address = NO_LINE;
+    }
+    else
+    {
+      const GekkoOPInfo* const opinfo = PPCTables::GetOpInfo(inst, address);
+      m_prev_inst = inst;
+      m_ppc_state.npc = address + sizeof(UGeckoInstruction);
+      RunInterpreterOp(*this, inst);
+      if ((m_ppc_state.Exceptions & EXCEPTION_DSI) != 0)
+        CheckExceptions();
+      UpdatePC();
+      m_ppc_state.downcount -= opinfo->num_cycles;
+      if (AffectsNextInstructions(inst, *opinfo))
+        line_address = NO_LINE;
+    }
+    if (m_ppc_state.pc != address + sizeof(UGeckoInstruction))
+      return;
+  }
 }
 
 void Interpreter::SingleStep()

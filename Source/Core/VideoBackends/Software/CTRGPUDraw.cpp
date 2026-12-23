@@ -1018,6 +1018,7 @@ bool RunTest(DrawProgram program)
       static_cast<ctru_u32*>(texture.data)[TiledIndex(x, y, 8)] = inside ? 0x4080C0FF : 0xFF0000FF;
     }
   }
+  FlushMemory(texture.data, texture.size);
 
   SetDrawProgram(program);
   s_gpu_shades = program == DrawProgram::Shade;

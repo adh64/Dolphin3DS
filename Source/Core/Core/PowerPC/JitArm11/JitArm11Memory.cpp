@@ -29,14 +29,9 @@ alignas(4096) static u8 s_code_region[CODE_REGION_SIZE];
 static bool s_initialized = false;
 static bool s_usable = false;
 
-void FlushCode(const void* begin, const void* end)
+void FlushCode(const void* begin, const void* end, std::span<u8* const> patches)
 {
-  Common::CTR::FlushCode(begin, end);
-}
-
-void FlushCodeLines(u8* const* lines, size_t count)
-{
-  Common::CTR::FlushCodeLines(lines, count);
+  Common::CTR::FlushCode(begin, end, patches);
 }
 
 void* AllocateTable(size_t size)

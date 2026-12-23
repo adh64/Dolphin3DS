@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 
 #include "Common/CommonTypes.h"
 
@@ -16,11 +17,9 @@ namespace JitArm11Memory
 // system refuses; the JIT then can't be used. Must be called on the thread that runs the JIT.
 u8* GetCodeRegion(size_t* size);
 
-// Makes code written to [begin, end) visible to instruction fetches on the current core.
-void FlushCode(const void* begin, const void* end);
-// Makes single patched instructions (one per entry, each inside one 32-byte line) visible to
-// instruction fetch.
-void FlushCodeLines(u8* const* lines, size_t count);
+// Makes code written to [begin, end) and single patched instructions visible to instruction fetches
+// on the current core.
+void FlushCode(const void* begin, const void* end, std::span<u8* const> patches = {});
 
 // Zeroed memory for a big table that's read all over the place. It comes in large pages if
 // possible, as the CPU only remembers where a few dozens of pages are. Null if there's none left.

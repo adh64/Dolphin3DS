@@ -614,9 +614,47 @@ void PPCAnalyzer::ReorderInstructions(u32 instructions, CodeOp* code) const
     ReorderInstructionsCore(instructions, code, true, ReorderType::CROR);
 }
 
+// The GPRs that an instruction reads and writes.
+static void SetGPRUse(CodeOp* code)
+{
+  const UGeckoInstruction inst = code->inst;
+  const auto flags = code->opinfo->flags;
+  u32 in = 0;
+  u32 out = 0;
+  if ((flags & FL_OUT_A) != 0)
+    out |= 1U << inst.RA;
+  if ((flags & FL_OUT_D) != 0)
+    out |= 1U << inst.RD;
+  if ((flags & FL_IN_A) != 0 || ((flags & FL_IN_A0) != 0 && inst.RA != 0))
+    in |= 1U << inst.RA;
+  if ((flags & FL_IN_B) != 0)
+    in |= 1U << inst.RB;
+  if ((flags & FL_IN_C) != 0)
+    in |= 1U << inst.RC;
+  if ((flags & FL_IN_S) != 0)
+    in |= 1U << inst.RS;
+  if (inst.OPCD == 46)  // lmw
+    out |= ~0U << inst.RD;
+  else if (inst.OPCD == 47)  // stmw
+    in |= ~0U << inst.RS;
+  code->regsIn = BitSet32(in);
+  code->regsOut = BitSet32(out);
+}
+
 void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
                                       const GekkoOPInfo* opinfo) const
 {
+  code->canEndBlock = InstructionCanEndBlock(*code);
+  // For branches with immediate addresses, the destination.
+  const bool is_direct_branch = code->inst.OPCD == 16 || code->inst.OPCD == 18;  // bcx, bx
+  code->branchTo = is_direct_branch ? EvaluateBranchTarget(code->inst, code->address) : UINT32_MAX;
+  if (m_finds_register_use)
+    SetRegisterUse(block, code);
+}
+
+void PPCAnalyzer::SetRegisterUse(CodeBlock* block, CodeOp* code) const
+{
+  const GekkoOPInfo* const opinfo = code->opinfo;
   bool first_fpu_instruction = false;
   if (opinfo->flags & FL_USE_FPU)
   {
@@ -661,7 +699,6 @@ void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
 
   code->wantsFPRF = (opinfo->flags & FL_READ_FPRF) != 0;
   code->outputFPRF = (opinfo->flags & FL_SET_FPRF) != 0;
-  code->canEndBlock = InstructionCanEndBlock(*code);
 
   code->canCauseException = first_fpu_instruction ||
                             (opinfo->flags & (FL_LOADSTORE | FL_PROGRAMEXCEPTION)) != 0 ||
@@ -687,46 +724,7 @@ void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
   if (IsMtspr(code->inst))
     code->outputCA = GetSPRIndex(code->inst) == SPR_XER;
 
-  code->regsIn = BitSet32(0);
-  code->regsOut = BitSet32(0);
-  if (opinfo->flags & FL_OUT_A)
-  {
-    code->regsOut[code->inst.RA] = true;
-  }
-  if (opinfo->flags & FL_OUT_D)
-  {
-    code->regsOut[code->inst.RD] = true;
-  }
-  if ((opinfo->flags & FL_IN_A) || ((opinfo->flags & FL_IN_A0) && code->inst.RA != 0))
-  {
-    code->regsIn[code->inst.RA] = true;
-  }
-  if (opinfo->flags & FL_IN_B)
-  {
-    code->regsIn[code->inst.RB] = true;
-  }
-  if (opinfo->flags & FL_IN_C)
-  {
-    code->regsIn[code->inst.RC] = true;
-  }
-  if (opinfo->flags & FL_IN_S)
-  {
-    code->regsIn[code->inst.RS] = true;
-  }
-  if (code->inst.OPCD == 46)  // lmw
-  {
-    for (int iReg = code->inst.RD; iReg < 32; ++iReg)
-    {
-      code->regsOut[iReg] = true;
-    }
-  }
-  else if (code->inst.OPCD == 47)  // stmw
-  {
-    for (int iReg = code->inst.RS; iReg < 32; ++iReg)
-    {
-      code->regsIn[iReg] = true;
-    }
-  }
+  SetGPRUse(code);
 
   code->fregOut = -1;
   if (opinfo->flags & FL_OUT_FLOAT_D)
@@ -743,24 +741,6 @@ void PPCAnalyzer::SetInstructionStats(CodeBlock* block, CodeOp* code,
     code->fregsIn[code->inst.FD] = true;
   if (opinfo->flags & FL_IN_FLOAT_S)
     code->fregsIn[code->inst.FS] = true;
-
-  code->branchTo = UINT32_MAX;
-
-  // For branch with immediate addresses (bx/bcx), compute the destination.
-  if (code->inst.OPCD == 18)  // bx
-  {
-    if (code->inst.AA)  // absolute
-      code->branchTo = SignExt26(code->inst.LI << 2);
-    else
-      code->branchTo = code->address + SignExt26(code->inst.LI << 2);
-  }
-  else if (code->inst.OPCD == 16)  // bcx
-  {
-    if (code->inst.AA)  // absolute
-      code->branchTo = SignExt16(code->inst.BD << 2);
-    else
-      code->branchTo = code->address + SignExt16(code->inst.BD << 2);
-  }
 }
 
 static bool DoesBranchUseCtr(CodeOp* code)
@@ -790,6 +770,8 @@ bool PPCAnalyzer::IsBusyWaitLoop(CodeBlock* block, CodeOp* code, size_t instruct
   std::bitset<32> written_regs;
   for (size_t i = 0; i <= instructions; ++i)
   {
+    if (!m_finds_register_use)
+      SetGPRUse(&code[i]);
     if (code[i].opinfo->type == OpType::Branch)
     {
       if (DoesBranchUseCtr(&code[i]))
@@ -839,22 +821,11 @@ void InstructionReader::Clear()
     line.address = NO_LINE;
 }
 
-PowerPC::TryReadInstResult InstructionReader::Read(u32 address)
+void InstructionReader::Fill(Line* line, u32 address)
 {
-  const u32 line_address = address & ~(LINE_SIZE - 1);
-  Line& line = m_lines[(address / LINE_SIZE) % m_lines.size()];
-  if (line.address != line_address)
-  {
-    line.first =
-        Core::System::GetInstance().GetMMU().TryReadInstructionLine(address, line.instructions);
-    line.address = line_address;
-  }
-
-  PowerPC::TryReadInstResult result = line.first;
-  const u32 offset = address & (LINE_SIZE - 1);
-  result.physical_address += offset;
-  result.hex = line.instructions[offset / sizeof(u32)];
-  return result;
+  line->first =
+      Core::System::GetInstance().GetMMU().TryReadInstructionLine(address, line->instructions);
+  line->address = address & ~(LINE_SIZE - 1);
 }
 
 static bool CanCauseGatherPipeInterruptCheck(const CodeOp& op)
@@ -920,19 +891,26 @@ PPCAnalyzer::ShortSkip PPCAnalyzer::FindShortSkip(const CodeOp& branch, u32 bloc
 // over its start, or to it.
 bool PPCAnalyzer::CanBeInLoop(u32 start) const
 {
-  for (size_t i = 0; i < MAX_LOOP_INSTRUCTIONS; ++i)
+  constexpr u32 MAX_SIZE = MAX_LOOP_INSTRUCTIONS * sizeof(UGeckoInstruction);
+  constexpr u32 LINE_SIZE = InstructionReader::LINE_SIZE;
+  for (u32 offset = 0; offset < MAX_SIZE;)
   {
-    const u32 address = start + u32(i * sizeof(UGeckoInstruction));
-    const auto result = m_reader.Read(address);
-    if (!result.valid)
+    const InstructionReader::Line& line = m_reader.ReadLine(start + offset);
+    if (!line.first.valid)
       break;
-    const UGeckoInstruction inst = result.hex;
-    if ((inst.OPCD != 16 && inst.OPCD != 18) || inst.LK)
-      continue;
-    const u32 offset = inst.OPCD == 18 ? SignExt26(inst.LI << 2) : SignExt16(inst.BD << 2);
-    const u32 target = offset + (inst.AA ? 0 : address);
-    if (target <= start && start - target < MAX_LOOP_INSTRUCTIONS * sizeof(UGeckoInstruction))
-      return true;
+    const u32 line_end = std::min(line.address + LINE_SIZE - start, MAX_SIZE);
+    for (; offset != line_end; offset += sizeof(UGeckoInstruction))
+    {
+      const u32 address = start + offset;
+      const UGeckoInstruction inst =
+          line.instructions[address % LINE_SIZE / sizeof(UGeckoInstruction)];
+      // Opcodes 16 and 18 (bc and b) differ in one bit. No LK.
+      if ((inst.hex & 0xF4000001) != 0x40000000)
+        continue;
+      const u32 target = EvaluateBranchTarget(inst, address);
+      if (target <= start && start - target < MAX_SIZE)
+        return true;
+    }
   }
   return false;
 }
@@ -1095,6 +1073,8 @@ void PPCAnalyzer::AddInstruction(CodeBlock* block, CodeOp* op, u32 address,
 void PPCAnalyzer::FinishBlock(CodeBlock* block, CodeOp* code, u32 instructions) const
 {
   block->m_num_instructions = instructions;
+  if (!m_finds_register_use)
+    return;
 
   if (block->m_num_instructions > 1)
     ReorderInstructions(block->m_num_instructions, code);

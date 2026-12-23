@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 
 #include "Common/CommonTypes.h"
 
@@ -16,11 +17,10 @@ namespace Common::CTR
 // holds nothing afterwards. Returns false if that doesn't work.
 bool MakeExecutable(u8* begin, size_t size);
 
-// Makes code written to [begin, end) visible to instruction fetches on the current core. The others
-// may go on with what was there before.
-void FlushCode(const void* begin, const void* end);
-// The same for single patched instructions (one per entry, each inside one 32-byte line).
-void FlushCodeLines(u8* const* lines, size_t count);
+// Makes code that the calling thread has written visible to instruction fetches on its core: all of
+// [begin, end), and single instructions at `patches`. The other cores may go on with what was there
+// before.
+void FlushCode(const void* begin, const void* end, std::span<u8* const> patches = {});
 
 // Calls generated code.
 template <typename Result, typename... Args>

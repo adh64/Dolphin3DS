@@ -212,6 +212,12 @@ HookFlag GetHookFlagsByIndex(u32 index)
   return os_patches[index].flags;
 }
 
+bool HasHook(u32 address, u32 size)
+{
+  const auto iter = s_hooked_addresses.lower_bound(address);
+  return iter != s_hooked_addresses.end() && iter->first - address < size;
+}
+
 TryReplaceFunctionResult TryReplaceFunction(PPCSymbolDB& ppc_symbol_db, u32 address,
                                             PowerPC::CoreMode mode)
 {

@@ -453,6 +453,8 @@ void JitArm11::EmitLoad(const Address& address, u32 size, bool sign_extend, bool
       LDRH_Pre(dest, base, offset);
     else
       LDRB_Pre(dest, base, offset);
+    if (dest != base && !address.indexed)
+      EmitPrefetch(base, moves ? 0 : offset);
     finish();
     return;
   }

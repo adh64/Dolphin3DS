@@ -104,6 +104,7 @@ void JitArm11::EmitFloatLoad(const Address& address, FPSize size, u32 dreg)
       VLDR_S(HalfReg(dreg, 0), access.base, access.offset);
     else
       VLDR_D(dreg, access.base, access.offset);
+    EmitPrefetch(access.base, access.offset);
     return;
   }
 
@@ -120,6 +121,7 @@ void JitArm11::EmitFloatLoad(const Address& address, FPSize size, u32 dreg)
   if (access.in_ram)
   {
     load(access.base, access.offset);
+    EmitPrefetch(access.base, access.offset);
     return;
   }
 

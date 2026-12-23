@@ -77,6 +77,8 @@ bool IsEnabled(HookFlag flag, PowerPC::CoreMode mode);
 
 // Performs the backend-independent preliminary checking for whether a function
 // can be HLEd. If it can be, the information needed for HLEing it is returned.
+// Whether any of the `size` bytes from the address on is the address of a hook.
+bool HasHook(u32 address, u32 size);
 TryReplaceFunctionResult TryReplaceFunction(PPCSymbolDB& ppc_symbol_db, u32 address,
                                             PowerPC::CoreMode mode);
 

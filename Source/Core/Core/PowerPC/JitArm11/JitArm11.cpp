@@ -245,8 +245,11 @@ bool JitArm11::Init()
   m_block_samples.clear();
   m_compiled_blocks = 0;
   m_compiled_hot_blocks = 0;
+  m_first_runs = 0;
   m_slow_dispatches = 0;
   m_logged_blocks.clear();
+  m_runs = {};
+  m_interprets_first_runs = !m_is_compatible && !IsDebuggingEnabled();
   m_hot_blocks.clear();
   m_hot_candidates = {};
   m_watches_left.clear();
@@ -280,6 +283,7 @@ bool JitArm11::Init()
   analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
   analyzer.SetJoinThreshold(24);
   analyzer.SetLoops(!m_is_compatible);
+  analyzer.SetRegisterUse(false);
 
   if (!m_block_cache.Init())
     return false;
@@ -488,7 +492,11 @@ void JitArm11::RunCode(const u8* entry)
 
 void JitArm11::RunBlock()
 {
-  if (const u8* const entry = m_block_cache.Dispatch())
+  if (IsFirstRun(m_ppc_state.pc))
+  {
+    InterpretBlock();
+  }
+  else if (const u8* const entry = m_block_cache.Dispatch())
   {
     ++m_slow_dispatches;
     RememberInDispatchTable(m_ppc_state.pc, entry);
@@ -770,15 +778,13 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
   ring->next_block = std::min(begin + size, ring->oldest_block);
   *GetHeader(begin) = {.block = b, .next = ring->next_block};
 
-  // Linking patches the new block's exits (flushed with the block) and other blocks' exits
-  // to it. Those are flushed by CommitPatches, like the exits to blocks that made room for this
-  // one.
+  // Linking patches the new block's exits (flushed with the block) and other blocks' exits to it.
+  // FlushCode takes care of those, and of the exits to blocks that made room for this one.
   m_new_block_begin = code_begin;
   m_new_block_end = b->near_end;
   m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
   m_new_block_begin = m_new_block_end = nullptr;
-  JitArm11Memory::FlushCode(code_begin, b->near_end);
-  CommitPatches();
+  FlushCode(code_begin, b->near_end);
   return true;
 }
 
@@ -912,15 +918,9 @@ void JitArm11::PatchBranch(u8* location, u32 opcode, const void* target)
     m_pending_patches.push_back(location);
 }
 
-void JitArm11::CommitPatches()
+void JitArm11::FlushCode(const u8* begin, const u8* end)
 {
-  if (m_pending_patches.empty())
-    return;
-  // Many patches (a big invalidation): one flush of the whole region is cheaper.
-  if (m_pending_patches.size() > 64)
-    JitArm11Memory::FlushCode(m_full_region, m_full_region + m_full_region_size);
-  else
-    JitArm11Memory::FlushCodeLines(m_pending_patches.data(), m_pending_patches.size());
+  JitArm11Memory::FlushCode(begin, end, m_pending_patches);
   m_pending_patches.clear();
 }
 
@@ -977,8 +977,7 @@ void JitArm11::DestroyBlockEntry(const JitBlock& block)
   redirect(block.checked_entry);
   if (block.normalEntry != block.checked_entry)
     redirect(block.normalEntry);
-  CommitPatches();
-  JitArm11Memory::FlushCode(block.normalEntry, end);
+  FlushCode(block.normalEntry, end);
 }
 
 // --- Leaving a block ---

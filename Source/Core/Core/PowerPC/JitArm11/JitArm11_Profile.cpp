@@ -80,9 +80,10 @@ std::string GetDetailName(const CpuProfile::Detail& detail)
   default:
     if (detail.activity == CpuProfile::Activity::Compile)
     {
-      return detail.detail == JitArm11::COMPILING ? "compiling" :
-             detail.detail == JitArm11::WATCHING  ? "watching the game" :
-                                                    "between blocks";
+      return detail.detail == JitArm11::COMPILING    ? "compiling" :
+             detail.detail == JitArm11::WATCHING     ? "watching the game" :
+             detail.detail == JitArm11::INTERPRETING ? "first runs" :
+                                                       "between blocks";
     }
     return fmt::format("{:08x}", detail.detail);
   }
@@ -214,6 +215,26 @@ void JitArm11::WatchPath()
   }
 }
 
+// Counts it, too.
+bool JitArm11::IsFirstRun(u32 address)
+{
+  if (!m_interprets_first_runs)
+    return false;
+  const u32 index = ((address >> 2) ^ (address >> 18)) % m_runs.size();
+  if (m_runs[index] >= MIN_FIRST_RUNS + index % MIN_FIRST_RUNS)
+    return false;
+  ++m_runs[index];
+  ++m_first_runs;
+  return true;
+}
+
+// Runs the program in the interpreter until it branches.
+void JitArm11::InterpretBlock()
+{
+  const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
+  m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
+}
+
 // Finds the blocks that the slices ended in.
 void JitArm11::AssignSliceEnds()
 {
@@ -259,11 +280,12 @@ void JitArm11::LogProfile()
   }
 
   NOTICE_LOG_FMT(DYNA_REC,
-                 "Profile: compiled {} blocks and looked up {} since the last report, compiled {} "
-                 "hot ones; now {} hot ones in {} KiB; changed the format of FPRs {} times",
-                 std::exchange(m_compiled_blocks, 0), std::exchange(m_slow_dispatches, 0),
-                 std::exchange(m_compiled_hot_blocks, 0), m_hot_blocks.size(),
-                 (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
+                 "Profile: since the last report, compiled {} blocks, ran {} in the interpreter "
+                 "and looked up {}; compiled {} hot ones, now {} in {} KiB; changed the format of "
+                 "FPRs {} times",
+                 std::exchange(m_compiled_blocks, 0), std::exchange(m_first_runs, 0),
+                 std::exchange(m_slow_dispatches, 0), std::exchange(m_compiled_hot_blocks, 0),
+                 m_hot_blocks.size(), (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
                  std::exchange(m_format_repairs, 0));
 
   std::vector<std::pair<u32, u32>> blocks;  // samples, address

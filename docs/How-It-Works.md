@@ -222,6 +222,9 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Function calls** leave a note on the stack where the compiled code after the call is. The
     function's return jumps there if the game really returns to that address, so the ARM CPU can
     predict where it goes.
+  * **Code that hardly runs:** a game runs a lot of its code only a few times, while it loads something
+    for example. Compiling a block costs about as much as running it 35 times in the interpreter
+    (counted on a PC), so that's where it runs the first 16 to 31 times.
   * **Busy code:** most of a game's time goes into very little of its code. The JIT finds out which by
     looking at where the game is each time a timing slice ends. It compiles those blocks once more with
     extra effort, and puts them next to each other in a part of the code cache of their own. Blocks
@@ -230,11 +233,15 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     three times: which way each branch goes, and which functions get called from where. The new block
     follows that path for up to 128 instructions, into the functions and back out of them, and leaves
     the rest to short exits.
+  * **Tables:** a loop that goes through a table or an array asks the CPU's cache for the data of a later
+    round, about 48 of the game's instructions ahead. The memory can fetch it while the loop goes on.
   * **Order of the instructions:** the ARM11 runs one instruction after the other, and waits up to eight
     cycles if one needs the result of the last. So in the busy blocks, the JIT reorders the instructions
     in such a way that others fill these gaps.
   * **Code cache:** when its 8 MB are full (6 MB for normal blocks and 2 MB for busy ones), the oldest
-    blocks make room for new ones, a little at a time. The rest stays compiled.
+    blocks make room for new ones, a little at a time. The rest stays compiled. After compiling a
+    block, only that block's lines are thrown out of the ARM CPU's instruction cache, and not
+    everything in it (that takes Luma3DS's `svcCustomBackdoor`).
   * **Accuracy:** multiply-adds round the product first (the ARM11 has no fused multiply-add; set
     `AccurateFmadds = True` under `[Core]` for exact results at some cost), and subnormal numbers
     count as zero.
@@ -246,7 +253,8 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     is compiled code at that address.
   * **`JIT (compat.)`** (`JITCompatible = True` under `[Core]`): busy code isn't compiled again along
     its usual path, loops and short skips aren't treated in a special way, each block checks its
-    pointers before it uses them, and all registers are stored at calls and returns.
+    pointers before it uses them, all registers are stored at calls and returns, and nothing runs in
+    the interpreter first.
   * If the JIT can't start, for example because the code memory can't be made executable,
     Dolphin3DS falls back to the cached interpreter and the panel says `CPU: cached`. Press **Y**
     in the game list to switch cores.
@@ -399,7 +407,9 @@ How it draws:
 * **XFB copies:** the EFB goes straight to the top screen, scaled to 320×240.
 * **Memory:** the linear heap (GPU-visible memory) is 15.75 MB: command list, a 2 MB ring for vertices
   and indices, and the texture cache. That size puts the emulated RAM at an address that the JIT can
-  work with best.
+  work with best. Before the GPU starts, only the parts of it that are new are written from the CPU's
+  cache to the memory. (citro3d does that with the whole heap. Going by the CPU speed test, that takes
+  up to 9 ms.)
 
 ## Ideas for making it faster
 

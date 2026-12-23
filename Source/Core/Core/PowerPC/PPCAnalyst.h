@@ -168,20 +168,37 @@ struct CodeBlock
 class InstructionReader
 {
 public:
-  // Has to be called whenever the emulated CPU has run.
-  void Clear();
-  PowerPC::TryReadInstResult Read(u32 address);
-
-private:
   static constexpr u32 LINE_SIZE = 32;
-  static constexpr u32 NO_LINE = 1;
-
   struct Line
   {
     u32 address = NO_LINE;
     PowerPC::TryReadInstResult first{};
     std::array<u32, LINE_SIZE / sizeof(u32)> instructions{};
   };
+
+  // Has to be called whenever the emulated CPU has run.
+  void Clear();
+
+  const Line& ReadLine(u32 address)
+  {
+    Line& line = m_lines[(address / LINE_SIZE) % m_lines.size()];
+    if (line.address != (address & ~(LINE_SIZE - 1))) [[unlikely]]
+      Fill(&line, address);
+    return line;
+  }
+
+  PowerPC::TryReadInstResult Read(u32 address)
+  {
+    const Line& line = ReadLine(address);
+    const u32 offset = address & (LINE_SIZE - 1);
+    return {line.first.valid, line.first.from_bat, line.instructions[offset / sizeof(u32)],
+            line.first.physical_address + offset};
+  }
+
+private:
+  static constexpr u32 NO_LINE = 1;
+  static void Fill(Line* line, u32 address);
+
   std::array<Line, 16> m_lines;
 };
 
@@ -273,6 +290,9 @@ public:
   void SetShortSkips(CanRunConditionally function) { m_can_run_conditionally = function; }
   // Whether a whole loop may become one block.
   void SetLoops(bool enabled) { m_finds_loops = enabled; }
+  // For JITs that find out by themselves which registers and flags the instructions use, and don't
+  // need to know anything about them but where they lead: that saves a good part of the time.
+  void SetRegisterUse(bool enabled) { m_finds_register_use = enabled; }
   u32 Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer, std::size_t block_size) const;
   // For code that runs often: the block is the way that the program usually goes from there, as far
   // as the history of its branches tells. That includes the functions it calls, if they're short
@@ -305,6 +325,7 @@ private:
                                ReorderType type) const;
   void ReorderInstructions(u32 instructions, CodeOp* code) const;
   void SetInstructionStats(CodeBlock* block, CodeOp* code, const GekkoOPInfo* opinfo) const;
+  void SetRegisterUse(CodeBlock* block, CodeOp* code) const;
   void BeginBlock(u32 address, CodeBlock* block) const;
   void AddInstruction(CodeBlock* block, CodeOp* op, u32 address, UGeckoInstruction inst) const;
   void FinishBlock(CodeBlock* block, CodeOp* code, u32 instructions) const;
@@ -364,6 +385,7 @@ private:
   u32 m_join_threshold = 0;
   CanRunConditionally m_can_run_conditionally = nullptr;
   bool m_finds_loops = true;
+  bool m_finds_register_use = true;
 
   mutable InstructionReader m_reader;
 };

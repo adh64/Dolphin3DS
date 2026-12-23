@@ -95,17 +95,17 @@ JitArm11::Effects JitArm11::GetEffects(UGeckoInstruction inst, const GekkoOPInfo
 
   // GPRs.
   if ((flags & FL_IN_A) != 0 || ((flags & FL_IN_A0) != 0 && inst.RA != 0))
-    e.in.regs |= LiveGuest(inst.RA);
+    e.in.regs |= LiveGPR(inst.RA);
   if ((flags & FL_IN_B) != 0)
-    e.in.regs |= LiveGuest(inst.RB);
+    e.in.regs |= LiveGPR(inst.RB);
   if ((flags & FL_IN_C) != 0)
-    e.in.regs |= LiveGuest(inst.RC);
+    e.in.regs |= LiveGPR(inst.RC);
   if ((flags & FL_IN_S) != 0)
-    e.in.regs |= LiveGuest(inst.RS);
+    e.in.regs |= LiveGPR(inst.RS);
   if ((flags & FL_OUT_A) != 0)
-    e.out.regs |= LiveGuest(inst.RA);
+    e.out.regs |= LiveGPR(inst.RA);
   if ((flags & FL_OUT_D) != 0)
-    e.out.regs |= LiveGuest(inst.RD);
+    e.out.regs |= LiveGPR(inst.RD);
 
   // CR fields and the carry.
   if ((flags & FL_READ_ALL_CR) != 0)
@@ -202,14 +202,15 @@ JitArm11::Effects JitArm11::GetEffects(UGeckoInstruction inst, const GekkoOPInfo
     }
     break;
   case 46:  // lmw
-    e.out.regs |= LIVE_GPRS & ~((u64{1} << inst.RD) - 1);
+    e.out.regs |= ~0U << inst.RD;
     break;
   case 47:  // stmw
-    e.in.regs |= LIVE_GPRS & ~((u64{1} << inst.RS) - 1);
+    e.in.regs |= ~0U << inst.RS;
     break;
   }
 
-  AddFloatEffects(inst, &e);
+  if ((flags & FL_USE_FPU) != 0)
+    AddFloatEffects(inst, &e);
   return e;
 }
 
@@ -1213,6 +1214,7 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
     }
   }
   AnalyzeBases();
+  AnalyzePrefetches();
 
   // A loop's own needs at its start are found by going around until nothing changes.
   LiveSet live;

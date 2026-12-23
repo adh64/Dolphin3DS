@@ -3,8 +3,7 @@
 
 // What the parts of the 3DS GPU renderer share:
 //   CTRGPU.cpp          command lists, targets, clears, showing the picture, and draws that
-//   Dolphin's
-//                       software pipeline has already transformed
+//                       Dolphin's software pipeline has already transformed
 //   CTRGPUCopies.cpp    EFB copies
 //   CTRGPUDraw.cpp      draws straight from the game's vertices
 //   CTRGPUReport.cpp    describes a picture in the log
@@ -75,6 +74,10 @@ void SetTarget(Target target);
 void SetCopyTarget(C3D_Tex* texture);
 // Frees a texture as soon as the GPU is done with the draws queued so far.
 void RetireTexture(const C3D_Tex& texture);
+// The GPU doesn't see what is only in the CPU's caches. This writes it to memory. To be called for
+// everything that the CPU writes for the GPU, except commands, vertices and indices: they are
+// written when their command list ends.
+void FlushMemory(const void* data, u32 size);
 
 const C3D_Tex& GetWhiteTexture();
 const C3D_Tex& GetEfbTexture();

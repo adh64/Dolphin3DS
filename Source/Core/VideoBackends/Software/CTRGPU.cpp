@@ -98,6 +98,7 @@ bool s_white_ok = false;
 C3D_Tex s_depth_texture;  // shares the EFB's depth buffer
 
 bool s_in_frame = false;
+bool s_flush_everything = false;  // at the end of the next frame
 // The GPU got stuck for good.
 bool s_is_dead = false;
 Target s_target = Target::None;
@@ -128,7 +129,12 @@ void EndFrame()
   if (!s_is_dead)
   {
     OnFrameEnd();
-    C3D_FrameEnd(0);
+    FlushMemory(g_draw_memory.vertices, g_draw_memory.vertex_pos);
+    FlushMemory(g_draw_memory.indices, g_draw_memory.index_pos * sizeof(u16));
+    // Without this flag, citro3d flushes all 16 MB that the GPU can read. That takes milliseconds,
+    // and then the L2 cache is empty for all cores.
+    C3D_FrameEnd(s_flush_everything ? 0 : GX_CMDLIST_FLUSH);
+    s_flush_everything = false;
   }
   s_in_frame = false;
 }
@@ -254,6 +260,8 @@ bool Init()
   }
   s_white_ok = true;
   std::memset(s_white.data, 0xFF, s_white.size);
+  // What the CPU has written to the screen so far mustn't end up in the GPU's pictures later.
+  s_flush_everything = true;
 
   Mtx_Identity(&s_identity);
   Mtx_OrthoTilt(&s_screen_projection, 0.0f, 400.0f, 240.0f, 0.0f, 0.0f, 1.0f, true);
@@ -470,6 +478,12 @@ void SetCopyTarget(C3D_Tex* texture)
 void RetireTexture(const C3D_Tex& texture)
 {
   s_retired.push_back(texture);
+}
+
+void FlushMemory(const void* data, u32 size)
+{
+  if (size != 0)
+    GSPGPU_FlushDataCache(data, size);
 }
 
 const C3D_Tex& GetWhiteTexture()

@@ -36,6 +36,10 @@ public:
   void Shutdown() override;
   void SingleStep() override;
   int SingleStepInner();
+  // Runs instructions, and counts the downcount down, until one of them doesn't go on to the one
+  // behind it. Much faster than single steps, because it reads whole cache lines of instructions
+  // and leaves out whatever games don't need.
+  void RunUntilJump(u32 max_instructions);
 
   void Run() override;
   void ClearCache() override;
@@ -321,6 +325,8 @@ private:
   static void Helper_StoreString(Interpreter& interpreter, const u32 EA, u32 n, u32 r);
 
   void UpdatePC();
+  // Whether instructions only have to be run, with nothing to check before them or to count.
+  bool CanRunPlainly() const;
   bool IsInvalidPairedSingleExecution(UGeckoInstruction inst);
 
   void Trace(const UGeckoInstruction& inst);

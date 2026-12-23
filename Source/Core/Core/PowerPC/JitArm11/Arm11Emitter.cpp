@@ -126,6 +126,13 @@ void Arm11Emitter::SMULL(Reg rd_lo, Reg rd_hi, Reg rm, Reg rs, Cond cond)
           (static_cast<u32>(rd_lo) << 12) | (static_cast<u32>(rs) << 8) | rm);
 }
 
+void Arm11Emitter::PLD(Reg rn, s32 offset)
+{
+  const u32 magnitude = offset < 0 ? static_cast<u32>(-offset) : static_cast<u32>(offset);
+  ASSERT_MSG(DYNA_REC, magnitude < 4096, "Arm11Emitter: offset {} out of range", offset);
+  Write32(0xF550F000 | (offset >= 0 ? (1U << 23) : 0) | (static_cast<u32>(rn) << 16) | magnitude);
+}
+
 void Arm11Emitter::MemW(bool load, bool byte, Reg rt, Reg rn, s32 offset, Cond cond, bool writeback)
 {
   const u32 magnitude = offset < 0 ? static_cast<u32>(-offset) : static_cast<u32>(offset);

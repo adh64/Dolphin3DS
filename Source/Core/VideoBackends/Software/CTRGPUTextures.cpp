@@ -430,6 +430,7 @@ const C3D_Tex* LoadTexture(u32 texmap, float (&scale)[2])
       s_texture_bytes += bytes;
     }
     ConvertTexture(s_decoded.data(), width, height, expanded_width, texture.tex);
+    FlushMemory(texture.tex.data, texture.tex.size);
     texture.address = address;
     texture.info = info;
     texture.palette_hash = palette_hash;

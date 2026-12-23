@@ -370,6 +370,13 @@ Scheduler::Instruction Scheduler::Decode(u32 word) const
   Instruction instruction{};
   instruction.latency = ALU_LATENCY;
   instruction.cycles = 1;
+  if ((word & 0xFF70F000) == 0xF550F000)  // pld
+  {
+    instruction.reads = instruction.early_reads = RegBit(word, 16);
+    instruction.can_move = true;
+    return instruction;
+  }
+
   const u32 cond = word >> 28;
   const auto decode = [&] {
     if (cond == COND_NONE || word == NOP_INSTRUCTION)
