@@ -74,9 +74,10 @@ public:
       text.remove_prefix(close + 3);
     }
     // The game's own debug output, every file it opens, the JIT's profile, what a picture is made
-    // of and what happened when: plentiful, and only of use in the log.
+    // of, what happened when and which code only draws: plentiful, and only of use in the log.
     if (type.starts_with("OSREPORT") || type == "FileMon" || text.starts_with("Profile: ") ||
-        text.starts_with("Picture: ") || text.starts_with("Trace: "))
+        text.starts_with("Picture: ") || text.starts_with("Trace: ") ||
+        text.starts_with("Drawing code"))
     {
       return;
     }

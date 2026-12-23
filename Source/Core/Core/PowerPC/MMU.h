@@ -275,6 +275,9 @@ public:
   BatTable& GetIBATTable() { return m_ibat_table; }
   BatTable& GetDBATTable() { return m_dbat_table; }
 
+  // How often the game has read or written where there's nothing.
+  u64 GetNumBadAccesses() const { return m_bad_accesses.GetCount(); }
+
 private:
   enum class TranslateAddressResultEnum : u8
   {

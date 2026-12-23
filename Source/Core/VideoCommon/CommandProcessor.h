@@ -190,6 +190,9 @@ public:
   // This one is shared between gfx thread and emulator thread.
   // It is only used by the Fifo and by the CommandProcessor.
   SCPFifoStruct& GetFifo() { return m_fifo; }
+  // Whether what the game writes to the gather pipe goes straight to the GPU. Otherwise the game is
+  // filling a display list.
+  bool IsLinkedToGatherPipe() const { return m_cp_ctrl_reg.GPLinkEnable; }
 
 private:
   SCPFifoStruct m_fifo;

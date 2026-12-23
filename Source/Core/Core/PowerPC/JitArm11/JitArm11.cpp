@@ -168,7 +168,14 @@ void JitArm11BlockCache::WriteDestroyBlock(const JitBlock& block)
 }
 
 JitArm11::JitArm11(Core::System& system)
-    : JitBase(system), m_context(m_ppc_state.jit_context), m_block_cache(*this)
+    : JitBase(system), m_context(m_ppc_state.jit_context),
+      m_call_tree([this](u32 address) -> std::optional<u32> {
+        const u32 host_address = HostAddress(address);
+        if (host_address == 0)
+          return std::nullopt;
+        return Common::swap32(reinterpret_cast<const u8*>(host_address));
+      }),
+      m_skipper(system), m_block_cache(*this)
 {
 }
 
@@ -214,6 +221,7 @@ bool JitArm11::Init()
   m_context.steady_hosts = {};
   m_context.mark = {};
   m_context.slice_end = nullptr;
+  m_context.skips_drawing = false;
   CpuProfile::s_mark = &m_context.mark;
   m_context.one = 1.0f;
   m_context.integer_high_word = 0xFFF80000;
@@ -241,8 +249,10 @@ bool JitArm11::Init()
   m_format_notes.clear();
   m_format_repairs = 0;
   m_gqr_failures.clear();
-  m_slice_ends.clear();
+  m_samples.clear();
+  m_sample_ticks = 0;
   m_block_samples.clear();
+  m_call_tree.Clear();
   m_compiled_blocks = 0;
   m_compiled_hot_blocks = 0;
   m_first_runs = 0;
@@ -481,13 +491,30 @@ void JitArm11::Run()
       CpuProfile::UpdateCounters();
     if (s_profile_requested.load(std::memory_order_relaxed))
       LogProfile();
+    if (DrawCode::Skipper::IsRequested())
+    {
+      m_context.skips_drawing = false;
+      m_skipper.Learn();
+      m_clear_requested = true;
+    }
+    else if (m_context.skips_drawing && !m_skipper.IsFrameRecent())
+    {
+      m_context.skips_drawing = false;
+    }
   }
 }
 
 void JitArm11::RunCode(const u8* entry)
 {
   const CpuProfile::Scope game(CpuProfile::Activity::Game);
+  if (!m_system.GetCoreTiming().GetSampleClock().IsTimed())
+  {
+    EnterCode(entry);
+    return;
+  }
+  const u64 start = CpuProfile::GetTicks();
   EnterCode(entry);
+  m_sample_ticks += static_cast<u32>(CpuProfile::GetTicks() - start);
 }
 
 void JitArm11::RunBlock()
@@ -660,7 +687,7 @@ bool JitArm11::MakeRoom(CodeRing* ring, size_t size)
   }
 
   // Not possible anymore once the blocks are gone.
-  AssignSliceEnds();
+  AssignSamples();
 
   // Erase some more than necessary, as making the changes visible takes about as long for many
   // blocks as for one.
@@ -1342,8 +1369,27 @@ void JitArm11::WriteHLECall(u32 address, u32 hook_index)
   m_gqr_checked = 0;
 }
 
+void JitArm11::EmitDrawCodeCheck(u32 address)
+{
+  LDRB(R0, PPC_REG, CTX_OFF(skips_drawing));
+  CMP(R0, Operand2::Imm(0));
+  const SlowBranch skip = BranchToSlow(CC_NE);
+  AddFarCode(skip.branch, [this, regs = skip.regs, compares = m_compares, address,
+                           cycles = js.downcountAmount]() mutable {
+    EmitPendingCompares(compares, regs);
+    EmitBranchToRegister(&regs, GUEST_LR, false, address, cycles, LIVE_ALL);
+  });
+}
+
 bool JitArm11::HandleFunctionHooking(u32 address)
 {
+  if (m_skipper.HasFunction(address))
+  {
+    if (m_skipper.IsUnchanged(address))
+      EmitDrawCodeCheck(address);
+    return false;
+  }
+
   const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
   if (!result)
     return false;
@@ -1691,7 +1737,7 @@ std::size_t JitArm11::DisassembleFarCode(const JitBlock& block, std::ostream& st
 
 void JitArm11::ClearCache()
 {
-  AssignSliceEnds();
+  AssignSamples();
 
   // All code goes away, so nothing needs unlinking.
   m_skip_patches = true;

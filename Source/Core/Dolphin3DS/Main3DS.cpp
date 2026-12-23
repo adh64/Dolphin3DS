@@ -14,6 +14,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,6 +39,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/PowerPC/CPUCoreBase.h"
+#include "Core/PowerPC/DrawCode/Skipper.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -433,6 +435,72 @@ private:
   Counters m_last_logged;
 };
 
+// SELECT while a game runs: a tap makes the game faster, holding it down stops the game.
+class SelectButton
+{
+public:
+  enum class Action
+  {
+    None,
+    Tap,
+    Hold,
+  };
+
+  // After hidScanInput().
+  Action Update(u64 now)
+  {
+    constexpr u64 HOLD_TIME_MS = 800;
+    if ((hidKeysDown() & KEY_SELECT) != 0)
+      m_pressed_at = now;
+    if (!m_pressed_at)
+      return Action::None;
+    if ((hidKeysHeld() & KEY_SELECT) == 0)
+    {
+      m_pressed_at.reset();
+      return Action::Tap;
+    }
+    return now - *m_pressed_at >= HOLD_TIME_MS ? Action::Hold : Action::None;
+  }
+
+private:
+  std::optional<u64> m_pressed_at;
+};
+
+bool IsJitRunning(Core::System& system)
+{
+  if (system.GetPowerPC().GetMode() != PowerPC::CoreMode::JIT)
+    return false;
+  const CPUCoreBase* const core = system.GetJitInterface().GetCore();
+  return core && std::string_view(core->GetName()) == "JitArm11";
+}
+
+// On the screen, Core/PowerPC/DrawCode is called "Boost".
+void ShowBoost(Core::System& system)
+{
+  using DrawCode::Skipper;
+  using DrawCode::State;
+  constexpr int ROW = 10;
+  const auto show = [](const std::string& text, const char* color) {
+    Dolphin3DS::BottomScreen::SetPanelLine(ROW, "Boost: " + text, color);
+  };
+  if (!IsJitRunning(system))
+    return show("needs the JIT", nullptr);
+  switch (Skipper::IsRequested() ? State::Recording : Skipper::GetState())
+  {
+  case State::Nothing:
+    return show("tap SELECT where it's slow", nullptr);
+  case State::Recording:
+    return show("watching the game, please wait", "\x1b[33m");
+  case State::Skipping:
+    return show(fmt::format("on ({:.0f}% of the code only draws)", Skipper::GetPercent()),
+                "\x1b[32m");
+  case State::NothingFound:
+    return show("nothing found, try it elsewhere", nullptr);
+  case State::Failed:
+    return show("off, see below", "\x1b[31m");
+  }
+}
+
 // Where the memory went, in dolphin.log, each time Dolphin's own use has grown by a good bit: the
 // heap, the big blocks (emulated RAM, ARAM, FIFO), and which allocations fill the heap.
 void LogMemoryUse(size_t* logged_heap_use)
@@ -473,9 +541,11 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   const bool is_wii = entry.platform == "Wii";
   Screen::EnterGameLayout();
   Screen::SetPanelLine(0, entry.title, "\x1b[36m");
-  Screen::SetPanelLine(1, std::string(is_wii ? "Wii" : "GameCube") + "   SELECT: stop");
+  Screen::SetPanelLine(1, std::string(is_wii ? "Wii" : "GameCube") + "   Hold SELECT to stop");
   Screen::SetPanelLine(2, "Starting...");
-  Screen::Print("Hold buttons a bit longer than usual:\nthe slower the game runs, the less\n"
+  Screen::Print("Boost: tap SELECT where the game is slow.\n"
+                "It stands still for some seconds, and\nis faster after that.\n\n"
+                "Hold buttons a bit longer than usual:\nthe slower the game runs, the less\n"
                 "often it reads them.\n\n");
   if (is_wii)
   {
@@ -514,6 +584,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   constexpr u64 PANEL_INTERVAL_MS = 1000;
   // Reports of the speed and of what takes the time, in dolphin.log.
   constexpr u64 PROFILE_INTERVAL_MS = 60'000;
+  constexpr size_t NUM_TRACE_ENTRIES = 200;
   static_assert(FrameSkip::NUM_PHASES <= CpuProfile::MAX_VIDEO_PHASES);
   CpuProfile::Start(&FrameSkip::s_phase);
   const auto get_progress = [&system]() -> LoadPanel::Progress {
@@ -526,6 +597,14 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   u64 last_tick = osGetTime();
   LoadPanel::Progress last_progress = get_progress();
   LoadPanel load_panel(last_progress);
+  SelectButton select_button;
+  const auto log_profile = [&](size_t num_trace_entries) {
+    const auto trace = Dolphin3DS::TraceReport::Take(num_trace_entries);
+    JitArm11::RequestProfile();
+    load_panel.Log(get_progress());
+    Dolphin3DS::TraceReport::Log(trace);
+    last_profile = osGetTime();
+  };
   size_t logged_heap_use = 0;
   bool first_sample = true;
   std::array<u32, 3> last_input_counts{
@@ -540,10 +619,19 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       continue;
     }
     hidScanInput();
-    if (hidKeysDown() & KEY_SELECT)
+    const SelectButton::Action select = select_button.Update(osGetTime());
+    if (select == SelectButton::Action::Hold)
       s_stop_requested = true;
     if (s_stop_requested)
       break;
+    if (select == SelectButton::Action::Tap && IsJitRunning(system) &&
+        DrawCode::Skipper::GetState() != DrawCode::State::Recording)
+    {
+      // First, a report about the time before that, to compare it with the next one.
+      log_profile(NUM_TRACE_ENTRIES);
+      DrawCode::Skipper::Request();
+      ShowBoost(system);
+    }
 
     Core::HostDispatchJobs(system);
     if (Core::IsUninitialized(system))
@@ -573,15 +661,13 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
 
       const char* cpu = "interp";
       if (system.GetPowerPC().GetMode() == PowerPC::CoreMode::JIT)
-      {
-        const CPUCoreBase* core = system.GetJitInterface().GetCore();
-        cpu = core && std::string_view(core->GetName()) == "JitArm11" ? "JIT" : "cached";
-      }
+        cpu = IsJitRunning(system) ? "JIT" : "cached";
       const char* video = "SW";
       if (SW::CTRGPU::IsRunning())
         video = SW::CTRGPU::IsDrawingVertices() ? "GPU" : "compat";
-      Screen::SetPanelLine(1, std::string(is_wii ? "Wii" : "GC") + "  CPU " + cpu + "  Video " +
-                                  video + "  SELECT stop");
+      Screen::SetPanelLine(
+          1, fmt::format("{}  {}  {}  Hold SELECT to stop", is_wii ? "Wii" : "GC", cpu, video));
+      ShowBoost(system);
 
       std::snprintf(line, sizeof(line), "Frames %lu (%.2f/s) Free %lu Heap %lu MB",
                     static_cast<unsigned long>(progress.frames),
@@ -611,14 +697,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       last_tick = now;
     }
     if (now - last_profile >= PROFILE_INTERVAL_MS)
-    {
-      constexpr size_t TRACE_ENTRIES = 200;
-      const auto trace = Dolphin3DS::TraceReport::Take(TRACE_ENTRIES);
-      JitArm11::RequestProfile();
-      load_panel.Log(get_progress());
-      Dolphin3DS::TraceReport::Log(trace);
-      last_profile = now;
-    }
+      log_profile(NUM_TRACE_ENTRIES);
     gspWaitForVBlank();
   }
 
@@ -629,11 +708,8 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     // and what the picture on the screen is made of. The game has to draw one more for that, if it
     // can.
     constexpr u64 MAX_REPORT_TIME_MS = 3000;
-    constexpr size_t TRACE_ENTRIES = 700;
-    const auto trace = Dolphin3DS::TraceReport::Take(TRACE_ENTRIES);
-    JitArm11::RequestProfile();
-    load_panel.Log(get_progress());
-    Dolphin3DS::TraceReport::Log(trace);
+    constexpr size_t MANY_TRACE_ENTRIES = 700;
+    log_profile(MANY_TRACE_ENTRIES);
     SW::CTRGPU::RequestReport();
     const u64 start = osGetTime();
     while (SW::CTRGPU::IsReportPending() && osGetTime() - start < MAX_REPORT_TIME_MS)
@@ -685,7 +761,9 @@ void ShowTopScreenInfo(const Dolphin3DS::MemoryMode::MemoryInfo& memory)
   std::printf("What to expect:\n"
               " - GameCube and Wii games start and run, but\n"
               "   well below full speed.\n"
-              " - The bottom screen shows the speed.\n\n"
+              " - The bottom screen shows the speed.\n"
+              " - Tap SELECT in a slow scene: the game is\n"
+              "   faster after that.\n\n"
               "If a game hangs or looks wrong, try the other\n"
               "settings below its name: dual core first, then\n"
               "the CPU and the video renderer.\n");

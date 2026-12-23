@@ -111,6 +111,9 @@ enum class Core
 inline std::atomic<bool> s_counters_due{false};
 void UpdateCounters();
 
+// The 3DS's clock, which ticks 268 million times a second. Reading it is a system call.
+u64 GetTicks();
+
 // Events per cycle since Start(), or negative if they aren't known.
 std::array<float, NUM_EVENTS> GetEventRates(Core core);
 std::string DescribeEvents(Core core);

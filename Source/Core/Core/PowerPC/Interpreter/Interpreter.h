@@ -40,6 +40,8 @@ public:
   // behind it. Much faster than single steps, because it reads whole cache lines of instructions
   // and leaves out whatever games don't need.
   void RunUntilJump(u32 max_instructions);
+  // Runs the instruction at the PC, which the caller has read already, and returns its cycles.
+  int RunInstruction(UGeckoInstruction inst);
 
   void Run() override;
   void ClearCache() override;

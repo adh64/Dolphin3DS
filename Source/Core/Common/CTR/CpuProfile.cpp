@@ -241,6 +241,11 @@ void UpdateCounters()
   UpdateCounters(&s_counters[static_cast<size_t>(Core::EmulatedCpu)]);
 }
 
+u64 GetTicks()
+{
+  return svcGetSystemTick();
+}
+
 std::array<float, NUM_EVENTS> GetEventRates(Core core)
 {
   std::array<float, NUM_EVENTS> rates{};

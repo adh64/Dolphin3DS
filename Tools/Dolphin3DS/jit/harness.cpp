@@ -8,9 +8,12 @@
 //   jit self ROUNDS SEED ELF...     programs that check themselves, with interrupts at random times
 //   jit fuzz SEED COUNT             random programs; with COUNT = 1, it shows the program
 //   jit time COUNT SEED             the time base register
+//   jit frames ELF...               a small game whose drawing code can be skipped
+//   jit functions FILE [PERCENT]    what can be skipped in a game (draw-code.py writes the file)
 //   jit hot LOG [ADDRESS...]        compiles the blocks of a game that dolphin.log lists
 //
 // README.md lists the most useful settings (environment variables).
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <csignal>
@@ -31,6 +34,7 @@
 
 #include "Common/GekkoDisassembler.h"
 #include "Common/Logging/Log.h"
+#include "Common/Logging/LogManager.h"
 #include "Common/Swap.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
@@ -39,6 +43,9 @@
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
 #include "Core/HW/SystemTimers.h"
+#include "Core/PowerPC/DrawCode/CallRecord.h"
+#include "Core/PowerPC/DrawCode/DrawFunctions.h"
+#include "Core/PowerPC/DrawCode/Skipper.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
@@ -49,6 +56,10 @@
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
+#include "VideoCommon/BPMemory.h"
+#include "VideoCommon/CPMemory.h"
+#include "VideoCommon/FrameSkip.h"
+#include "VideoCommon/VertexLoaderBase.h"
 #include "arm/armsim.h"
 #include "harness.h"
 
@@ -272,6 +283,12 @@ static void PrintProfile(u64 ticks)
   memset(g_common_counts, 0, sizeof g_common_counts);
 }
 
+// The profile's clock.
+u64 Common::CTR::CpuProfile::GetTicks()
+{
+  return g_sim.now / 3;
+}
+
 struct HarnessAccess
 {
   static const JitBlock* BlockAt(const u8* code)
@@ -289,6 +306,22 @@ struct HarnessAccess
       j.m_context.time_scale = 0;
   }
   static size_t HotBlocks(JitArm11& j) { return j.m_hot_blocks.size(); }
+  static std::string DescribeCalls(JitArm11& j) { return j.m_call_tree.Describe(); }
+  // What the JIT's own profile says about a block: its shares of the time and of the ticks, in %.
+  static std::pair<double, double> GetProfile(JitArm11& j, u32 address)
+  {
+    j.AssignSamples();
+    double samples = 0, ticks = 0;
+    for (const auto& [_, block] : j.m_block_samples)
+    {
+      samples += block.samples;
+      ticks += block.ticks;
+    }
+    const auto it = j.m_block_samples.find(address);
+    if (it == j.m_block_samples.end())
+      return {};
+    return {it->second.ticks * 100 / ticks, it->second.samples * 100 / samples};
+  }
   // The tests are about compiled code, so everything is compiled the first time, unless
   // FIRSTRUNS=1.
   template <typename Jit>
@@ -486,6 +519,7 @@ static CPU::State* g_cpu_state;
 static u64 g_irq_period = 0;
 static u32 g_irq_jitter = 0;  // a seed: interrupts come at irregular times
 static u64 g_max_ticks = 0;
+static u64 g_learn_at = 0;  // when to find out what can be skipped (see frames.inc)
 static u64 g_irqs = 0;
 static bool g_timeout;
 static u32 g_poll_period = 5000;
@@ -547,6 +581,11 @@ static void PollEvent(Core::System& system, u64, s64)
     g_measured_since = system.GetCoreTiming().GetTicks();
     for (PcCost& c : g_pc_costs)
       c = {};
+  }
+  if (g_learn_at && system.GetCoreTiming().GetTicks() > g_learn_at)
+  {
+    g_learn_at = 0;
+    DrawCode::Skipper::Request();
   }
   // (If an interrupt is still to be taken, the next time.)
   if ((g_ppc->pc & 0x3FFFFFFF) == (END_PC & 0x3FFFFFFF) &&
@@ -1102,16 +1141,22 @@ int RunElf(const char* path, bool jit_only)
            in_blocks * 100.0 / all, in_hot * 100.0 / all, entries * 1000 / t,
            hot_entries * 1000 / t);
     for (size_t i = 0; i < rows.size() && i < strtoul(getenv("TOP"), nullptr, 0); ++i)
-      printf("  %08x %s %3u instructions, %8u entries, %5.2f%%, per entry %.1f ARM instructions, "
-             "%.1f cycles; %.0f%% leave at the end |%s\n",
+    {
+      const auto [time, ticks] = HarnessAccess::GetProfile(*g_jit, rows[i].address);
+      printf("  %08x %s %3u instructions, %8u entries, %5.2f%% (the profile says %.2f%%, and "
+             "%.2f%% of the ticks), per entry %.1f ARM instructions, %.1f cycles; %.0f%% leave at "
+             "the end |%s\n",
              rows[i].address, rows[i].hot ? "hot" : "   ", rows[i].size, rows[i].entries,
-             rows[i].cycles * 100.0 / all, double(rows[i].insns) / rows[i].entries,
+             rows[i].cycles * 100.0 / all, time, ticks, double(rows[i].insns) / rows[i].entries,
              double(rows[i].cycles) / rows[i].entries, rows[i].end_exits * 100.0 / rows[i].entries,
              getenv("BLOCKS") ? rows[i].ranges.c_str() :
              getenv("PATHS")  ? HarnessAccess::DescribePath(*g_jit, rows[i].address).c_str() :
                                 "");
+    }
     (void)ppc_run;
   }
+  if (getenv("CALLTREE"))
+    printf("  calls:%s\n", HarnessAccess::DescribeCalls(*g_jit).c_str());
   for (const auto& [target, count] : g_call_targets)
     printf("  call %08x: %.2f per 1,000 ticks\n", target, count * 1000.0 / t);
   if (getenv("RETURNS"))
@@ -1450,6 +1495,9 @@ static int TimeMain(int argc, char** argv)
   return failures != 0;
 }
 
+void (*g_flush_gpu)() = nullptr;
+#include "frames.inc"
+
 int main(int argc, char** argv)
 {
   if (getenv("PROFILE"))
@@ -1507,6 +1555,13 @@ int main(int argc, char** argv)
   if (argc > 2 && !strcmp(argv[1], "hot"))
   {
     const int rc = HotMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (argc > 2 && (!strcmp(argv[1], "frames") || !strcmp(argv[1], "functions")))
+  {
+    const int rc =
+        argv[1][1] == 'r' ? FramesMain(argc - 1, argv + 1) : FunctionsMain(argc - 1, argv + 1);
     fflush(stdout);
     _exit(rc);
   }

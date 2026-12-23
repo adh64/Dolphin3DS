@@ -202,6 +202,9 @@ private:
 
 // The most frames to skip after each drawn frame (0: draw every frame). Set from any thread.
 inline std::atomic<int> s_max_skip{0};
+// If the game's drawing code is skipped too, there could always be another frame to skip. So for
+// more than one after another, each picture has to be gone after this time, in microseconds.
+inline std::atomic<u32> s_max_picture_time_us{100'000};
 
 // GPU thread only.
 inline AutoSkip s_auto_skip;
@@ -212,8 +215,17 @@ inline bool IsSkipping()
   return s_skipping;
 }
 
+// What the emulated CPU has decided about the frame after an XFB copy, if anything: maybe it has
+// left out the game's drawing code for it (see Core/PowerPC/DrawCode/Skipper.h).
+enum class NextFrame : u32
+{
+  Undecided,
+  Draw,
+  Skip,
+};
+
 // The end of a frame.
-inline void OnXFBCopy()
+inline void OnXFBCopy(NextFrame next_frame)
 {
   Count(s_skipping ? s_frames_skipped : s_frames_drawn);
 
@@ -226,6 +238,8 @@ inline void OnXFBCopy()
 
   s_skipping = !s_auto_skip.OnFrame(now, waited, s_cpu_spare_us.load(std::memory_order_relaxed),
                                     s_max_skip.load(std::memory_order_relaxed));
+  if (next_frame != NextFrame::Undecided)
+    s_skipping = next_frame == NextFrame::Skip;
 }
 
 // XFB copies left out while skipping. The EFB still holds the last drawn frame, so the copy

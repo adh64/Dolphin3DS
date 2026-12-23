@@ -683,10 +683,24 @@ elseif(_M_ARM_64)
   )
 elseif(NINTENDO_3DS)
   target_sources(core PRIVATE
+    PowerPC/DrawCode/CallRecord.cpp
+    PowerPC/DrawCode/CallRecord.h
+    PowerPC/DrawCode/CommandReader.cpp
+    PowerPC/DrawCode/CommandReader.h
+    PowerPC/DrawCode/DrawFunctions.cpp
+    PowerPC/DrawCode/DrawFunctions.h
+    PowerPC/DrawCode/FrameRecorder.cpp
+    PowerPC/DrawCode/FrameRecorder.h
+    PowerPC/DrawCode/FrameRecorder_Plain.cpp
+    PowerPC/DrawCode/RecordDump.cpp
+    PowerPC/DrawCode/Skipper.cpp
+    PowerPC/DrawCode/Skipper.h
     PowerPC/JitArm11/Arm11Emitter.cpp
     PowerPC/JitArm11/Arm11Emitter.h
     PowerPC/JitArm11/Arm11Scheduler.cpp
     PowerPC/JitArm11/Arm11Scheduler.h
+    PowerPC/JitArm11/CallTree.cpp
+    PowerPC/JitArm11/CallTree.h
     PowerPC/JitArm11/JitArm11.cpp
     PowerPC/JitArm11/JitArm11.h
     PowerPC/JitArm11/JitArm11_AccessExits.cpp
@@ -705,6 +719,7 @@ elseif(NINTENDO_3DS)
     PowerPC/JitArm11/JitArm11Memory.cpp
     PowerPC/JitArm11/JitArm11Memory.h
     PowerPC/JitArm11/JitArm11Offsets.h
+    PowerPC/JitArm11/SampleClock.h
   )
 endif()
 

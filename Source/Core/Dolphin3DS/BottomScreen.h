@@ -16,7 +16,7 @@
 namespace Dolphin3DS::BottomScreen
 {
 constexpr int COLUMNS = 40;
-constexpr int PANEL_ROWS = 10;
+constexpr int PANEL_ROWS = 11;
 
 // `console` is the full-screen bottom console, already set up with consoleInit().
 void Initialize(PrintConsole* console);

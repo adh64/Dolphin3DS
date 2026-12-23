@@ -214,6 +214,20 @@ bool Interpreter::CanRunPlainly() const
          MMCR1(m_ppc_state).Hex == 0 && !m_start_trace;
 }
 
+int Interpreter::RunInstruction(UGeckoInstruction inst)
+{
+  if (!CanRunPlainly())
+    return SingleStepInner();
+  m_prev_inst = inst;
+  m_ppc_state.npc = m_ppc_state.pc + sizeof(UGeckoInstruction);
+  const int cycles = PPCTables::GetOpInfo(inst, m_ppc_state.pc)->num_cycles;
+  RunInterpreterOp(*this, inst);
+  if ((m_ppc_state.Exceptions & EXCEPTION_DSI) != 0)
+    CheckExceptions();
+  UpdatePC();
+  return cycles;
+}
+
 void Interpreter::RunUntilJump(u32 max_instructions)
 {
   std::array<u32, 8> line;

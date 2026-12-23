@@ -4,13 +4,14 @@
 // A report in dolphin.log of what the CPU thread spends its time on (see CpuProfile), and of the
 // game's busiest code, so that the JIT can be made better at that.
 //
-// The busiest code comes for free: whenever a timing slice ends, generated code notes in which
-// block that was. Slices are as long as it takes until the next timed event, whatever the game does
-// meanwhile. So the blocks in which most of them end are the ones that the game spends most of its
-// (emulated) time in.
+// Whenever a timing slice ends, generated code notes in which block that was. The SampleClock makes
+// some slices end at random times. The blocks in which that happens most often are the ones that
+// the game spends most of its (emulated) time in. The code in front of each sample is timed, too:
+// that shows where the emulated time takes longer to pass than elsewhere.
 //
-// The JIT uses that, too: blocks that turn up often are "hot", and get compiled again with more
-// effort. It looks at the block that's next when a slice ends, as that one's address is at hand.
+// The JIT uses the ends of all slices: blocks that turn up often are "hot", and get compiled again
+// with more effort. It looks at the block that's next when a slice ends, as that one's address is
+// at hand.
 
 #include "Core/PowerPC/JitArm11/JitArm11.h"
 
@@ -26,6 +27,7 @@
 #include "Common/CTR/CpuProfile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
+#include "Common/Swap.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Gekko.h"
@@ -39,8 +41,14 @@ namespace CpuProfile = Common::CTR::CpuProfile;
 
 namespace
 {
-constexpr size_t MAX_SLICE_ENDS = 8192;
-constexpr size_t MAX_LOGGED_BLOCKS = 48;
+constexpr size_t MAX_SAMPLES = 512;
+constexpr size_t SAMPLES_PER_STACK = 4;  // for the call tree
+// Something else ran on this core meanwhile if the code in front of a sample took longer.
+constexpr u32 MAX_SAMPLE_TICKS = 26800;  // 100 us
+constexpr size_t MAX_LOGGED_BLOCKS = 256;
+constexpr size_t MAX_LOGGED_CODE = 96;  // blocks whose code is logged, too
+constexpr size_t BLOCKS_PER_MESSAGE = 32;
+constexpr size_t FUNCTIONS_PER_MESSAGE = 16;
 constexpr size_t MAX_LOGGED_DETAILS = 16;
 
 const char* GetActivityName(CpuProfile::Activity activity)
@@ -135,11 +143,19 @@ void JitArm11::CountSliceEnd()
 {
   // It isn't set if something else ended the slice: skipping an idle loop, for example.
   const u8* const slice_end = std::exchange(m_context.slice_end, nullptr);
+  const bool is_sample = m_system.GetCoreTiming().GetSampleClock().EndsAtSample();
+  const u32 ticks = is_sample ? std::exchange(m_sample_ticks, 0) : 0;
   if (!slice_end)
     return;
-  m_slice_ends.push_back(slice_end);
-  if (m_slice_ends.size() >= MAX_SLICE_ENDS)
-    AssignSliceEnds();
+  if (is_sample)
+  {
+    m_samples.push_back({slice_end, std::min(ticks, MAX_SAMPLE_TICKS)});
+    if (m_samples.size() % SAMPLES_PER_STACK == 0)
+      m_call_tree.AddSample(m_ppc_state.pc, LR(m_ppc_state), m_ppc_state.gpr[1],
+                            m_samples.back().ticks);
+    if (m_samples.size() >= MAX_SAMPLES)
+      AssignSamples();
+  }
   CountHotCandidate(m_ppc_state.pc);
 }
 
@@ -196,6 +212,8 @@ void JitArm11::WatchPath()
   auto& interpreter = m_system.GetInterpreter();
   for (u32 i = 0; i < WATCHED_INSTRUCTIONS; ++i)
   {
+    if (SkipDrawFunction())
+      continue;
     const u32 address = m_ppc_state.pc;
     const auto instruction = m_mmu.TryReadInstruction(address);
     m_ppc_state.downcount -= interpreter.SingleStepInner();
@@ -232,30 +250,41 @@ bool JitArm11::IsFirstRun(u32 address)
 void JitArm11::InterpretBlock()
 {
   const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
-  m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
+  if (!SkipDrawFunction())
+    m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
 }
 
-// Finds the blocks that the slices ended in.
-void JitArm11::AssignSliceEnds()
+bool JitArm11::SkipDrawFunction()
 {
-  if (m_slice_ends.empty())
+  if (!m_context.skips_drawing || !m_skipper.IsUnchanged(m_ppc_state.pc))
+    return false;
+  m_ppc_state.pc = m_ppc_state.npc = LR(m_ppc_state) & ~3;
+  --m_ppc_state.downcount;
+  return true;
+}
+
+// Finds the blocks that the samples are in.
+void JitArm11::AssignSamples()
+{
+  if (m_samples.empty())
     return;
-  std::ranges::sort(m_slice_ends);
-  auto slice_end = m_slice_ends.cbegin();
+  std::ranges::sort(m_samples, {}, &Sample::address);
+  auto sample = m_samples.cbegin();
   // The blocks from `begin` to `end` follow each other in memory.
   const auto assign = [&](const u8* begin, const u8* end) {
     while (begin != end)
     {
       const BlockHeader& header = *reinterpret_cast<const BlockHeader*>(begin);
-      while (slice_end != m_slice_ends.cend() && *slice_end < begin)
-        ++slice_end;
-      const auto first = slice_end;
-      while (slice_end != m_slice_ends.cend() && *slice_end <= header.next)
-        ++slice_end;
-      if (header.block && slice_end != first)
+      while (sample != m_samples.cend() && sample->address < begin)
+        ++sample;
+      for (; sample != m_samples.cend() && sample->address <= header.next; ++sample)
       {
-        m_block_samples[header.block->effectiveAddress] +=
-            static_cast<u32>(std::distance(first, slice_end));
+        if (header.block)
+        {
+          BlockSamples& block_samples = m_block_samples[header.block->effectiveAddress];
+          ++block_samples.samples;
+          block_samples.ticks += sample->ticks;
+        }
       }
       begin = header.next;
     }
@@ -266,13 +295,12 @@ void JitArm11::AssignSliceEnds()
     if (ring.oldest_block != ring.end)
       assign(ring.oldest_block, ring.last_block_end);
   }
-  m_slice_ends.clear();
+  m_samples.clear();
 }
 
 void JitArm11::LogProfile()
 {
   s_profile_requested.store(false, std::memory_order_relaxed);
-  AssignSliceEnds();
   if (const std::string activities = DescribeActivities(); !activities.empty())
   {
     NOTICE_LOG_FMT(DYNA_REC, "Profile: {}\n  CPU events {}", activities,
@@ -287,38 +315,90 @@ void JitArm11::LogProfile()
                  std::exchange(m_slow_dispatches, 0), std::exchange(m_compiled_hot_blocks, 0),
                  m_hot_blocks.size(), (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
                  std::exchange(m_format_repairs, 0));
+  LogBusyBlocks();
+  LogCalls();
+}
 
-  std::vector<std::pair<u32, u32>> blocks;  // samples, address
-  u32 total = 0;
-  for (const auto& [address, count] : m_block_samples)
+// The blocks that took the most time since the last report. Their shares of the emulated time come
+// last: a block whose share of the time is larger than that is slower than others.
+void JitArm11::LogBusyBlocks()
+{
+  AssignSamples();
+  struct BusyBlock
   {
-    blocks.emplace_back(count, address);
-    total += count;
+    u32 address;
+    float time;
+    float cycles;
+  };
+  std::vector<BusyBlock> blocks;
+  float samples = 0;
+  float ticks = 0;
+  for (const auto& [address, block] : m_block_samples)
+  {
+    blocks.push_back({address, static_cast<float>(block.ticks), static_cast<float>(block.samples)});
+    samples += block.samples;
+    ticks += block.ticks;
   }
-  if (total == 0)
+  if (ticks == 0)
     return;
-  std::ranges::sort(blocks, std::ranges::greater{});
-
-  std::string text = fmt::format("{} slices in {} blocks", total, blocks.size());
+  std::ranges::sort(blocks, std::ranges::greater{}, &BusyBlock::time);
+  std::string text = fmt::format("{} samples in {} blocks", samples, blocks.size());
   blocks.resize(std::min(blocks.size(), MAX_LOGGED_BLOCKS));
+
   const auto& memory = m_system.GetMemory();
-  for (const auto& [count, address] : blocks)
+  for (size_t i = 0; i < blocks.size(); ++i)
   {
-    fmt::format_to(std::back_inserter(text), "\n{:08x} {:.2f}%", address, count * 100.0f / total);
+    if (i != 0 && i % BLOCKS_PER_MESSAGE == 0)
+    {
+      NOTICE_LOG_FMT(DYNA_REC, "Profile: {}", text);
+      text = "more blocks";
+    }
+    const u32 address = blocks[i].address;
+    fmt::format_to(std::back_inserter(text), "\n{:08x} {:.2f}%", address,
+                   blocks[i].time * 100 / ticks);
     const JitBlock* const block =
         m_block_cache.GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
     if (!block)
       continue;
-    fmt::format_to(std::back_inserter(text), " {} instructions, {} bytes", block->originalSize,
-                   block->near_end - block->near_begin);
-    if (!m_logged_blocks.insert(address).second)
+    fmt::format_to(std::back_inserter(text), " {} instructions, {} bytes, {:.2f}% of the cycles",
+                   block->originalSize, block->near_end - block->near_begin,
+                   blocks[i].cycles * 100 / samples);
+    if (i >= MAX_LOGGED_CODE || !m_logged_blocks.insert(address).second)
       continue;
     for (const auto& [begin, end] : block->physical_addresses)
     {
       fmt::format_to(std::back_inserter(text), "\n {:08x}:", begin);
-      for (u32 i = begin; i < end; i += 4)
-        fmt::format_to(std::back_inserter(text), " {:08x}", memory.Read_U32(i));
+      for (u32 word = begin; word < end; word += 4)
+        fmt::format_to(std::back_inserter(text), " {:08x}", memory.Read_U32(word));
     }
   }
   NOTICE_LOG_FMT(DYNA_REC, "Profile: {}", text);
+  m_block_samples.clear();
+}
+
+void JitArm11::LogCalls()
+{
+  NOTICE_LOG_FMT(DYNA_REC, "Profile: calls{}", m_call_tree.Describe());
+  const auto functions = m_call_tree.TakeBusyFunctions();
+  m_call_tree.Clear();
+
+  std::string text;
+  for (size_t i = 0; i < functions.size(); ++i)
+  {
+    const auto& [address, instructions, percent] = functions[i];
+    const u32 host_address = HostAddress(address);
+    if (host_address != 0)
+    {
+      fmt::format_to(std::back_inserter(text),
+                     "\nfunction {:08x} {:.2f}% {} instructions\n {:08x}:", address, percent,
+                     instructions, address & 0x3FFFFFFF);
+      for (u32 k = 0; k < instructions; ++k)
+      {
+        fmt::format_to(std::back_inserter(text), " {:08x}",
+                       Common::swap32(reinterpret_cast<const u8*>(host_address) + k * sizeof(u32)));
+      }
+    }
+    if ((i + 1) % FUNCTIONS_PER_MESSAGE == 0 || i + 1 == functions.size())
+      NOTICE_LOG_FMT(DYNA_REC, "Profile: functions{}", std::exchange(text, {}));
+  }
 }

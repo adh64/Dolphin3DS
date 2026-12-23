@@ -85,6 +85,11 @@ cd "$out"
   for level in O1 O2 Os; do
     echo "build game/game-$level $guest/game.cpp crt0 clang -$level"
   done
+  # (The compiler that games are made with doesn't turn calls into jumps.)
+  for settings in "gcc -O0" "gcc -O1" "gcc -O2" "gcc -Os" "gcc -Os -mmultiple" \
+    "gcc -O2 -DNO_STATE_POINTER" "clang -O1" "clang -O2"; do
+    echo "build frames/frames-${settings// /} $guest/frames.c os $settings -fno-optimize-sibling-calls"
+  done
   echo "build tables/tables-gcc $guest/tables.c crt0 gcc -O2"
   for part in 1 2 3 4 5 6 7 8 9 10; do
     echo "build tables/tables-$part $guest/tables.c crt0 clang -O2 -DPART=$part"

@@ -16,6 +16,7 @@
 [Discord](https://discord.gg/BSwpVhjmMV) •
 [Speed](#how-fast-is-it) •
 [Install](#install) •
+[Boost](#boost) •
 [Controls](#controls) •
 [Troubleshooting](#troubleshooting) •
 [Building](#building-from-source) •
@@ -42,6 +43,8 @@ a new renderer that draws with the 3DS's GPU.
 - **3DS GPU renderer:** lighting, texture coordinates and the GameCube's texture combiners run on the
   3DS's PICA200
 - **Uses three CPU cores:** the game on one, video on the next, sound and disc reads on the third
+- **[Boost](#boost):** finds out which of a game's functions only draw, and leaves them out in the frames
+  that you don't see anyway
 - **178 MB of RAM:** the CIA asks for the New 3DS's largest memory mode by itself
 - **Wii Remote and Nunchuk** on the 3DS: the touch screen is the pointer, and flicking the C-Stick
   shakes
@@ -110,6 +113,20 @@ sdmc:/3ds/Dolphin/
 
 </details>
 
+## Boost
+
+When a game is too slow, Dolphin3DS doesn't show all of its frames. The game doesn't know that, and still
+prepares every one of them down to the last polygon, which can be a large part of its work. Boost saves
+that:
+
+1. In a scene that's slow, **tap SELECT**. The game stands still for some seconds, while Dolphin3DS
+   watches what each of its functions does.
+2. After that, the functions that only draw are left out in every frame that isn't shown. The bottom screen
+   says how much of the game's code that is.
+
+If another part of the game is slow later on, tap SELECT there too: what Boost already knows, it keeps. It
+starts from scratch with the next start of the game, so if something goes wrong, just start it again.
+
 ## Controls
 
 | 3DS | GameCube | Wii Remote and Nunchuk |
@@ -127,7 +144,8 @@ sdmc:/3ds/Dolphin/
 | Circle Pad | Control Stick | Nunchuk stick |
 | C-Stick | C-Stick | Flick it to shake |
 | Touch screen | | Pointer |
-| **SELECT** | **Back to the game list** | **Back to the game list** |
+| **SELECT, a tap** | **[Boost](#boost)** | **[Boost](#boost)** |
+| **SELECT, held** | **Back to the game list** | **Back to the game list** |
 
 You can change them in `Config/GCPadNew.ini` and `Config/WiimoteNew.ini`.
 
@@ -148,6 +166,8 @@ Dolphin3DS remembers what you choose with Y, R and L.
 
 | Problem | What to try |
 | --- | --- |
+| A game is too slow | Tap **SELECT** in a slow scene ([Boost](#boost)). |
+| Something is missing, or stops moving, after that | Start the game again, and leave Boost out. |
 | A game crashes or behaves strangely | Press **Y** in the game list until it says `JIT (compat.)`. It's slower, but does without the JIT's riskier tricks. |
 | Something looks wrong | Press **R** until it says `3DS GPU (compat.)`. If it's still wrong, `software` shows whether the 3DS GPU is to blame, very slowly. |
 | A game hangs, or its picture flickers | Press **L** until it says `always, in step`. |
@@ -155,9 +175,9 @@ Dolphin3DS remembers what you choose with Y, R and L.
 | A button press gets lost | Hold it a little longer. At low speed, a quick tap can fall between two of the game's looks at the controller. |
 | It says that there isn't enough memory | It only runs on a **New** 3DS, New 3DS XL or New 2DS XL. |
 
-**Reporting a problem:** press SELECT while you can see it. That stops the game and writes a report
-into `sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log`: what the game drew, what the time went into, and, after
-a crash, in which piece of the game's code it started. Then open an
+**Reporting a problem:** hold SELECT while you can see it. That stops the game and writes a report
+into `sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log`: what the game drew, what the time went into, what Boost
+found, and, after a crash, in which piece of the game's code it started. Then open an
 [issue](https://github.com/adh64/Dolphin3DS/issues) with that file, the name of the game, and a photo
 if something looks wrong. If the console is stuck, hold the POWER button, and get the file afterwards.
 
