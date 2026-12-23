@@ -84,6 +84,29 @@ bool IsIndexedFloatAccess(UGeckoInstruction inst)
   }
 }
 
+// What the instruction gets from memory or, if that's a special register, from a GPR. Compilers
+// don't load what isn't used. If a function does, it's one that gives a thread its registers back.
+JitArm11::LiveSet GetLoads(const PPCAnalyst::CodeOp& op, const JitArm11::Effects& effects)
+{
+  JitArm11::LiveSet loads;
+  switch (op.opinfo->type)
+  {
+  case OpType::Load:
+  case OpType::LoadFP:
+  case OpType::LoadPS:
+    loads = effects.out;
+    if ((op.opinfo->flags & FL_OUT_A) != 0)
+      loads.regs &= ~JitArm11::LiveGPR(op.inst.RA);
+    break;
+  case OpType::SPR:     // mtspr
+  case OpType::System:  // mtcrf
+    loads.regs = effects.out.regs & ~JitArm11::LIVE_GPRS;
+    break;
+  default:
+    break;
+  }
+  return loads;
+}
 }  // namespace
 
 JitArm11::Effects JitArm11::GetEffects(UGeckoInstruction inst, const GekkoOPInfo* info)
@@ -1269,6 +1292,9 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
   if (m_op_info.size() < count)
     m_op_info.resize(count);
   m_looked_at.clear();
+  m_exits.clear();
+  m_code_ahead.clear();
+  m_changes = {};
 
   u32 skip_end = 0;
   for (u32 i = 0; i < count; ++i)
@@ -1285,6 +1311,7 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
       continue;
     }
     info.effects = GetEffects(op.inst, op.opinfo);
+    m_changes |= info.effects.out;
     if (op.branchAction == PPCAnalyst::BranchAction::Skip ||
         op.branchAction == PPCAnalyst::BranchAction::SkipElse)
     {
@@ -1304,14 +1331,18 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
   AnalyzeCalls();
   AnalyzeLoop(next_pc);
 
-  // What's needed where the branches leave the block.
+  // What's needed where the block is left.
   PPCAnalyst::ReturnTracker returns;
+  LiveSet unused_loads;
   for (u32 i = 0; i < count; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
     OpInfo& info = m_op_info[i];
+    unused_loads &= ~(info.effects.in | info.effects.out);
+    if (!op.skip)
+      unused_loads |= GetLoads(op, info.effects);
     if (info.can_leave && !info.loops)
-      info.live_target = LiveAtExit(op, returns);
+      m_exits.push_back({i, FindCodeAtExit(op, returns), unused_loads});
     const s16 next_call = i + 1 < count ? m_op_info[i + 1].call : m_call_at_end;
     if (info.call == next_call)
       returns.Update(op.inst, static_cast<u32>(info.effects.out.regs & LIVE_GPRS));
@@ -1321,7 +1352,12 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
       returns.Return();
   }
   const OpInfo& last = m_op_info[count - 1];
-  m_live_at_end = last.always_leaves || m_loops_at_end ? LiveSet{} : LiveAt(next_pc, returns);
+  if (!last.always_leaves && !m_loops_at_end)
+    m_exits.push_back({count, FindCodeAhead(next_pc, returns), unused_loads});
+  LookAhead();
+  m_live_at_end = {};
+  for (const BlockExit& exit : m_exits)
+    (exit.index == count ? m_live_at_end : m_op_info[exit.index].live_target) = LiveAt(exit);
 
   if (!jo.memcheck && !IsDebuggingEnabled())
   {

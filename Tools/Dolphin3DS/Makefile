@@ -98,7 +98,7 @@ $(JIT_PATCHED)/%: $(CORE)/% $(HERE)/jit/patch.py
 	@mkdir -p $(@D)
 	python3 $(HERE)/jit/patch.py $< $@
 
-JIT_CORE := $(addprefix Core/, CPUThreadConfigCallback Config/MainSettings CoreTiming \
+JIT_CORE := $(addprefix Core/, CPUThreadConfigCallback Config/MainSettings \
     Debugger/BranchWatch Debugger/PPCDebugInterface HW/CPU HW/MMIO) \
   $(addprefix Core/PowerPC/, BadAccessLog BreakPoints ConditionRegister ExceptionHistory Expression \
     JitCommon/JitBase JitCommon/JitCache JitInterface MMU PPCAnalyst PPCCache PPCSymbolDB PPCTables \
@@ -111,8 +111,9 @@ JIT_CORE := $(addprefix Core/, CPUThreadConfigCallback Config/MainSettings CoreT
 # clock that goes with the game.)
 JIT_FILES := $(patsubst $(CORE)/%.cpp,%,$(filter-out %/JitArm11Memory.cpp, \
   $(wildcard $(CORE)/Core/PowerPC/JitArm11/*.cpp)))
-$(eval $(call program,jit,$(JIT_CORE) $(JIT_FILES) $(VERTEX_LOADER) patched/Core/HW/Memmap \
-  patched/Core/PowerPC/Interpreter/Interpreter_FloatingPoint ./jit/harness ./jit/system, \
+$(eval $(call program,jit,$(JIT_CORE) $(JIT_FILES) $(VERTEX_LOADER) patched/Core/CoreTiming \
+  patched/Core/HW/Memmap patched/Core/PowerPC/Interpreter/Interpreter_FloatingPoint \
+  ./jit/harness ./jit/system, \
   -I$(JIT_PATCHED) $(FLAGS_32) $(ON_3DS) -D_FILE_OFFSET_BITS=64 -fno-exceptions,$(LINK_32), \
   $(filter-out %/Timer.o,$(COMMON_OBJECTS))))
 $(objects-jit): | $(JIT_HEADERS)

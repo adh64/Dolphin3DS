@@ -136,6 +136,10 @@ public:
   void Advance();
   void MoveEvents();
 
+  // For JITs, at the end of a timing slice: starts the next one if no event is due, and nothing
+  // else has to be looked at. That takes far less time than Advance().
+  bool TryStartNextSlice();
+
   // Pretend that the main CPU has executed enough cycles to reach the next event.
   void Idle();
   void TraceIdle();

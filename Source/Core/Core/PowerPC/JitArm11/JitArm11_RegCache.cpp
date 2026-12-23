@@ -38,6 +38,14 @@ constexpr u32 MAX_OBJECT_OFFSET = 0x8000;
 
 // How many instructions ahead the uses of a host address are looked for.
 constexpr u32 MAX_BASE_DISTANCE = 64;
+
+// How far the offsets of ARM's loads and stores reach, for what an instruction accesses.
+s32 GetReach(UGeckoInstruction inst)
+{
+  if (inst.OPCD >= 48)
+    return 1020;                                             // the VFP's
+  return inst.OPCD >= 40 && inst.OPCD <= 45 ? 0xFF : 0xFFF;  // halfwords, or anything else
+}
 }  // namespace
 
 // --- The register cache ---
@@ -611,6 +619,27 @@ void JitArm11::CopyGuest(u32 dest, u32 source, u32 offset, bool keep_base)
     return finish();
   }
 
+  // For a global variable's address, one of the host addresses will do if only loads and stores
+  // need it.
+  if (IsSteady(source) && source != 1 && dest != source &&
+      (m_regs.loaded & LiveGuest(source)) == 0 && FindNeed(dest, m_op_index) == Need::Address &&
+      !IsNeededAtEnd(dest))
+  {
+    constexpr u32 STEP = JitArm11Context::GLOBALS_STEP;
+    const u32 host_offset =
+        (offset + STEP / 2) / STEP * STEP + GetRamArea(Target::MEM1).host_offset;
+    const std::optional<s32> place = FindGlobals(source, host_offset);
+    PrepareDest(dest, true /* is_address */);
+    const Reg to = DestGuest(dest, R0);
+    if (place && m_dest.index >= 0)
+    {
+      LDR(to, PPC_REG, *place);
+      FinishGuest(dest, to, keep_base);
+      m_regs.offset[dest] = offset - host_offset;
+      return finish();
+    }
+  }
+
   // Nobody needs the source itself any more if it's in PowerPCState and won't be cached.
   const u64 source_bit = LiveGuest(source);
   if ((m_regs.loaded & source_bit) == 0 && (dest == source || !CacheGuest(source)))
@@ -885,8 +914,13 @@ std::optional<JitArm11::HostPlace> JitArm11::FindPlace(u32 guest, Target area) c
   const int home = m_regs.host[guest];
   if (home < 0 || !IsRamArea(area))
     return std::nullopt;
-  if (const u32 offset = m_regs.offset[guest] + GetRamArea(area).host_offset; IsPlaceOffset(offset))
+  const bool has_globals =
+      area == Target::MEM1 && FindGlobals(guest, 0U - m_regs.offset[guest]).has_value();
+  if (const u32 offset = m_regs.offset[guest] + GetRamArea(area).host_offset;
+      has_globals || IsPlaceOffset(offset))
+  {
     return HostPlace{HOME_REGS[home], offset, home};
+  }
   // Or one that's near has it.
   for (u32 k = 0; k < m_bases.size(); ++k)
   {
@@ -1023,8 +1057,9 @@ u32 JitArm11::EmitBaseLookup(Reg host, u32 guest, Target area)
   if (area == Target::MEM1 && IsSteady(guest) && guest != 1 &&
       (m_regs.loaded & LiveGuest(guest)) == 0)
   {
-    LDR(host, PPC_REG, CTX_OFF(steady_hosts) + SteadyIndex(guest) * 4);
-    return 0;
+    const u32 distance = static_cast<u32>(ChooseGlobals(guest));
+    LDR(host, PPC_REG, *FindGlobals(guest, distance + GetRamArea(area).host_offset));
+    return 0U - distance;
   }
 
   const LazyValue value = ReadLazyGuest(guest, host);
@@ -1290,6 +1325,63 @@ bool JitArm11::IsSteady(u32 guest) const
   return index >= 0 && (((m_steady & ~m_steady_written) >> index) & 1) != 0;
 }
 
+std::optional<s32> JitArm11::FindGlobals(u32 guest, u32 offset) const
+{
+  if (SteadyIndex(guest) < 1)
+    return std::nullopt;
+  const u32 distance =
+      offset - GetRamArea(Target::MEM1).host_offset + JitArm11Context::GLOBALS_START;
+  const u32 index = distance / JitArm11Context::GLOBALS_STEP;
+  if (distance % JitArm11Context::GLOBALS_STEP != 0 || index >= JitArm11Context::Globals{}.size())
+    return std::nullopt;
+  return CTX_OFF(globals) +
+         static_cast<s32>((SteadyIndex(guest) - 1) * sizeof(JitArm11Context::Globals) +
+                          index * sizeof(u32));
+}
+
+s32 JitArm11::ChooseGlobals(u32 guest) const
+{
+  constexpr s32 STEP = JitArm11Context::GLOBALS_STEP;
+  constexpr s32 START = JitArm11Context::GLOBALS_START;
+  constexpr s32 COUNT = 2 * START / STEP;
+  std::array<u8, COUNT> uses{};
+  std::optional<s32> first_place;  // from the start of the global variables on
+  s32 first_reach = 0;
+  const u32 end = std::min<u32>(m_op_index + MAX_BASE_DISTANCE, code_block.m_num_instructions);
+  for (u32 i = m_op_index; i < end && !m_op_info[i].hooked; ++i)
+  {
+    if (m_code_buffer[i].skip)
+      continue;
+    const UGeckoInstruction inst = m_code_buffer[i].inst;
+    if (inst.RA == guest && (inst.OPCD == 14 || IsBaseAccess(inst)))
+    {
+      const s32 place = BaseUpdateOffset(inst) + START;
+      const s32 reach = GetReach(inst);
+      for (s32 k = 0; k < COUNT; ++k)
+        uses[k] += std::abs(k * STEP - place) <= reach;
+      if (!first_place)
+      {
+        first_place = place;
+        first_reach = reach;
+      }
+    }
+    if ((m_op_info[i].effects.out.regs & LiveGuest(guest)) != 0)
+      break;
+  }
+
+  s32 best = COUNT / 2;
+  if (first_place)
+  {
+    best = std::min((*first_place + STEP / 2) / STEP, COUNT - 1);
+    for (s32 k = 0; k < COUNT; ++k)
+    {
+      if (uses[k] > uses[best] && std::abs(k * STEP - *first_place) <= first_reach)
+        best = k;
+    }
+  }
+  return best * STEP - START;
+}
+
 void JitArm11::EmitSteadyGuestUpdates(u32 resume_pc, u32 cycles)
 {
   m_steady_unchecked |= m_steady_written & ~m_steady;
@@ -1298,28 +1390,30 @@ void JitArm11::EmitSteadyGuestUpdates(u32 resume_pc, u32 cycles)
     if (((m_steady & m_steady_written) >> index & 1) == 0)
       continue;
     const u32 guest = STEADY_GUESTS[index];
-    const Facts facts = GetFacts(guest);
-    const bool is_known = facts.area == Target::MEM1 && facts.aligned;
-    if (is_known && guest == 1)
-      continue;
-    const Reg reg = ReadGuestOnce(guest, R0);
-    if (!is_known)
+    if (guest == 1)
     {
-      // C++ gets to know that from UpdateSteadyGuests.
+      const Facts facts = GetFacts(guest);
+      if (facts.area == Target::MEM1 && facts.aligned)
+        continue;
       const RamArea& ram = GetRamArea(Target::MEM1);
+      const Reg reg = ReadGuestOnce(guest, R0);
       CMP(reg, Operand2::Imm(ram.address + ram.size));
       TST(reg, Operand2::Imm(3), CC_LT);
-      const SlowBranch lost = BranchToSlow(CC_NE);
-      AddFarCode(lost.branch, [this, regs = lost.regs, compares = m_compares, resume_pc, cycles] {
-        EmitPendingCompares(compares, regs);
-        EmitSlowExit(regs, resume_pc, cycles);
-      });
     }
-    if (guest != 1)
+    else
     {
-      EmitHostAddress(R1, reg, Target::MEM1);
-      STR(R1, PPC_REG, CTX_OFF(steady_hosts) + static_cast<s32>(index * 4));
+      // The others are the same for all of a program's threads.
+      const u32 host_offset = GetRamArea(Target::MEM1).host_offset;
+      EmitHostAddress(R1, ReadGuestOnce(guest, R0), Target::MEM1);
+      LDR(R2, PPC_REG, *FindGlobals(guest, host_offset));
+      CMP(R1, Op(R2));
     }
+    // C++ gets to know that from UpdateSteadyGuests.
+    const SlowBranch lost = BranchToSlow(CC_NE);
+    AddFarCode(lost.branch, [this, regs = lost.regs, compares = m_compares, resume_pc, cycles] {
+      EmitPendingCompares(compares, regs);
+      EmitSlowExit(regs, resume_pc, cycles);
+    });
   }
   m_steady_written = 0;
 }
@@ -1339,8 +1433,16 @@ void JitArm11::UpdateSteadyGuests()
     const u32 bit = 1U << index;
     const u32 address = m_ppc_state.gpr[STEADY_GUESTS[index]];
     const bool is_steady = FindRamArea(address) == Target::MEM1 && (address & 3) == 0;
-    if (is_steady)
-      m_context.steady_hosts[index] = address + ram.host_offset;
+    if (is_steady && index != 0)
+    {
+      const u32 first = address + ram.host_offset - JitArm11Context::GLOBALS_START;
+      JitArm11Context::Globals& globals = m_context.globals[index - 1];
+      for (u32 i = 0; i < globals.size() && globals[i] != first + i * JitArm11Context::GLOBALS_STEP;
+           ++i)
+      {
+        globals[i] = first + i * JitArm11Context::GLOBALS_STEP;
+      }
+    }
     if (is_steady == ((m_steady & bit) != 0))
       continue;
     if (!is_steady)

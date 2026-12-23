@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/JitArm11/Arm11Emitter.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 
@@ -238,18 +239,34 @@ void Arm11Emitter::QuickCall(const void* function)
   }
 }
 
-// The 8-bit chunks (at even bit positions) that make up value, lowest first.
+// The 8-bit chunks (at even bit positions) that make up value: as few as possible.
 static int SplitImmediates(u32 value, u32 chunks[4])
 {
-  int count = 0;
-  while (value != 0)
+  if (value == 0)
+    return 0;
+  // A chunk may have bits of both ends of the word: 0x80001234 only takes two if one of them is
+  // 0x80000034. So this tries all bits as the first ones.
+  int best_count = 5;
+  for (int start = 0; start < 32; start += 2)
   {
-    const int shift = std::countr_zero(value) & ~1;
-    const u32 chunk = value & (shift <= 24 ? (0xFFU << shift) : std::rotl(0xFFU, shift));
-    chunks[count++] = chunk;
-    value &= ~chunk;
+    u32 rest = std::rotr(value, start);
+    if ((rest & 3) == 0)
+      continue;
+    u32 parts[4];
+    int count = 0;
+    while (rest != 0)
+    {
+      const u32 part = rest & (0xFFU << (std::countr_zero(rest) & ~1));
+      parts[count++] = std::rotl(part, start);
+      rest &= ~part;
+    }
+    if (count < best_count)
+    {
+      best_count = count;
+      std::copy_n(parts, count, chunks);
+    }
   }
-  return count;
+  return best_count;
 }
 
 bool Arm11Emitter::IsOneInstruction(u32 value)

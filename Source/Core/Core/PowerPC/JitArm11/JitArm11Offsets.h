@@ -67,7 +67,7 @@ constexpr s32 SingleOffset(u32 fpr, u32 half)
 static_assert(CROffset(0) == 0 && CROffset(7) < 256);
 static_assert(FPROffset(0) >= -1020 && FPROffset(32) <= 1020);
 static_assert(SingleOffset(0, 1) == SingleOffset(0, 0) + 4, "VLDR.64 has to get both singles");
-static_assert(CTX_OFF(integer_high_word) >= -1020 && CTX_OFF(dispatch_table) > -4096);
+static_assert(CTX_OFF(integer_high_word) >= -1020 && CTX_OFF(globals) > -4096);
 static_assert(GuestOffset(0) >= -255 && GuestOffset(0) % 8 == 0, "for LDRD and STRD");
 static_assert(GuestOffset(32) < 4096 && GuestOffset(33) < 4096);
 static_assert(PPCSTATE_OFF(pc) > -4096 && PPCSTATE_OFF(downcount) < 4096);

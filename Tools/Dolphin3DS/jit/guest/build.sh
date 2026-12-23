@@ -79,7 +79,7 @@ cd "$out"
     done
   done
   for settings in "gcc -O0" "gcc -O1" "gcc -O2" "gcc -Os -mmultiple" "gcc -O3 -mmultiple -mupdate" \
-    "clang -O1" "clang -O2"; do
+    "gcc -O2 -DSWITCHES_FPU_AT_ONCE" "clang -O1" "clang -O2" "clang -O2 -DSWITCHES_FPU_AT_ONCE"; do
     echo "build os/os-${settings// /} $guest/os.c os $settings"
   done
   for level in O1 O2 Os; do
