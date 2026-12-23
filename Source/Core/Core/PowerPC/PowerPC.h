@@ -135,6 +135,9 @@ struct PowerPCState
 {
 #ifdef __3DS__
   JitArm11Context jit_context;
+
+  // Not between the GPRs and cr, so that both are within reach of LDRD and STRD.
+  alignas(16) PairedSingles ps;
 #endif
 
   u32 pc = 0;  // program counter
@@ -147,16 +150,13 @@ struct PowerPCState
   StoredPointer gather_pipe_ptr{};
   StoredPointer gather_pipe_base_ptr{};
 
-  StoredGPR gpr[32]{};  // General purpose registers. r1 = stack pointer.
+  // General purpose registers. r1 = stack pointer. (Aligned for loads and stores of two.)
+  alignas(8) StoredGPR gpr[32]{};
 
 #ifdef __3DS__
   // For JitArm11, these are registers like the GPRs. They're only here, not in spr.
   StoredGPR lr{};
   StoredGPR ctr{};
-#endif
-
-#ifdef __3DS__
-  alignas(16) PairedSingles ps;
 #elif !defined(_M_X86_64)
   // The paired singles are strange : PS0 is stored in the full 64 bits of each FPR
   // but ps calculations are only done in 32-bit precision, and PS1 is only 32 bits.

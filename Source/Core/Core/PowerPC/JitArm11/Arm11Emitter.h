@@ -58,6 +58,14 @@ constexpr Cond Invert(Cond cond)
   return static_cast<Cond>(static_cast<u32>(cond) ^ 1);
 }
 
+// What a load or store does with an immediate offset.
+enum class Indexing
+{
+  Offset,  // goes to [rn + offset]
+  Pre,     // the same, and rn += offset
+  Post,    // goes to [rn], and rn += offset
+};
+
 enum ShiftType : u32
 {
   ST_LSL = 0,
@@ -271,18 +279,35 @@ public:
   void STRH(Reg rt, Reg rn, Reg rm, Cond cond = CC_AL) { MemHReg(false, 0xB, rt, rn, rm, cond); }
   void LDRSH(Reg rt, Reg rn, Reg rm, Cond cond = CC_AL) { MemHReg(true, 0xF, rt, rn, rm, cond); }
 
-  // The same with writeback: rn += offset first, then the access goes to [rn]. rt must not be rn.
-  void LDR_Pre(Reg rt, Reg rn, s32 offset) { MemW(true, false, rt, rn, offset, CC_AL, true); }
-  void STR_Pre(Reg rt, Reg rn, s32 offset) { MemW(false, false, rt, rn, offset, CC_AL, true); }
-  void LDRB_Pre(Reg rt, Reg rn, s32 offset) { MemW(true, true, rt, rn, offset, CC_AL, true); }
-  void STRB_Pre(Reg rt, Reg rn, s32 offset) { MemW(false, true, rt, rn, offset, CC_AL, true); }
-  void LDRH_Pre(Reg rt, Reg rn, s32 offset) { MemH(true, 0xB, rt, rn, offset, CC_AL, true); }
-  void LDRSH_Pre(Reg rt, Reg rn, s32 offset) { MemH(true, 0xF, rt, rn, offset, CC_AL, true); }
-  void STRH_Pre(Reg rt, Reg rn, s32 offset) { MemH(false, 0xB, rt, rn, offset, CC_AL, true); }
-  // Post-indexed stores: to [rn], then rn += offset.
-  void STR_Post(Reg rt, Reg rn, u32 offset) { MemPost(0xE4800000, rt, rn, offset); }
-  void STRB_Post(Reg rt, Reg rn, u32 offset) { MemPost(0xE4C00000, rt, rn, offset); }
-  void STRH_Post(Reg rt, Reg rn, u32 offset) { MemPost(0xE0C000B0, rt, rn, offset); }
+  // With an immediate offset that rn moves by, too. rt must not be rn.
+  void LDR(Reg rt, Reg rn, s32 offset, Indexing indexing)
+  {
+    MemW(true, false, rt, rn, offset, CC_AL, indexing);
+  }
+  void STR(Reg rt, Reg rn, s32 offset, Indexing indexing)
+  {
+    MemW(false, false, rt, rn, offset, CC_AL, indexing);
+  }
+  void LDRB(Reg rt, Reg rn, s32 offset, Indexing indexing)
+  {
+    MemW(true, true, rt, rn, offset, CC_AL, indexing);
+  }
+  void STRB(Reg rt, Reg rn, s32 offset, Indexing indexing)
+  {
+    MemW(false, true, rt, rn, offset, CC_AL, indexing);
+  }
+  void LDRH(Reg rt, Reg rn, s32 offset, Indexing indexing)
+  {
+    MemH(true, 0xB, rt, rn, offset, CC_AL, indexing);
+  }
+  void LDRSH(Reg rt, Reg rn, s32 offset, Indexing indexing)
+  {
+    MemH(true, 0xF, rt, rn, offset, CC_AL, indexing);
+  }
+  void STRH(Reg rt, Reg rn, s32 offset, Indexing indexing)
+  {
+    MemH(false, 0xB, rt, rn, offset, CC_AL, indexing);
+  }
   // Asks for the cache line at [rn + offset], if there is one, but doesn't wait for it.
   void PLD(Reg rn, s32 offset);
   // rt (even) and rt+1; the address must be 8-byte aligned. Offsets -255..255.
@@ -307,12 +332,21 @@ public:
   // Calls a C function: BL when in range, else through R12.
   void QuickCall(const void* function);
 
+  // Whether one ADD or SUB adds it.
+  static bool IsAddImmediate(u32 value)
+  {
+    Operand2 op2;
+    return Operand2::TryImm(value, &op2) || Operand2::TryImm(0U - value, &op2);
+  }
+
   // Loads a 32-bit constant with MOV/MVN and up to three ORRs.
   void MOVI2R(Reg rd, u32 value, Cond cond = CC_AL);
   static bool IsOneInstruction(u32 value);  // whether the MOV or MVN is enough
   // rd = rn + value, in up to two instructions without a scratch register, else using scratch
   // (which may be rd but not rn).
   void ADDI2R(Reg rd, Reg rn, u32 value, Reg scratch);
+  // The same in up to four instructions, but never with a scratch register.
+  void ADDI2R(Reg rd, Reg rn, u32 value);
   // rd = rn & value.
   void ANDI2R(Reg rd, Reg rn, u32 value, Reg scratch);
   // rd = rn | value.
@@ -411,10 +445,11 @@ private:
   static constexpr u32 SRegN(u32 s) { return ((s >> 1) << 16) | ((s & 1) << 7); }
   static constexpr u32 SRegM(u32 s) { return (s >> 1) | ((s & 1) << 5); }
   void VMem(u32 base, u32 reg_bits, Reg rn, s32 offset);
-  void MemPost(u32 base, Reg rt, Reg rn, u32 offset);  // offset: 0-15
   void DP(u32 opcode, bool s, Reg rd, Reg rn, Operand2 op2, Cond cond);
-  void MemW(bool load, bool byte, Reg rt, Reg rn, s32 offset, Cond cond, bool writeback = false);
-  void MemH(bool load, u32 sh_bits, Reg rt, Reg rn, s32 offset, Cond cond, bool writeback = false);
+  void MemW(bool load, bool byte, Reg rt, Reg rn, s32 offset, Cond cond,
+            Indexing indexing = Indexing::Offset);
+  void MemH(bool load, u32 sh_bits, Reg rt, Reg rn, s32 offset, Cond cond,
+            Indexing indexing = Indexing::Offset);
   void MemWReg(bool load, bool byte, Reg rt, Reg rn, Reg rm, u32 lsl, Cond cond);
   void MemHReg(bool load, u32 sh_bits, Reg rt, Reg rn, Reg rm, Cond cond);
   void ShiftMove(Reg rd, Reg rm, ShiftType type, u32 amount, Cond cond);

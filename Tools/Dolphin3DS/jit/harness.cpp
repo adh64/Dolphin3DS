@@ -35,6 +35,7 @@
 #include "Common/GekkoDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Common/Logging/LogManager.h"
+#include "Common/MsgHandler.h"
 #include "Common/Swap.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
@@ -450,6 +451,10 @@ static constexpr u32 RAM_SIZE = 0x01800000, EXRAM_SIZE = 0x04000000;
 static constexpr u32 END_PC = 0x80002F00;  // "b ." here ends a program
 
 static const char* g_phase = "setup";
+// The exit code for random programs that go wrong in the interpreter: they say nothing about the
+// JIT.
+static constexpr int WRONG_PROGRAM = 5;
+static bool g_has_wrong_address = false;
 
 static JitBlock* FindBlock(u32 host_pc)
 {
@@ -502,7 +507,7 @@ static void SimFail(ArmSimulator& sim, const char* what, u32 v)
   if (JitBlock* b = FindBlock(sim.hist_pc[last]))
     DumpBlock(*b, stderr);
   fflush(stderr);
-  _exit(3);
+  _exit(!strcmp(g_phase, "interpreter") ? WRONG_PROGRAM : 3);
 }
 
 static void OnSegv(int, siginfo_t* info, void* uc)

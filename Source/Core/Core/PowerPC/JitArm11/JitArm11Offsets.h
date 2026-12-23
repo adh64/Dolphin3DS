@@ -17,8 +17,9 @@
 
 namespace JitArm11Offsets
 {
-// r4 points at the condition register, which puts it within reach of LDRD and STRD, the paired
-// singles and the JIT's own data within reach of VLDR and VSTR, and the GQRs within reach of LDR.
+// r4 points at the condition register, which puts it and the GPRs within reach of LDRD and STRD,
+// the paired singles and the JIT's own data within reach of VLDR and VSTR, and the GQRs within
+// reach of LDR.
 constexpr s32 PPC_BIAS = static_cast<s32>(offsetof(PowerPC::PowerPCState, cr));
 }  // namespace JitArm11Offsets
 
@@ -67,7 +68,8 @@ static_assert(CROffset(0) == 0 && CROffset(7) < 256);
 static_assert(FPROffset(0) >= -1020 && FPROffset(32) <= 1020);
 static_assert(SingleOffset(0, 1) == SingleOffset(0, 0) + 4, "VLDR.64 has to get both singles");
 static_assert(CTX_OFF(integer_high_word) >= -1020 && CTX_OFF(dispatch_table) > -4096);
-static_assert(GuestOffset(0) > -4096 && GuestOffset(32) < 4096 && GuestOffset(33) < 4096);
+static_assert(GuestOffset(0) >= -255 && GuestOffset(0) % 8 == 0, "for LDRD and STRD");
+static_assert(GuestOffset(32) < 4096 && GuestOffset(33) < 4096);
 static_assert(PPCSTATE_OFF(pc) > -4096 && PPCSTATE_OFF(downcount) < 4096);
 static_assert(SPROffset(SPR_GQR0 + 7) < 4096);
 

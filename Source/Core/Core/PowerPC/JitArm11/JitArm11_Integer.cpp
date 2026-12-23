@@ -187,6 +187,16 @@ bool JitArm11::FoldInteger(UGeckoInstruction inst)
     FinishConstant(inst.RD, inst.SUBOP10 == 266 ? a + b : inst.SUBOP10 == 40 ? b - a : a * b);
     return true;
   }
+  case 24:   // slw
+  case 536:  // srw
+  {
+    if (!known(inst.RS) || !known(inst.RB))
+      return false;
+    const u32 s = value(inst.RS);
+    const u32 amount = value(inst.RB) & 63;
+    FinishConstant(inst.RA, amount >= 32 ? 0 : inst.SUBOP10 == 24 ? s << amount : s >> amount);
+    return true;
+  }
   case 28:   // and
   case 60:   // andc
   case 444:  // or
@@ -215,14 +225,82 @@ bool JitArm11::MoveBaseWithGuest(u32 rd, u32 ra, u32 value)
 {
   if (rd != ra || !IsRamArea(MoveFacts({Target::MEM1}, value).area))
     return false;
-  const int base = FindBase(ra);
-  if (base < 0 || (!m_bases[base].pinned && NextBaseUse(ra) == NEVER))
+  const int index = FindBase(ra);
+  if (index < 0 || (!m_bases[index].pinned && NextBaseUse(ra) == NEVER))
     return false;
-  MoveBase(base, static_cast<s32>(value));
+  HostBase& base = m_bases[index];
+  if (!IsConditional())
+  {
+    // (An access may have moved the register there already.)
+    base.offset += value;
+    if (m_is_lazy ? !IsPlaceOffset(base.offset) : base.offset != 0)
+      MoveHome(CACHE_SIZE + static_cast<u32>(index), base.offset);
+    return true;
+  }
+  // What other guest registers have there has to stay as it is.
+  if (m_guests_in[CACHE_SIZE + index] != 0)
+    return false;
+  ADDI2R(BASE_REGS[index], BASE_REGS[index], value, R1);
   return true;
 }
 
 // --- Arithmetic and logic ---
+
+// rD = rA + rB, without a look at how far the registers are from what their home registers have:
+// the result is as far from what its own one has as both of them together. So with a host address,
+// it's another host address.
+bool JitArm11::CompileAdd(UGeckoInstruction inst)
+{
+  if (!m_is_lazy || inst.Rc || IsConditional())
+    return false;
+
+  const bool is_address = FindNeed(inst.RD, m_op_index) == Need::Address;
+  if (IsConstant(inst.RA) || IsConstant(inst.RB))
+  {
+    const u32 known = IsConstant(inst.RA) ? inst.RA : inst.RB;
+    const u32 value = ConstantValue(known);
+    if (!IsLazyOffset(value))
+      return false;
+    CopyGuest(inst.RD, inst.RA + inst.RB - known, value);
+    return true;
+  }
+
+  LazyValue a = ReadLazyGuest(inst.RA, R0);
+  LazyValue b = ReadLazyGuest(inst.RB, R1);
+  if (is_address && !IsHostForm(a.offset) && !IsHostForm(b.offset))
+  {
+    const auto use_base = [this](u32 guest, LazyValue* value) {
+      const int index = FindBase(guest);
+      if (index < 0 || !IsRamArea(m_bases[index].area))
+        return false;
+      const HostBase& base = m_bases[index];
+      *value = {BASE_REGS[index], base.offset - GetRamArea(base.area).host_offset};
+      m_values_in_use |= 1U << (CACHE_SIZE + index);
+      return true;
+    };
+    if (!use_base(inst.RA, &a))
+      use_base(inst.RB, &b);
+  }
+
+  FinishSum(inst.RD, is_address, a, Op(b.reg), b.offset);
+  return true;
+}
+
+void JitArm11::FinishSum(u32 rd, bool is_address, const LazyValue& a, const Operand2& b,
+                         u32 b_offset)
+{
+  PrepareDest(rd, is_address);
+  const Reg d = DestGuest(rd, R0);
+  ADD(d, a.reg, b);
+  const u32 offset = a.offset + b_offset;
+  u32 kept_offset = 0;
+  if (m_dest.index >= 0)
+    kept_offset = IsLazyOffset(offset) ? offset : is_address ? a.offset : 0;
+  ADDI2R(d, d, offset - kept_offset);
+  FinishGuest(rd, d);
+  if (kept_offset != 0)
+    m_regs.offset[rd] = kept_offset;
+}
 
 // d = a * value
 void JitArm11::EmitMultiply(Reg d, Reg a, u32 value)
@@ -269,14 +347,7 @@ bool JitArm11::CompileInteger(UGeckoInstruction inst)
   {
     const u32 imm =
         inst.OPCD == 15 ? SignExtendedImmediate(inst) << 16 : SignExtendedImmediate(inst);
-    const bool keep_base = MoveBaseWithGuest(inst.RD, inst.RA, imm);
-    const Facts facts = MoveFacts(GetFacts(inst.RA), imm);
-    const Reg a = ReadGuest(inst.RA, R0);
-    const Reg d = DestGuest(inst.RD, R0);
-    if (imm != 0 || d != a)
-      ADDI2R(d, a, imm, R1);
-    FinishGuest(inst.RD, d, keep_base);
-    SetFacts(inst.RD, facts);
+    CopyGuest(inst.RD, inst.RA, imm, MoveBaseWithGuest(inst.RD, inst.RA, imm));
     return true;
   }
 
@@ -356,7 +427,7 @@ bool JitArm11::CompileInteger(UGeckoInstruction inst)
     const u32 imm = (inst.OPCD & 1) != 0 ? inst.UIMM << 16 : inst.UIMM;
     if (inst.OPCD <= 27 && imm == 0)
     {
-      CopyGuestToGuest(inst.RA, inst.RS);  // nop is ori r0, r0, 0
+      CopyGuest(inst.RA, inst.RS);  // nop is ori r0, r0, 0
       return true;
     }
     const Reg s = ReadGuest(inst.RS, R0);
@@ -391,6 +462,9 @@ bool JitArm11::CompileInteger(UGeckoInstruction inst)
     return CompileCompare(inst);
 
   case 266:  // add
+    if (CompileAdd(inst))
+      return true;
+    [[fallthrough]];
   case 10:   // addc
   case 138:  // adde
   {
@@ -547,7 +621,7 @@ bool JitArm11::CompileInteger(UGeckoInstruction inst)
     // mr. Its CR0 comes from RS, as RA may not even be stored if nothing reads it.
     if (inst.Rc && m_info->compare_distance == 0 && (m_info->live_after.regs & LiveCR(0)) != 0)
       EmitCRFromResult(ReadGuest(inst.RS, R0));
-    CopyGuestToGuest(inst.RA, inst.RS);
+    CopyGuest(inst.RA, inst.RS);
     if (inst.Rc && m_info->compare_distance != 0)
       FinishRecordForm(inst.RA, R0);
     return true;
@@ -565,6 +639,20 @@ bool JitArm11::CompileInteger(UGeckoInstruction inst)
   case 536:  // srw
   {
     // Shift amounts 32-63 give 0. ARM does the same for 32-255, so only bits 0-5 count.
+    if (IsConstant(inst.RB) && (ConstantValue(inst.RB) & 32) == 0)
+    {
+      const u32 amount = ConstantValue(inst.RB) & 31;
+      const Reg s = ReadGuest(inst.RS, R0);
+      const Reg d = DestGuest(inst.RA, R0);
+      if (amount == 0)
+        MOV(d, Op(s));
+      else if (inst.SUBOP10 == 24)
+        LSL(d, s, amount);
+      else
+        LSR(d, s, amount);
+      FinishResult(inst.RA, d, inst.Rc);
+      return true;
+    }
     const Reg s = ReadGuest(inst.RS, R0);
     const Reg b = ReadGuest(inst.RB, R1);
     const Reg d = DestGuest(inst.RA, R0);
@@ -713,33 +801,30 @@ void JitArm11::CompileConditional(const PPCAnalyst::CodeOp& op)
   if ((written & m_info->live_after.regs) == 0)
     return;
   const u32 dest = static_cast<u32>(std::countr_zero(written));
-  const auto load = [this](u32 guest) {
-    const Reg reg = CACHE_REGS[m_regs.host[guest]];
-    if (IsConstant(guest))
-      MOVI2R(reg, ConstantValue(guest));
-    else
-      LDR(reg, PPC_REG, GuestOffset(guest));
-    m_regs.loaded |= LiveGuest(guest);
-  };
   for (u64 rest = m_info->effects.in.regs & ~written; rest != 0; rest &= rest - 1)
   {
     const u32 guest = static_cast<u32>(std::countr_zero(rest));
-    if ((m_regs.loaded & LiveGuest(guest)) == 0 && !IsConstant(guest) &&
-        AllocateCacheReg(guest) >= 0)
-    {
-      load(guest);
-    }
+    if (!IsConstant(guest))
+      CacheGuest(guest);
   }
   const Facts old_facts = GetFacts(dest);
-  if (m_regs.host[dest] < 0 && AllocateCacheReg(dest) < 0)
+  const bool needs_old_value = ((m_info->kept | m_info->effects.in.regs) & written) != 0;
+  if (needs_old_value)
+    CacheGuest(dest);
+  PrepareDest(dest);
+  if (m_dest.index == m_regs.host[dest] && m_regs.offset[dest] != 0)
+    m_dest.index = -1;  // (for lack of registers)
+  if (m_dest.index < 0)
   {
     // The new value goes to PowerPCState, where the old one has to be, too.
     FlushGuests(m_info->kept);
   }
-  else if ((m_regs.loaded & written) == 0 &&
-           ((m_info->kept | m_info->effects.in.regs) & written) != 0)
+  else if (needs_old_value && m_dest.index != m_regs.host[dest])
   {
-    load(dest);
+    const Reg reg = HOME_REGS[m_dest.index];
+    if (const Reg old_value = ReadGuestOnce(dest, reg); old_value != reg)
+      MOV(reg, Op(old_value));
+    AttachGuest(dest, static_cast<u32>(m_dest.index), 0);
   }
   LockCacheRegs();
 
@@ -852,9 +937,11 @@ bool JitArm11::CompileRotate(UGeckoInstruction inst)
   {
     if (inst.SH == 0 && mask == 0xFFFFFFFF && !inst.Rc)
     {
-      CopyGuestToGuest(inst.RA, inst.RS);
+      CopyGuest(inst.RA, inst.RS);
       return true;
     }
+    if (CompileShiftedOperand(inst))
+      return true;
     const Reg s = ReadGuest(inst.RS, R0);
     const Reg d = DestGuest(inst.RA, R0);
     EmitRotateAndMask(d, s, inst.SH, mask);
@@ -924,6 +1011,88 @@ bool JitArm11::CompileRotate(UGeckoInstruction inst)
   return true;
 }
 
+// A shift or rotation by a constant, and right after it, the only instruction that needs the
+// result: that can shift the operand itself.
+bool JitArm11::CompileShiftedOperand(UGeckoInstruction inst)
+{
+  const u32 next = m_op_index + 1;
+  if (!m_is_lazy || inst.Rc || inst.SH == 0 || IsConditional() || IsDebuggingEnabled() ||
+      next >= code_block.m_num_instructions)
+  {
+    return false;
+  }
+  const u32 mask = MakeRotationMask(inst.MB, inst.ME);
+  ShiftType type;
+  if (mask == 0xFFFFFFFF << inst.SH)
+    type = ST_LSL;
+  else if (mask == 0xFFFFFFFF >> (32 - inst.SH))
+    type = ST_LSR;
+  else if (mask == 0xFFFFFFFF)
+    type = ST_ROR;
+  else
+    return false;
+
+  const PPCAnalyst::CodeOp& next_op = m_code_buffer[next];
+  const OpInfo& next_info = m_op_info[next];
+  const UGeckoInstruction user = next_op.inst;
+  if (next_op.skip || next_info.merged || next_info.hooked || next_info.conditional ||
+      user.OPCD != 31 || user.Rc)
+  {
+    return false;
+  }
+  const u32 op = user.SUBOP10;
+  const bool is_sum = op == 266;                             // add
+  const bool is_difference = op == 40;                       // subf
+  const bool is_logic = op == 28 || op == 444 || op == 316;  // and, or, xor
+  if (!is_sum && !is_difference && !is_logic)
+    return false;
+  const u32 dest = is_logic ? user.RA : user.RD;
+  const u32 first = is_logic ? user.RS : user.RA;
+  const u32 shifted = inst.RA;
+  const u64 needed = next_info.live_after.regs | next_info.live_exit.regs;
+  if ((first == shifted) == (user.RB == shifted) || SteadyIndex(dest) >= 0 ||
+      SteadyIndex(shifted) >= 0 || (dest != shifted && (needed & LiveGuest(shifted)) != 0))
+  {
+    return false;
+  }
+  const u32 other = first == shifted ? user.RB : first;
+  if (IsConstant(other))
+    return false;
+
+  const Reg s = ReadGuest(inst.RS, R1);
+  m_op_info[next].merged = true;
+  // The shifted value itself is never seen.
+  FinishGuestInState(shifted);
+  BeginOp(next);
+  for (u32 k = 0; k < HOME_REGS.size(); ++k)
+  {
+    if (HOME_REGS[k] == s)
+      m_values_in_use |= 1U << k;
+  }
+
+  const Operand2 operand = Operand2::Reg(s, type, type == ST_LSL ? inst.SH : 32 - inst.SH);
+  if (is_sum)
+  {
+    const bool is_address = FindNeed(dest, m_op_index) == Need::Address;
+    FinishSum(dest, is_address, ReadLazyGuest(other, R0), operand, 0);
+    return true;
+  }
+  const Reg a = ReadGuest(other, R0);
+  const Reg d = DestGuest(dest, R0);
+  if (op == 28)
+    AND(d, a, operand);
+  else if (op == 444)
+    ORR(d, a, operand);
+  else if (op == 316)
+    EOR(d, a, operand);
+  else if (first == shifted)  // rB - rA
+    SUB(d, a, operand);
+  else
+    RSB(d, a, operand);
+  FinishGuest(dest, d);
+  return true;
+}
+
 // sraw and srawi: CA says that a negative number wasn't divided evenly.
 bool JitArm11::CompileShiftRightAlgebraic(UGeckoInstruction inst)
 {
@@ -934,6 +1103,13 @@ bool JitArm11::CompileShiftRightAlgebraic(UGeckoInstruction inst)
   const Reg s = ReadGuest(inst.RS, R0);
   if (inst.SUBOP10 == 792)
   {
+    if (!needs_carry && IsConstant(inst.RB))
+    {
+      const Reg d = DestGuest(inst.RA, R0);
+      ASR(d, s, std::min<u32>(ConstantValue(inst.RB) & 63, 31));
+      FinishResult(inst.RA, d, inst.Rc);
+      return true;
+    }
     const Reg b = ReadGuest(inst.RB, R1);
     const Reg d = DestGuest(inst.RA, R0);
     // Amounts of 32 and more leave only the sign, as on ARM.
@@ -1008,7 +1184,6 @@ bool JitArm11::CompileDivideByPowerOf2(UGeckoInstruction inst)
   ForgetBase(inst.RA);
   MarkWritten(inst.RA);
   m_regs.dirty &= ~LiveGuest(inst.RA);
-  ReleaseCacheReg(inst.RA);
   BeginOp(next);
   const Reg d = DestGuest(add.RD, R0);
   ASR(d, R0, inst.SH);

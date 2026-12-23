@@ -179,6 +179,7 @@ bool JitArm11::TestAccessExits()
   }
   JitArm11Memory::StartCatchingAborts(&JitArm11::FindAccessExit, this);
   const bool passed = RunAccessExitTest();
+  m_has_pairs = passed && RunPairTest();
   JitArm11Memory::StopCatchingAborts();
   JitArm11Memory::EndRiskyTest();
   m_access_exits.clear();
@@ -188,6 +189,7 @@ bool JitArm11::TestAccessExits()
 bool JitArm11::RunAccessExitTest()
 {
   static constexpr std::array<Reg, 10> TEST_REGS = {R4, R5, R6, R7, R8, R9, R10, R11, R12, LR};
+  constexpr Reg ADDRESS_REG = R7;
   struct alignas(8) Registers
   {
     std::array<u64, 16> d{};
@@ -209,11 +211,14 @@ bool JitArm11::RunAccessExitTest()
   {
     Load,
     Store,
+    MovingLoad,  // These two also change ADDRESS_REG, but not if they raise a data abort.
+    MovingStore,
     LoadDouble,
     StoreDouble,
   };
   // Returns whether the access led to its exit, and nothing else happened.
   const auto test = [&](Access access, u32 address) {
+    before.r[ADDRESS_REG - TEST_REGS.front()] = address;
     SetCodePtr(region, region + region_size);
     m_enter_code = GetCodePtr();
     PUSH(SAVED_REGS);
@@ -221,7 +226,6 @@ bool JitArm11::RunAccessExitTest()
     MOVI2R(R0, to_u32(&before));
     MOV(R1, Op(SP));
     STR(R1, R0, offsetof(Registers, sp));
-    MOVI2R(R1, address);
     for (u32 i = 0; i < before.d.size(); ++i)
       VLDR_D(i, R0, static_cast<s32>(offsetof(Registers, d) + i * sizeof(u64)));
     for (u32 i = 0; i < TEST_REGS.size(); ++i)
@@ -229,13 +233,17 @@ bool JitArm11::RunAccessExitTest()
     SETEND(true);
     m_access_exits = {{GetCodePtr(), nullptr}};
     if (access == Access::Load)
-      LDR(R6, R1);
+      LDR(R6, ADDRESS_REG);
     else if (access == Access::Store)
-      STR(R6, R1);
+      STR(R6, ADDRESS_REG);
+    else if (access == Access::MovingLoad)
+      LDR(R6, ADDRESS_REG, 4, Indexing::Pre);
+    else if (access == Access::MovingStore)
+      STR(R6, ADDRESS_REG, 4, Indexing::Post);
     else if (access == Access::LoadDouble)
-      VLDR_D(0, R1, 0);
+      VLDR_D(0, ADDRESS_REG, 0);
     else
-      VSTR_D(0, R1, 0);
+      VSTR_D(0, ADDRESS_REG, 0);
     NOP();
     const FixupBranch no_abort = B();
     m_access_exits.front().exit = GetCodePtr();
@@ -273,17 +281,19 @@ bool JitArm11::RunAccessExitTest()
   const u32 misaligned = to_u32(memory.data()) + 2;
   const u32 null_pointer = to_u32(ram) - 0x80000000 + 0x20;
   const u32 hardware_register = to_u32(ram) - 0x80000000 + 0xCC008000;
-  if (!JitArm11Memory::IsUnmapped(null_pointer, 4) ||
+  if (!JitArm11Memory::IsUnmapped(null_pointer, 8) ||
       !JitArm11Memory::IsUnmapped(hardware_register, 4))
   {
     WARN_LOG_FMT(DYNA_REC, "JitArm11: no room to test data aborts");
     return false;
   }
-  const std::array<std::pair<Access, u32>, 6> accesses = {{
+  const std::array<std::pair<Access, u32>, 8> accesses = {{
       {Access::Load, null_pointer},
       {Access::Store, null_pointer},
       {Access::Load, hardware_register},
       {Access::Store, hardware_register},
+      {Access::MovingLoad, null_pointer},
+      {Access::MovingStore, null_pointer},
       {Access::LoadDouble, misaligned},
       {Access::StoreDouble, misaligned},
   }};
@@ -303,4 +313,35 @@ bool JitArm11::RunAccessExitTest()
   NOTICE_LOG_FMT(DYNA_REC, "JitArm11: data aborts lead to the access exits (offset {})",
                  m_abort_pc_offset);
   return true;
+}
+
+bool JitArm11::RunPairTest()
+{
+  const auto to_u32 = [](const u32* address) {
+    return static_cast<u32>(reinterpret_cast<uintptr_t>(address));
+  };
+  alignas(8) const std::array<u32, 4> from = {1, 2, 3, 4};
+  alignas(8) std::array<u32, 4> to{};
+
+  SetCodePtr(region, region + region_size);
+  m_enter_code = GetCodePtr();
+  PUSH(SAVED_REGS);
+  MOVI2R(R0, to_u32(&from[1]));
+  MOVI2R(R1, to_u32(&to[1]));
+  SETEND(true);
+  m_access_exits = {{GetCodePtr(), nullptr}, {GetCodePtr() + sizeof(u32), nullptr}};
+  LDRD(R2, R0);
+  STRD(R2, R1);
+  for (AccessExit& access_exit : m_access_exits)
+    access_exit.exit = GetCodePtr();
+  SETEND(false);
+  POP(RESTORED_REGS);
+  EmitAccessExitTable(m_enter_code);
+  JitArm11Memory::FlushCode(m_enter_code, GetCodePtr());
+
+  EnterCode(nullptr);
+  if (to == std::array<u32, 4>{0, 2, 3, 0})
+    return true;
+  WARN_LOG_FMT(DYNA_REC, "JitArm11: LDRD and STRD need addresses that are a multiple of 8");
+  return false;
 }

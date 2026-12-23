@@ -129,36 +129,15 @@ JitArm11::Target JitArm11::GetAccessArea(u32 guest)
   return IsRamArea(m_info->target) ? m_info->target : Target::Anywhere;
 }
 
-bool JitArm11::EnsureAlignment(u32 guest, Address* address, bool trap)
-{
-  Facts facts = GetFacts(guest);
-  if (!facts.aligned && !IsConstant(guest) && NeedsAlignment(js.op->inst))
-  {
-    if (trap)
-    {
-      address->trap = true;
-    }
-    else
-    {
-      TST(address->reg, Operand2::Imm(3));
-      AddSpeculationExit(BranchToSlow(CC_NE), Speculation::Address, js.compilerPC);
-    }
-    facts.aligned = true;
-    SetFacts(guest, facts);
-  }
-  return facts.aligned;
-}
-
 // (rA|0) + offset
 JitArm11::Address JitArm11::GetAddress(u32 ra, s32 offset, bool update, bool may_trap)
 {
   Address address;
   address.offset = offset;
+  address.step = update ? offset : 0;
 
-  int base = -1;
-  bool trap = false;
-  const bool known = ra == 0 || IsConstant(ra);
-  if (known)
+  std::optional<HostPlace> place;
+  if (ra == 0 || IsConstant(ra))
   {
     address.kind = Address::Kind::Constant;
     address.value = (ra == 0 ? 0 : ConstantValue(ra)) + static_cast<u32>(offset);
@@ -167,44 +146,35 @@ JitArm11::Address JitArm11::GetAddress(u32 ra, s32 offset, bool update, bool may
       // Worth a register only for several accesses.
       const u32 host = HostAddress(ConstantValue(ra));
       if (host != 0 && HostAddress(address.value) == host + static_cast<u32>(offset))
-        base = UseBase(ra, Target::Anywhere, false);
+        place = TakePlace(ra, FindRamArea(ConstantValue(ra)));
     }
+    if (!place)
+      return address;
   }
   else if (const Target area = GetAccessArea(ra); IsRamArea(area))
   {
-    address.kind = Address::Kind::Base;
-    address.reg = R1;
-    trap = may_trap && CanTrap(area);
-    const bool aligned = m_base_regions[m_info->base_region].aligned;
-    base = FindBase(ra);
-    if (base < 0)
+    const Facts facts = GetFacts(ra);
+    const bool needs_alignment = (offset & 3) == 0 && NeedsAlignment(js.op->inst);
+    if (may_trap && CanTrap(area))
     {
-      base = UseBase(ra, area, trap);
-      if (base < 0)
-        EmitBaseLookup(R1, ra, area, aligned, js.compilerPC, trap);
+      address.trap = facts.area != area || (needs_alignment && !facts.aligned);
     }
-    else if (!trap && GetFacts(ra).area != area)
+    else
     {
-      EmitRamCheck(ReadGuest(ra, R0), area, aligned, js.compilerPC);
-      SetFacts(ra, {area, aligned || GetFacts(ra).aligned});
+      // (Once for all accesses that come next.)
+      const bool aligned =
+          needs_alignment || (facts.area != area && m_base_regions[m_info->base_region].aligned);
+      EmitFactsCheck(ra, area, aligned, js.compilerPC);
     }
-    if (const Facts facts = GetFacts(ra); facts.area != area)
-    {
-      address.trap = true;
-      SetFacts(ra, {area, facts.aligned});
-    }
+    place = TakePlace(ra, area);
+    if (!place)
+      place = HostPlace{.reg = R1, .offset = EmitBaseLookup(R1, ra, area)};
+    SetFacts(ra, {area, GetFacts(ra).aligned || needs_alignment});
   }
-  if (base >= 0)
-  {
-    address.kind = Address::Kind::Base;
-    address.reg = BASE_REGS[base];
-    address.writeback = update && (m_bases[base].pinned || NextBaseUse(ra) != NEVER);
-  }
-  if (address.kind == Address::Kind::Base)
-    address.aligned = (offset & 3) == 0 && EnsureAlignment(ra, &address, trap);
 
-  if (address.kind == Address::Kind::General)
+  if (!place)
   {
+    // (address.kind is General.)
     address.reg = ReadGuest(ra, R0);
     if (update)
     {
@@ -214,6 +184,24 @@ JitArm11::Address JitArm11::GetAddress(u32 ra, s32 offset, bool update, bool may
       address.reg = d;
       address.offset = 0;
     }
+    return address;
+  }
+
+  if (place->home >= 0)
+    m_cache_locked |= 1U << place->home;
+  address.kind = Address::Kind::Base;
+  address.reg = place->reg;
+  address.offset = offset + static_cast<s32>(place->offset);
+  address.home = place->home;
+  address.home_offset = place->offset;
+  address.aligned = (offset & 3) == 0 && GetFacts(ra).aligned;
+  // In a loop, the register has to get to where the next round starts in any case.
+  if (address.home >= 0)
+  {
+    const s32 distance = GetDistanceToNextRound(ra, address.home);
+    address.moves = update ? !m_is_lazy || IsLoopHome(ra, address.home) :
+                             distance != 0 && address.offset == distance;
+    address.moves_after = address.offset == 0 ? distance : 0;
   }
   return address;
 }
@@ -222,18 +210,8 @@ void JitArm11::FinishUpdate(u32 ra, const Address& address)
 {
   if (address.kind == Address::Kind::General)
     return;
-  if (IsConstant(ra))
-  {
-    FinishConstant(ra, address.value, address.writeback);
-    return;
-  }
-  const u32 offset = static_cast<u32>(address.offset);
-  const Facts facts = MoveFacts(GetFacts(ra), offset);
-  const Reg a = ReadGuest(ra, R0);
-  const Reg d = DestGuest(ra, R0);
-  ADDI2R(d, a, offset, R3);
-  FinishGuest(ra, d, address.writeback);
-  SetFacts(ra, facts);
+  const u32 step = static_cast<u32>(address.step);
+  CopyGuest(ra, ra, step, MoveBaseWithGuest(ra, ra, step));
 }
 
 JitArm11::Address JitArm11::GetGuestAddress(u32 ra, u32 rb)
@@ -267,31 +245,53 @@ JitArm11::Address JitArm11::GetTrappingIndexedAddress(u32 ra, u32 rb)
   address.aligned = NeedsAlignment(js.op->inst) || (GetFacts(ra).aligned && GetFacts(rb).aligned);
 
   // The host address for one of them, plus the other one.
-  const auto has_base = [this, area](u32 guest) {
-    const int base = FindBase(guest);
-    return base >= 0 && m_bases[base].area == area;
-  };
   u32 guest = rb;
   u32 index = ra;
-  if (has_base(ra) || (IsConstant(rb) && !has_base(rb)))
+  if (FindPlace(ra, area) || (IsConstant(rb) && !FindPlace(rb, area)))
     std::swap(guest, index);
-  const bool is_host = has_base(guest);
-  const Reg reg = is_host ? BASE_REGS[FindBase(guest)] : ReadGuest(guest, R1);
-  const u32 distance = is_host ? 0 : GetRamArea(area).host_offset;
+  if (m_is_lazy && m_info->base_uses > 1 && !IsConstant(index) && !FindPlace(guest, area))
+  {
+    // More accesses go through one of them.
+    if (m_info->goes_through_rb != (guest == rb))
+      std::swap(guest, index);
+    if (NeedsOnlyAddress(m_op_index, guest))
+    {
+      if (const auto place = TakePlace(guest, area); place && place->home >= 0)
+        m_cache_locked |= 1U << place->home;
+    }
+  }
   if (IsConstant(index) && (m_regs.loaded & LiveGuest(index)) == 0 && NextRead(index) == NEVER)
   {
+    const u32 value = ConstantValue(index);
+    const auto place = FindPlace(guest, area);
     address.reg = R1;
-    ADDI2R(R1, reg, distance + ConstantValue(index), R3);
+    if (place)
+      ADDI2R(R1, place->reg, place->offset + value, R3);
+    else
+      ADDI2R(R1, ReadGuest(guest, R1), GetRamArea(area).host_offset + value, R3);
     return address;
   }
-  address.reg = reg;
-  if (!is_host)
+
+  // (This may change the register that the other one has its host address from.)
+  const Reg index_reg = ReadGuest(index, R0);
+  if (const auto place = FindPlace(guest, area))
+  {
+    if (place->offset != 0)
+    {
+      address.reg = R1;
+      address.offset = static_cast<s32>(place->offset);
+      ADD(R1, place->reg, Op(index_reg));
+      return address;
+    }
+    address.reg = place->reg;
+  }
+  else
   {
     address.reg = R1;
-    ADDI2R(R1, reg, distance, R3);
+    ADDI2R(R1, ReadGuest(guest, R1), GetRamArea(area).host_offset, R3);
   }
   address.indexed = true;
-  address.index = ReadGuest(index, R0);
+  address.index = index_reg;
   return address;
 }
 
@@ -359,22 +359,41 @@ Reg JitArm11::FoldOffset(Reg base, s32* offset, s32 limit, Reg scratch)
   return scratch;
 }
 
-// For an access through the base cache: moves the base register if the instruction does. Returns
-// whether the access should do that itself (pre-indexed).
-bool JitArm11::PrepareBaseAccess(Reg* base, s32* offset, u32 size, bool writeback)
+void JitArm11::LimitPlaceOffset(const Address& address, s32 limit, s32* offset)
 {
-  const s32 limit = OffsetLimit(size);
-  if (!writeback)
+  const s32 rest = *offset - static_cast<s32>(address.home_offset);
+  const bool is_fine = std::abs(*offset) <= limit && (!address.aligned || (*offset & 3) == 0);
+  if (is_fine || address.home < 0 || address.home_offset == 0 || std::abs(rest) > limit ||
+      ((m_values_in_use >> address.home) & 1) != 0)
   {
-    *base = FoldOffset(*base, offset, limit, R1);
-    return false;
+    return;
   }
-  if (*offset != 0 && std::abs(*offset) <= limit)
-    return true;
-  if (*offset != 0)
-    ADDI2R(*base, *base, static_cast<u32>(*offset), R1);
-  *offset = 0;
-  return false;
+  MoveHome(static_cast<u32>(address.home), address.home_offset);
+  *offset = rest;
+}
+
+// For an access to a host address: what to use for that. Returns whether the access should also
+// move the home register.
+Indexing JitArm11::PrepareBaseAccess(const Address& address, u32 size, Reg* base, s32* offset)
+{
+  *base = address.reg;
+  *offset = address.offset;
+  if (address.indexed)
+    return Indexing::Offset;
+  const s32 limit = OffsetLimit(size);
+  if (address.home >= 0 && ((m_values_in_use >> address.home) & 1) == 0)
+  {
+    if (address.moves && *offset != 0 && std::abs(*offset) <= limit)
+      return Indexing::Pre;
+    if (address.moves_after != 0)
+    {
+      *offset = address.moves_after;
+      return Indexing::Post;
+    }
+  }
+  LimitPlaceOffset(address, limit, offset);
+  *base = FoldOffset(*base, offset, limit, R1);
+  return Indexing::Offset;
 }
 
 // First part of an access to an address that isn't known to be in RAM: R1 = (host address) - (guest
@@ -437,24 +456,30 @@ void JitArm11::EmitLoad(const Address& address, u32 size, bool sign_extend, bool
 
   if (address.kind == Address::Kind::Base)
   {
-    Reg base = address.reg;
-    s32 offset = address.offset;
-    const bool moves = PrepareBaseAccess(&base, &offset, size, address.writeback);
+    Reg base;
+    s32 offset;
+    const Indexing indexing = PrepareBaseAccess(address, size, &base, &offset);
     BeginAccess(address);
     if (address.indexed)
       load(base, address.index);
-    else if (!moves)
+    else if (indexing == Indexing::Offset)
       load(base, offset);
     else if (size == 32)
-      LDR_Pre(dest, base, offset);
+      LDR(dest, base, offset, indexing);
     else if (size == 16 && sign_extend)
-      LDRSH_Pre(dest, base, offset);
+      LDRSH(dest, base, offset, indexing);
     else if (size == 16)
-      LDRH_Pre(dest, base, offset);
+      LDRH(dest, base, offset, indexing);
     else
-      LDRB_Pre(dest, base, offset);
+      LDRB(dest, base, offset, indexing);
+    if (indexing != Indexing::Offset)
+      OnHomeMoved(static_cast<u32>(address.home), static_cast<u32>(offset));
     if (dest != base && !address.indexed)
-      EmitPrefetch(base, moves ? 0 : offset);
+    {
+      EmitPrefetch(base, indexing == Indexing::Offset ? offset :
+                         indexing == Indexing::Post   ? -offset :
+                                                        0);
+    }
     finish();
     return;
   }
@@ -598,20 +623,22 @@ void JitArm11::EmitStore(const Address& address, u32 size, const StoreValue& val
   if (address.kind == Address::Kind::Base)
   {
     const Reg reg = EmitStoreOperand(value, size);
-    Reg base = address.reg;
-    s32 offset = address.offset;
-    const bool moves = PrepareBaseAccess(&base, &offset, size, address.writeback);
+    Reg base;
+    s32 offset;
+    const Indexing indexing = PrepareBaseAccess(address, size, &base, &offset);
     BeginAccess(address);
     if (address.indexed)
       store(reg, base, address.index);
-    else if (!moves)
+    else if (indexing == Indexing::Offset)
       store(reg, base, offset);
     else if (size == 32)
-      STR_Pre(reg, base, offset);
+      STR(reg, base, offset, indexing);
     else if (size == 16)
-      STRH_Pre(reg, base, offset);
+      STRH(reg, base, offset, indexing);
     else
-      STRB_Pre(reg, base, offset);
+      STRB(reg, base, offset, indexing);
+    if (indexing != Indexing::Offset)
+      OnHomeMoved(static_cast<u32>(address.home), static_cast<u32>(offset));
     m_stored_constant_end = value.is_known ? GetCodePtr() : nullptr;
     return;
   }
@@ -740,11 +767,11 @@ void JitArm11::EmitAppend(Reg pointer, const StoreValue& value, u32 size)
 {
   const Reg reg = EmitStoreOperand(value, size);
   if (size == 32)
-    STR_Post(reg, pointer, 4);
+    STR(reg, pointer, 4, Indexing::Post);
   else if (size == 16)
-    STRH_Post(reg, pointer, 2);
+    STRH(reg, pointer, 2, Indexing::Post);
   else
-    STRB_Post(reg, pointer, 1);
+    STRB(reg, pointer, 1, Indexing::Post);
 }
 
 // In the main path: sends what's in the buffer if there's a batch. Uses R0-R3.
@@ -869,6 +896,8 @@ bool JitArm11::CompileLoadStore(UGeckoInstruction inst)
   {
     return true;
   }
+  if (CompileLoadStorePair(inst))
+    return true;
 
   if (m_info->target == Target::GatherPipe && !IsConstant(inst.RA))
     EmitGatherPipeGuard(inst, js.compilerPC);
@@ -901,6 +930,141 @@ bool JitArm11::CompileLoadStore(UGeckoInstruction inst)
   return true;
 }
 
+int JitArm11::FindPair(UGeckoInstruction inst) const
+{
+  constexpr u32 MAX_DISTANCE = 8;
+  constexpr s32 WORD = sizeof(u32);
+  constexpr s32 MAX_ACCESS_SIZE = sizeof(u64);
+  const bool store = inst.OPCD == 36;
+  const u32 end = std::min(m_op_index + 1 + MAX_DISTANCE, code_block.m_num_instructions);
+  u64 read = 0;
+  u64 written = 0;
+  for (u32 i = m_op_index + 1; i < end; ++i)
+  {
+    const PPCAnalyst::CodeOp& op = m_code_buffer[i];
+    const OpInfo& info = m_op_info[i];
+    const UGeckoInstruction other = op.inst;
+    if (op.skip || info.merged || info.hooked || info.conditional || info.can_leave)
+      return -1;
+
+    const s32 distance = AccessOffset(other) - inst.SIMM_16;
+    if (other.OPCD == inst.OPCD && other.RA == inst.RA && std::abs(distance) == WORD &&
+        (static_cast<s32>(other.RD) - static_cast<s32>(inst.RD)) * WORD == distance)
+    {
+      const u64 bit = LiveGuest(other.RD);
+      return ((store ? written : read | written) & bit) == 0 ? static_cast<int>(i) : -1;
+    }
+
+    // Whatever comes before the other one mustn't change what that needs, nor need what it changes.
+    switch (op.opinfo->type)
+    {
+    case OpType::Integer:
+    case OpType::CR:
+    case OpType::SingleFP:
+    case OpType::DoubleFP:
+    case OpType::PS:
+      break;
+    case OpType::SPR:
+      if (const u32 spr = GetSPR(other); spr != SPR_LR && spr != SPR_CTR)
+        return -1;
+      break;
+    case OpType::Load:
+    case OpType::LoadFP:
+    case OpType::LoadPS:
+      if (!store)
+        break;
+      [[fallthrough]];
+    case OpType::Store:
+    case OpType::StoreFP:
+    case OpType::StorePS:
+      if (!IsBaseAccess(other) || other.RA != inst.RA ||
+          (distance > -WORD - MAX_ACCESS_SIZE && distance < 2 * WORD))
+      {
+        return -1;
+      }
+      break;
+    default:
+      return -1;
+    }
+    read |= info.effects.in.regs;
+    written |= info.effects.out.regs;
+    if ((written & LiveGuest(inst.RA)) != 0)
+      return -1;
+  }
+  return -1;
+}
+
+// When a function saves or restores a register that the block doesn't use otherwise, that's a load
+// and a store. LDRD and STRD do it for two registers at once.
+bool JitArm11::CompileLoadStorePair(UGeckoInstruction inst)
+{
+  constexpr s32 MAX_OFFSET = 0xFF;
+  const bool store = inst.OPCD == 36;  // stw, else lwz
+  if ((!store && inst.OPCD != 32) || !m_has_pairs || IsDebuggingEnabled() || IsConditional())
+    return false;
+  if (inst.RA == 0 || IsConstant(inst.RA) || (inst.SIMM_16 & 3) != 0 ||
+      !GetFacts(inst.RA).aligned || !IsRamArea(GetAccessArea(inst.RA)))
+  {
+    return false;
+  }
+  const int index = FindPair(inst);
+  if (index < 0)
+    return false;
+
+  const UGeckoInstruction other = m_code_buffer[index].inst;
+  const auto is_read_later = [](const OpInfo& info, u32 guest) {
+    const auto found = std::find(info.guests.begin(), info.guests.end(), guest);
+    return info.next_read[found - info.guests.begin()] != NEVER;
+  };
+  if (store)
+  {
+    // Both are in PowerPCState, and there's no use in having them in the cache.
+    const u64 guests = LiveGuest(inst.RS) | LiveGuest(other.RS);
+    if (((m_regs.loaded | m_regs.constant) & guests) != 0 ||
+        (is_read_later(*m_info, inst.RS) && is_read_later(m_op_info[index], other.RS)))
+    {
+      return false;
+    }
+  }
+  else
+  {
+    // Both are for whoever comes after this block.
+    const auto is_restored = [&](const OpInfo& info, u32 guest) {
+      return guest != inst.RA && SteadyIndex(guest) < 0 && !is_read_later(info, guest) &&
+             ((info.live_after | info.live_exit).regs & LiveGuest(guest)) != 0;
+    };
+    if (!is_restored(*m_info, inst.RD) || !is_restored(m_op_info[index], other.RD))
+      return false;
+  }
+
+  const Address address =
+      GetAddress(inst.RA, std::min<s32>(inst.SIMM_16, other.SIMM_16), false /* update */);
+  ASSERT(address.kind == Address::Kind::Base && address.aligned);
+  s32 offset = address.offset;
+  LimitPlaceOffset(address, MAX_OFFSET, &offset);
+  const Reg base = FoldOffset(address.reg, &offset, MAX_OFFSET, R1);
+  // Neighbors take turns with the registers where possible: then the scheduler can put the loads
+  // before the stores.
+  const u32 first = std::min(inst.RD, other.RD);
+  const Reg value = base != R1 && (first & 2) != 0 ? R0 : R2;
+  if (store)
+  {
+    LDRD(value, PPC_REG, GuestOffset(first));
+    BeginAccess(address);
+    STRD(value, base, offset);
+  }
+  else
+  {
+    BeginAccess(address);
+    LDRD(value, base, offset);
+    STRD(value, PPC_REG, GuestOffset(first));
+    FinishGuestInState(first);
+    FinishGuestInState(first + 1);
+  }
+  m_op_info[index].merged = true;
+  return true;
+}
+
 bool JitArm11::CompileLoadStoreMultiple(UGeckoInstruction inst)
 {
   // The interpreter raises an alignment exception for addresses that aren't aligned.
@@ -915,7 +1079,7 @@ bool JitArm11::CompileLoadStoreMultiple(UGeckoInstruction inst)
   const Address address = GetAddress(inst.RA, inst.SIMM_16, false, MAY_TRAP);
   Reg base = address.reg;
   s32 offset = address.offset;
-  if (std::abs(offset) + 128 > MAX_VFP_OFFSET)
+  if (std::abs(offset) + 128 > MAX_VFP_OFFSET || (offset & 3) != 0)
   {
     ADDI2R(R1, base, static_cast<u32>(offset), R3);
     base = R1;
@@ -1002,7 +1166,9 @@ bool JitArm11::CompileDcbz(UGeckoInstruction inst)
   case Address::Kind::Base:
     if (address.indexed)
       ADD(R1, address.reg, Op(address.index));
-    BIC(R1, address.indexed ? R1 : address.reg, Operand2::Imm(31));
+    else
+      ADDI2R(R1, address.reg, static_cast<u32>(address.offset));
+    BIC(R1, R1, Operand2::Imm(31));
     clear_line();
     return true;
 
@@ -1064,6 +1230,39 @@ bool JitArm11::CompileDcbf(UGeckoInstruction inst)
   TST(R1, Operand2::Imm(1));
   AddInterpreterFallback(BranchToSlow(CC_NE), inst);
   return true;
+}
+
+// What dcbf does with these lines: see CompileDcbf.
+void JitArm11::FlushLines(u32 address, u32 count)
+{
+  constexpr u32 MEM1_SIZE = JitArm11BlockCache::VALID_BLOCK_MEM1_SIZE;
+  constexpr u32 MEM2_SIZE = JitArm11BlockCache::VALID_BLOCK_MEM2_SIZE;
+  constexpr u32 LINES_PER_WORD = 32;
+
+  const u32* const lines_with_blocks =
+      HasUsualCodeAddresses() ? m_block_cache.GetBlockBitSet() : nullptr;
+  while (count > 0)
+  {
+    const u32 mem1_offset = address - MEM1_ADDRESS;
+    const u32 mem2_offset = address - MEM2_ADDRESS;
+    if (lines_with_blocks && (mem1_offset < MEM1_SIZE || mem2_offset < MEM2_SIZE))
+    {
+      const u32 line =
+          (mem1_offset < MEM1_SIZE ? mem1_offset : MEM1_SIZE + mem2_offset) / GUEST_LINE_SIZE;
+      const u32 bit = line % LINES_PER_WORD;
+      const u32 lines = std::min(count, LINES_PER_WORD - bit);
+      const u32 blocks = lines_with_blocks[line / LINES_PER_WORD] >> bit;
+      if ((blocks << (LINES_PER_WORD - lines)) == 0)
+      {
+        address += lines * GUEST_LINE_SIZE;
+        count -= lines;
+        continue;
+      }
+    }
+    m_block_cache.InvalidateICacheLine(address);
+    address += GUEST_LINE_SIZE;
+    --count;
+  }
 }
 
 // Whether the instruction BATs map the RAM's cached addresses as they do in every game. The JIT

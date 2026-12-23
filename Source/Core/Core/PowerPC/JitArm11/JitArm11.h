@@ -312,6 +312,7 @@ private:
   };
   static BlockHeader* GetHeader(u8* begin) { return reinterpret_cast<BlockHeader*>(begin); }
   static constexpr u32 CACHE_LINE_SIZE = 32;
+  static constexpr u32 GUEST_LINE_SIZE = 32;
 
   // A part of the code region that's filled from its start to its end, again and again: the oldest
   // blocks make room for new ones.
@@ -440,8 +441,10 @@ private:
     // Where a load or store goes.
     Target target = Target::Anywhere;
     bool loads_double = false;  // lfd: the value most likely isn't a single's
-    // Loads and stores from here on through the same (possibly moving) base register.
+    // Loads and stores from here on through the same (possibly moving) base register. For an
+    // indexed access, that's rA or rB, whichever has more of them.
     u16 base_uses = 0;
+    bool goes_through_rb = false;
     u16 base_region = 0;
     bool base_again = false;  // not the first access of its region
     bool merged = false;      // done together with the instruction before
@@ -471,6 +474,7 @@ private:
   void AnalyzeBlock(u32 next_pc);
   void AnalyzeCalls();
   void FindCompareBranch(u32 index);
+  bool IsWayBackUsual(const PPCAnalyst::CodeOp& op) const;
   void AnalyzeLoop(u32 next_pc);
   static u32 ExitAddress(const PPCAnalyst::CodeOp& op);
   void AnalyzeBases();
@@ -538,8 +542,12 @@ private:
 
   // --- The register cache (JitArm11_RegCache.cpp) ---
 
-  static constexpr std::array<Reg, 6> CACHE_REGS = {Arm11Gen::R6, Arm11Gen::R7,  Arm11Gen::R8,
-                                                    Arm11Gen::R9, Arm11Gen::R10, Arm11Gen::R11};
+  // Where the guest registers live: the first ones are the register cache, which C++ keeps. The
+  // others belong to the base cache.
+  static constexpr std::array<Reg, 8> HOME_REGS = {Arm11Gen::R6,  Arm11Gen::R7,  Arm11Gen::R8,
+                                                   Arm11Gen::R9,  Arm11Gen::R10, Arm11Gen::R11,
+                                                   Arm11Gen::R12, Arm11Gen::LR};
+  static constexpr u32 CACHE_SIZE = 6;
   // What a VFP register has of an FPR. The first single is in the high half, which is where VLDR
   // puts it when it loads a pair in big-endian mode.
   enum class FPForm : u8
@@ -566,9 +574,12 @@ private:
   // main path (far code) works with a copy of the state at the branch.
   struct RegState
   {
-    std::array<s8, GUEST_COUNT> host;      // index into CACHE_REGS, or -1
+    // The current value is that of a home register (this is its index, or -1) plus an offset. So
+    // copies, and what's only a bit further on, can share one.
+    std::array<s8, GUEST_COUNT> host;
+    std::array<u32, GUEST_COUNT> offset{};
     std::array<u32, GUEST_COUNT> value{};  // for constants
-    u64 loaded = 0;                        // the host register holds the current value
+    u64 loaded = 0;                        // those that have a home register
     u64 constant = 0;                      // the value is known: value[guest]
     u64 dirty = 0;                         // PowerPCState doesn't have the current value yet
     // GPRs that are known to have an address in MEM1 or MEM2, and those with a multiple of 4.
@@ -614,22 +625,55 @@ private:
     const LiveSet needed = m_info->effects.in | m_info->live_after | m_info->live_exit;
     return !(needed & set).IsEmpty();
   }
-  int AllocateCacheReg(u32 guest);
-  void ReleaseCacheReg(u32 guest);
-  void LockCacheRegs() { m_cache_locked = (1U << CACHE_REGS.size()) - 1; }  // no more allocations
+  // How far away the next read of the guest register is, if that's what NextRead says. In a loop,
+  // what comes after the usual end of a round is further away than the next round.
+  u16 GetDistance(u32 guest, u16 next_read) const;
+  // How little a home register would be missed: more than any distance if it's free.
+  u32 GetHomeRank(u32 index) const;
+  bool IsLastUse(u32 index, u32 result) const;
+  bool CanChangeHome(u32 index) const;
+  // The index of a home register for the guest register, which doesn't have it yet, or -1. For the
+  // result of an instruction, that may be one of its operands' registers.
+  int AllocateHome(u32 guest) { return AllocateHome(guest, NextRead(guest)); }
+  int AllocateHome(u32 guest, u16 next_use, bool is_result = false, bool is_address = false);
+  void AttachGuest(u32 guest, u32 index, u32 offset);  // the value is there now
+  void DetachGuest(u32 guest);
+  void DetachGuests(u64 guests);
+  void EvictGuests(u32 index);  // all that this home register has go back to PowerPCState
+  // Loads two GPRs at once, if both are read soon and there's room. The registers of r6-r11 that
+  // LDRD and STRD take together are for GPRs that are next to each other, where possible.
+  bool LoadGuestPair(u32 guest);
+  void LockCacheRegs() { m_cache_locked = (1U << HOME_REGS.size()) - 1; }  // no more allocations
   bool IsConstant(u32 guest) const { return (m_regs.constant & LiveGuest(guest)) != 0; }
   u32 ConstantValue(u32 guest) const { return m_regs.value[guest]; }
   // The guest register's value as an operand: an immediate if it's a suitable constant.
   Arm11Gen::Operand2 ReadOperand(u32 guest, Reg scratch);
-  Reg ReadGuest(u32 guest, Reg scratch);        // a register holding the guest register
-  Reg ReadGuestOnce(u32 guest, Reg scratch);    // doesn't take a cache register for it
-  Reg ReadGuestOrZero(u32 guest, Reg scratch);  // rA|0
+  Reg ReadGuest(u32 guest, Reg scratch);      // a register holding the guest register
+  Reg ReadGuestOnce(u32 guest, Reg scratch);  // doesn't take a cache register for it
+  // Gets the value itself, without an offset, into a register of the cache. Returns false if it
+  // isn't worth one, or there's none, and has done nothing then.
+  bool CacheGuest(u32 guest);
   // For far code: from the given state, which stays as it is.
   Reg ReadStateGuest(const RegState& regs, u32 guest, Reg scratch);
-  void CopyGuestToGuest(u32 dest, u32 source);
+  // The home register that has the value but for the offset. If it's in none, it's loaded: into the
+  // scratch register if it isn't worth one.
+  struct LazyValue
+  {
+    Reg reg;
+    u32 offset;
+  };
+  LazyValue ReadLazyGuest(u32 guest, Reg scratch);
+  // Whether a guest register may be this far from its home register's value.
+  bool IsLazyOffset(u32 offset) const;
+  // Adds to a home register. What it has stays the same.
+  void MoveHome(u32 index, u32 amount);
+  void OnHomeMoved(u32 index, u32 amount);
+  // dest = source + offset, most of the time without any code.
+  void CopyGuest(u32 dest, u32 source, u32 offset = 0, bool keep_base = false);
   // Where to compute a new value of the guest register, and what to do once it's there. A slow
   // path must be branched to before the first FinishGuest of an instruction.
   Reg DestGuest(u32 guest, Reg scratch);
+  void PrepareDest(u32 guest, bool is_address = false);
   void FinishGuest(u32 guest, Reg reg, bool keep_base = false);
   void FinishGuestInState(u32 guest);  // PowerPCState has the new value already
   void FinishConstant(u32 guest, u32 value, bool keep_base = false);
@@ -782,45 +826,87 @@ private:
     s8 guest = -1;
     bool pinned = false;             // kept for the whole loop
     Target area = Target::Anywhere;  // where it's right; an access through it finds out if it is
+    u32 offset = 0;                  // the guest register's host address is so much further on
   };
   // In place of a guest register: the base register has the gather pipe's write pointer.
   static constexpr s8 GATHER_PIPE_BASE = GUEST_COUNT;
-  static constexpr std::array<Reg, 2> BASE_REGS = {Arm11Gen::R12, Arm11Gen::LR};
+  static constexpr std::array<Reg, 2> BASE_REGS = {HOME_REGS[CACHE_SIZE],
+                                                   HOME_REGS[CACHE_SIZE + 1]};
   static constexpr u32 BASE_REG_MASK = (1U << 12) | (1U << 14);
   static bool IsBaseAccess(UGeckoInstruction inst);     // rA plus a constant
   static bool IsIndexedAccess(UGeckoInstruction inst);  // (rA|0) + rB
   static bool IsBaseStore(UGeckoInstruction inst);
+  static bool ReadsBaseValue(UGeckoInstruction inst);
   static bool ReadsOnlyAddress(UGeckoInstruction inst);
+  static bool IsIndexedUpdate(UGeckoInstruction inst);
+  static bool IsIndexedIntegerStore(UGeckoInstruction inst);
+  static bool IsCopyOrSum(UGeckoInstruction inst);
   static bool IsBaseUpdate(UGeckoInstruction inst, u32 guest);
   static s32 BaseUpdateOffset(UGeckoInstruction inst);
   // Whether a load or store is much better, or only possible, with an address that's a multiple of
   // 4: those of floating point values, which the VFP can do itself then, and of many registers.
   bool NeedsAlignment(UGeckoInstruction inst) const;
+  bool NeedsOnlyAddress(u32 index, u32 guest) const;
   int FindBase(u32 guest) const;
-  u16 NextBaseUse(u32 guest) const;
+  u16 NextBaseUse(u32 guest) const { return NextBaseUse(LiveGuest(guest)); }
+  u16 NextBaseUse(u64 guests) const;  // the first one of any of these
+  u16 NextGatherPipeUse() const;
+  u16 NextUseOfBaseReg(u32 index, bool only_addresses) const;
+  // What the block needs what the guest register has after the instruction at index for: only for
+  // the addresses of loads and stores, or for something else.
+  enum class Need : u8
+  {
+    Nothing,
+    Address,
+    Value,
+  };
+  Need FindNeed(u32 guest, u32 index, u32 depth = 1) const;
+  bool IsNeededAtEnd(u32 guest) const;
+  bool IsBaseRegFree(u32 index) const
+  {
+    return m_bases[index].guest < 0 && m_guests_in[CACHE_SIZE + index] == 0;
+  }
   int AllocateBase(u32 guest);
-  void ReleaseBase(int index);
-  // The index of a base register with the host address for the guest register, which is in that
-  // part of the RAM. -1 if it isn't worth one. trap: see EmitBaseLookup.
-  int UseBase(u32 guest, Target area, bool trap);
+  void ReleaseBase(u32 index);
+  // A home register that has a guest register's host address, but for an offset.
+  struct HostPlace
+  {
+    Reg reg = Arm11Gen::R1;
+    u32 offset = 0;
+    int home = -1;  // the home register's index
+  };
+  // Not only the base cache may have it: a value that's the host address but for an offset is as
+  // good.
+  static constexpr u32 MAX_PLACE_OFFSET = 0xFFF;
+  static bool IsPlaceOffset(u32 offset)
+  {
+    return offset + MAX_PLACE_OFFSET <= 2 * MAX_PLACE_OFFSET;
+  }
+  static bool IsHostForm(u32 offset) { return !IsPlaceOffset(offset); }  // of a value
+  std::optional<HostPlace> FindPlace(u32 guest, Target area) const;
+  // For the current instruction, which goes through the guest register: gets the host address into
+  // a home register, if it's worth one.
+  std::optional<HostPlace> TakePlace(u32 guest, Target area);
   // Goes on only if the address is in that part of the RAM and (if aligned) a multiple of 4, by
   // leaving the block otherwise. access_pc: the access this is for. Changes R1.
   void EmitRamCheck(Reg address, Target area, bool aligned, u32 access_pc);
   // host = the host address, right after such a check or without one.
   void EmitCheckedHostAddress(Reg host, Reg address, Target area);
   void EmitHostAddress(Reg host, Reg address, Target area);
-  // host = the host address for the guest register's value. Checks what isn't known yet, unless
-  // that's left to the access (trap). Changes R0 and R1.
-  void EmitBaseLookup(Reg host, u32 guest, Target area, bool aligned, u32 access_pc, bool trap);
+  // host = the host address for the guest register's value, but for the returned offset. Changes
+  // R0.
+  u32 EmitBaseLookup(Reg host, u32 guest, Target area);
+  // Makes sure of what isn't known yet about a guest register, if accesses can't find that out.
+  void EmitFactsCheck(u32 guest, Target area, bool aligned, u32 access_pc);
   // Goes on only if the guest register makes the access go to the gather pipe, as it did before:
   // its value is known then.
   void EmitGatherPipeGuard(UGeckoInstruction inst, u32 access_pc);
-  void MoveBase(int index, s32 offset);
-  void ForgetBase(u32 guest);
+  void ForgetBase(u32 guest);  // before it gets another value
   // These two come before the call or whatever else is the reason for them.
   void ForgetUnusedBases();
   void ForgetBases();
-  bool HaveBases() const { return m_bases[0].guest >= 0 || m_bases[1].guest >= 0; }
+  // Whether r12 or lr, which calls don't keep, have something (the pipe's write pointer aside).
+  bool HaveBases(bool except_pipe) const;
 
   // --- Speculation ---
 
@@ -842,6 +928,8 @@ private:
   // code to find out.
   bool TestAccessExits();
   bool RunAccessExitTest();
+  // Whether LDRD and STRD take addresses that are only a multiple of 4.
+  bool RunPairTest();
   // Whether the other addresses that programs use don't lead to any memory of the app's, at the
   // distance of this part of the RAM.
   static bool HasOnlyItsOwnMemory(Target target, const RamArea& area);
@@ -872,11 +960,23 @@ private:
     const bool m_active;
   };
 
-  // --- Loops ---
+  // --- Loops (JitArm11_Loops.cpp) ---
 
+  // Which of the GPRs that come into a loop's rounds are only needed for the addresses of loads
+  // and stores (a bit mask), and in which part of the RAM those are.
+  struct LoopNeeds
+  {
+    u32 pointers = 0;
+    std::array<Target, 32> areas{};
+  };
+  LoopNeeds FindLoopNeeds() const;
   void EmitLoopEntry();
   void EmitLoopEntryFPRs();
+  bool CompileCacheLoop();
+  static u32 RunCacheLoop(JitArm11* jit, u32 guest, u32 cycles, bool is_flush);
+  void FlushLines(u32 address, u32 count);
   void EmitLoopBack(u32 cycles, const LiveSet& live);
+  void EmitLoopBackMoves();
   bool CanLoopBackFPRs(const LiveSet& live);
   void EmitLoopBackFPRs(const LiveSet& live);
 
@@ -936,9 +1036,7 @@ private:
   void ScheduleMainPath(const JitBlock& b);
 
   // The slow path runs the whole instruction again in the interpreter, then goes on after it.
-  // moved_base: a base register the main path moved (by base_offset) after the branch.
-  void AddInterpreterFallback(const SlowBranch& slow, UGeckoInstruction inst, int moved_base = -1,
-                              s32 base_offset = 0);
+  void AddInterpreterFallback(const SlowBranch& slow, UGeckoInstruction inst);
   void BeginCall(const KeptRegs& kept);
   void EndCall(const KeptRegs& kept);
   // The place in the main path where far code comes back to: no peephole optimization across it.
@@ -953,10 +1051,15 @@ private:
   void CompileConditional(const PPCAnalyst::CodeOp& op);
   bool IsConditional() const { return GetCondition() != Arm11Gen::CC_AL; }
   bool CompileInteger(UGeckoInstruction inst);
+  bool CompileAdd(UGeckoInstruction inst);
+  void FinishSum(u32 rd, bool is_address, const LazyValue& a, const Arm11Gen::Operand2& b,
+                 u32 b_offset);
+  bool CompileShiftedOperand(UGeckoInstruction inst);
   bool CompileRotate(UGeckoInstruction inst);
   bool FoldInteger(UGeckoInstruction inst);  // when the result is known
   bool CompileCompare(UGeckoInstruction inst);
   bool CompileLoadStore(UGeckoInstruction inst);
+  bool CompileLoadStorePair(UGeckoInstruction inst);      // two lwz, two stw
   bool CompileLoadStoreMultiple(UGeckoInstruction inst);  // lmw, stmw
   bool CompileDcbz(UGeckoInstruction inst);
   bool CompileDcbf(UGeckoInstruction inst);
@@ -1017,10 +1120,14 @@ private:
     Kind kind = Kind::General;
     Reg reg = Arm11Gen::R0;
     s32 offset = 0;
-    bool writeback = false;  // Base: reg moves by offset
-    bool aligned = false;    // Base: the address is a multiple of 4 ...
-    bool trap = false;       // ... or in RAM only if the access raises no data abort
-    bool indexed = false;    // Base: the host address is reg + index; offset is 0
+    s32 step = 0;          // what an update form adds to rA
+    int home = -1;         // Base: the index of the home register that reg is, or -1
+    u32 home_offset = 0;   // Base: the part of the offset that comes from there
+    bool moves = false;    // Base: it's best if the access moves that register, by its offset ...
+    s32 moves_after = 0;   // ... or by this much after an access without one
+    bool aligned = false;  // Base: the address is a multiple of 4 ...
+    bool trap = false;     // ... or in RAM only if the access raises no data abort
+    bool indexed = false;  // Base: the host address is reg + index + offset
     Reg index = Arm11Gen::R0;
     u32 value = 0;
   };
@@ -1037,9 +1144,9 @@ private:
   Address GetIndexedAddress(u32 ra, u32 rb, bool update);
   Address GetTrappingIndexedAddress(u32 ra, u32 rb);
   Address GetGuestAddress(u32 ra, u32 rb);  // (rA|0) + rB, and never as a host address
-  // For an address that's the guest register's value plus a multiple of 4, if the current
-  // instruction needs that to be one, too. Returns whether it is.
-  bool EnsureAlignment(u32 guest, Address* address, bool trap);
+  // Whether each round of the current loop begins with the guest register's host address there.
+  bool IsLoopHome(u32 guest, int home) const;
+  s32 GetDistanceToNextRound(u32 guest, int home) const;
   // Comes right before the first instruction that accesses the RAM.
   void BeginAccess(const Address& address)
   {
@@ -1048,7 +1155,9 @@ private:
   }
   bool CanUseFastMemory() const;
   bool HasUsualCodeAddresses() const;
-  bool PrepareBaseAccess(Reg* base, s32* offset, u32 size, bool writeback);
+  Arm11Gen::Indexing PrepareBaseAccess(const Address& address, u32 size, Reg* base, s32* offset);
+  // Brings an offset that got too big, but wouldn't be without the home register's, into range.
+  void LimitPlaceOffset(const Address& address, s32 limit, s32* offset);
   Reg FoldOffset(Reg base, s32* offset, s32 limit, Reg scratch);
   Reg EmitPageLookup(Reg reg, s32 offset);
   void EmitPrefetch(Reg base, s32 offset);
@@ -1070,6 +1179,10 @@ private:
   void EmitStore(const Address& address, u32 size, const StoreValue& value);
   void EmitWriteCall(const StoreValue& value, u32 size, const KeptRegs& kept,
                      std::optional<u32> pc = {});
+
+  // For an lwz or stw: the index of a later one that may just as well be done now, and does the
+  // same for the guest register and the word next to this one's. -1 if there's none.
+  int FindPair(UGeckoInstruction inst) const;
 
   // The effective address that all programs use for the write gather pipe.
   static constexpr u32 GATHER_PIPE_ADDRESS = 0xCC008000;
@@ -1223,7 +1336,10 @@ private:
   Arm11Gen::Scheduler m_scheduler{PPC_REG};
   std::vector<u32> m_fixed_instructions;  // for the scheduler
   bool m_catches_aborts = false;
-  bool m_may_trap = false;  // for the current block
+  bool m_has_pairs = false;  // LDRD and STRD can be used for any two words
+  bool m_may_trap = false;   // for the current block
+  // For the current block: guest registers may be some way from their home registers' values.
+  bool m_is_lazy = false;
   // How far behind the instruction that raised a data abort the system says that it happened.
   u32 m_abort_pc_offset = 0;
 
@@ -1234,7 +1350,6 @@ private:
     Target target = Target::Anywhere;
     bool is_guess = true;
     bool aligned = false;  // some need a multiple of 4: those of the VFP, lmw and stmw
-    u16 uses = 0;
   };
   std::vector<BaseRegion> m_base_regions;
   LiveSet m_live_at_end;  // still needed after the block's last instruction
@@ -1259,8 +1374,17 @@ private:
   std::vector<AddressRange> m_looked_at;
 
   RegState m_regs;
-  std::array<s8, CACHE_REGS.size()> m_cache_guest{};  // the guest in each cache register, or -1
-  u32 m_cache_locked = 0;                             // cache registers this instruction uses
+  std::array<u64, HOME_REGS.size()> m_guests_in{};  // the guests that each home register has
+  u32 m_cache_locked = 0;                           // cache registers this instruction uses
+  u32 m_values_in_use = 0;  // home registers whose values the instruction still needs as they are
+  // The register for the new value of a guest register that's being computed: an index, or -1. The
+  // guest register only gets it with FinishGuest.
+  struct PreparedDest
+  {
+    s8 guest = -1;
+    s8 index = -1;
+  };
+  PreparedDest m_dest;
   NextReads m_next_read;
   NextReads m_first_read;    // m_next_read at the start of the block
   u32 m_steady_written = 0;  // which of STEADY_GUESTS still have to be checked
@@ -1300,6 +1424,7 @@ private:
   // Loops to the start of the block.
   static constexpr u32 NO_LOOP = 0xFFFFFFFF;
   u32 m_loop_end = NO_LOOP;     // index of the last instruction before a way back
+  u32 m_round_end = NO_LOOP;    // the same for the first usual one: most rounds end there
   bool m_loops_at_end = false;  // the block's end is its start
   bool m_in_loop = false;
   const u8* m_loop_entry = nullptr;

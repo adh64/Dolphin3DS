@@ -270,6 +270,7 @@ bool JitArm11::Init()
   m_full_region = code_region;
   m_full_region_size = size;
   UseRegion(code_region, size);
+  m_has_pairs = false;
   m_catches_aborts = !m_is_compatible && TestAccessExits();
   UseRegion(code_region, size);
   GenerateAsmRoutines();
@@ -833,7 +834,10 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
   ReserveEntry();
   b->normalEntry = b->checked_entry = GetWritableCodePtr();
   InitRegCache();
-  EmitLoopEntry();
+  if (CompileCacheLoop())
+    m_block_ended = true;
+  else
+    EmitLoopEntry();
 
   auto& cpu = m_system.GetCPU();
   auto& breakpoints = m_system.GetPowerPC().GetBreakPoints();
@@ -1221,8 +1225,21 @@ void JitArm11::EmitIndirectCallExit(const RegState& regs, u32 return_address, u3
 
 void JitArm11::EmitReturnExit(const RegState& regs, u32 cycles, const LiveSet& live)
 {
-  const Reg address = ReadStateGuest(regs, GUEST_LR, R0);
-  EmitExitStores(regs, live);
+  Reg address = ReadStateGuest(regs, GUEST_LR, R0);
+  if (((BASE_REG_MASK >> address) & 1) != 0)
+  {
+    MOV(R0, Op(address));
+    address = R0;
+  }
+  // From here on, r12 and lr are for something else.
+  LiveSet stored = live;
+  for (u64 rest = regs.loaded & regs.dirty; rest != 0; rest &= rest - 1)
+  {
+    const u32 guest = static_cast<u32>(std::countr_zero(rest));
+    if (regs.host[guest] >= static_cast<int>(CACHE_SIZE))
+      stored.regs |= LiveGuest(guest);
+  }
+  EmitExitStores(regs, stored);
   EmitSubtractCycles(cycles);
   POP((1U << 2) | LR_BIT);
   Reg tag = address;
@@ -1237,9 +1254,9 @@ void JitArm11::EmitReturnExit(const RegState& regs, u32 cycles, const LiveSet& l
   // (The CPU's return stack is only for returns without a condition.)
   const FixupBranch elsewhere = B(CC_NE);
   BX(LR);
-  AddFarCode(elsewhere, [this, address, regs, live] {
+  AddFarCode(elsewhere, [this, address, regs, stored] {
     // Or somewhere else, where nobody knows what's needed.
-    EmitStores(regs, LIVE_ALL & ~live);
+    EmitStores(regs, LIVE_ALL & ~stored);
     if (address != R0)
       MOV(R0, Op(address));
     BL(m_dispatch_return);
@@ -1685,16 +1702,12 @@ void JitArm11::EmitFarCode()
   m_far_code.clear();
 }
 
-void JitArm11::AddInterpreterFallback(const SlowBranch& slow, UGeckoInstruction inst,
-                                      int moved_base, s32 base_offset)
+void JitArm11::AddInterpreterFallback(const SlowBranch& slow, UGeckoInstruction inst)
 {
   const u8* const done = MarkReturnPoint();
-  AddFarCode(slow.branch, [this, before = slow.regs, after = m_regs, inst, moved_base, base_offset,
-                           info = js.op->opinfo, changed = m_info->effects.out.regs,
-                           kept = GetKeptRegs(), done] {
+  AddFarCode(slow.branch, [this, before = slow.regs, after = m_regs, inst, info = js.op->opinfo,
+                           changed = m_info->effects.out.regs, kept = GetKeptRegs(), done] {
     EmitStores(before, {LIVE_ALL_REGS, 0});
-    if (moved_base >= 0)
-      MoveBase(moved_base, base_offset);
     BeginCall(kept);
     EmitInterpreterCall(inst, info);
     EndCall(kept);

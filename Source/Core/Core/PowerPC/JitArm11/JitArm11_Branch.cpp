@@ -52,8 +52,11 @@ constexpr Cond FloatCondition(u32 bit, s8 or_bit)
 // jumps in behind it. The flags then only say whether that's zero or negative.
 bool JitArm11::SetFlagsWithLastResult(u32 guest)
 {
-  const u64 bit = LiveGuest(guest);
-  if (m_return_point == GetCodePtr() || (m_regs.loaded & bit) == 0)
+  if ((m_regs.loaded & LiveGuest(guest)) == 0)
+    return false;
+  // (This may be what computes it.)
+  const Reg reg = ReadGuest(guest, R0);
+  if (m_return_point == GetCodePtr())
     return false;
   u8* const location = GetWritableCodePtr() - sizeof(u32);
   u32 instruction;
@@ -61,7 +64,7 @@ bool JitArm11::SetFlagsWithLastResult(u32 guest)
   // A data processing instruction: not a load or store, a multiply, a compare or CLZ.
   if ((instruction >> 28) != CC_AL || (instruction & 0x0C000000) != 0 ||
       (instruction & 0x02000090) == 0x90 || (instruction & 0x01800000) == 0x01000000 ||
-      ((instruction >> 12) & 15) != CACHE_REGS[m_regs.host[guest]])
+      ((instruction >> 12) & 15) != static_cast<u32>(reg))
   {
     return false;
   }
@@ -685,7 +688,7 @@ bool JitArm11::CompileSystemRegister(UGeckoInstruction inst)
     if (m_info->restores_return_address)
       FinishConstant(GUEST_LR, m_followed_calls[m_info->call].return_address);
     else
-      CopyGuestToGuest(read ? inst.RD : guest, read ? guest : inst.RD);
+      CopyGuest(read ? inst.RD : guest, read ? guest : inst.RD);
     return true;
   }
   if (spr > 1023 || SPROffset(spr) >= 4096)
