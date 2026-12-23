@@ -20,3 +20,8 @@ extern std::array<u8, TEST_FIFO_SIZE + GPFifo::GATHER_PIPE_EXTRA_SIZE> g_test_fi
 
 // Called when the game's commands so far should have reached the GPU.
 extern void (*g_flush_gpu)();
+
+// There's no real clock in the test, so that it comes to the same results each time: how many ticks
+// a second of the game has, and how long the 3DS is supposed to take for each of them.
+extern u32 g_ticks_per_second;
+extern double g_us_per_tick;

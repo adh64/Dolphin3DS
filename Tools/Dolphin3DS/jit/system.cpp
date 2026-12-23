@@ -15,6 +15,7 @@
 #include "Common/CTR/CpuProfile.h"
 #include "Common/FPURoundMode.h"
 #include "Common/HookableEvent.h"
+#include "Common/Timer.h"
 #include "Core/AchievementManager.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
@@ -162,6 +163,30 @@ Common::EventHook AddOnStateChangedCallback(StateChangedCallbackFunc)
 }
 }  // namespace Core
 
+// --- Time ---
+
+u32 g_ticks_per_second = 729'000'000;
+double g_us_per_tick = 1e6 / g_ticks_per_second;
+
+namespace Common
+{
+u64 Timer::NowUs()
+{
+  const u64 ticks = Core::System::GetInstance().GetCoreTiming().GetTicks();
+  return static_cast<u64>(static_cast<double>(ticks) * g_us_per_tick);
+}
+u64 Timer::NowMs()
+{
+  return NowUs() / 1000;
+}
+SteadyAwakeClock::time_point SteadyAwakeClock::now()
+{
+  return time_point{std::chrono::microseconds{Timer::NowUs()}};
+}
+PrecisionTimer::PrecisionTimer() = default;
+PrecisionTimer::~PrecisionTimer() = default;
+}  // namespace Common
+
 // The time base and decrementer aren't part of the comparison: simple versions.
 namespace SystemTimers
 {
@@ -171,7 +196,7 @@ SystemTimersManager::SystemTimersManager(Core::System& system) : m_system(system
 SystemTimersManager::~SystemTimersManager() = default;
 u32 SystemTimersManager::GetTicksPerSecond() const
 {
-  return 729000000;
+  return g_ticks_per_second;
 }
 void SystemTimersManager::DecrementerSet()
 {
@@ -234,19 +259,21 @@ u32 GetHookByAddress(u32 a)
   auto it = g_test_hooks.find(a);
   return it == g_test_hooks.end() ? 0 : a;
 }
-static HookFunction FindFunction(std::string_view name)
+// (The only hook with a name in the test is DrawCode::FRAME_END_HOOK.)
+void Patch(Core::System& system, u32 address, std::string_view)
 {
-  return name == DrawCode::SKIP_HOOK ? DrawCode::OnSkipHook : DrawCode::OnFrameEndHook;
-}
-void Patch(Core::System&, u32 address, std::string_view name)
-{
-  g_test_hooks[address] = FindFunction(name);
+  g_test_hooks[address] = DrawCode::OnFrameEndHook;
   g_test_hook_types[address] = HookType::Start;
+  system.GetJitInterface().InvalidateICacheLine(address);
 }
-u32 UnPatch(Core::System&, std::string_view name)
+u32 UnPatch(Core::System& system, std::string_view)
 {
-  return u32(std::erase_if(g_test_hooks,
-                           [&](const auto& hook) { return hook.second == FindFunction(name); }));
+  return u32(std::erase_if(g_test_hooks, [&](const auto& hook) {
+    if (hook.second != DrawCode::OnFrameEndHook)
+      return false;
+    system.GetJitInterface().InvalidateICacheLine(hook.first);
+    return true;
+  }));
 }
 }  // namespace HLE
 

@@ -4,15 +4,19 @@
 // (Part of harness.cpp.) What can be left out while nobody sees a frame, see
 // Source/Core/Core/PowerPC/DrawCode.
 //
-// guest/frames.c is a small game. It runs in the interpreter, in the JIT, and in the JIT with
-// frames that are skipped. It has to come to the same results each time, and all frames that are
-// shown have to look the same. The names of its functions say which of them should be skipped.
+// guest/frames.c and guest/scenes.c are small games. They run in the interpreter, in the JIT, and
+// in the JIT with frames that are skipped. They have to come to the same results each time, and all
+// frames that are shown have to look the same. The names of their functions say which of them
+// should be skipped.
 
 using CallPath = DrawCode::CallRecord::Path;
 using CallUse = DrawCode::CallRecord::Use;
+using CallSite = DrawCode::CallRecord::CallSite;
 
 struct Frame
 {
+  size_t start = 0;  // among all commands, in bytes
+  u32 scene = 0;
   // The game has left out some of its drawing code.
   bool is_skipped = false;
   // For each draw: a checksum of its vertices, and another one with all settings too.
@@ -65,7 +69,7 @@ static GraphicsCommands ReadCommands(const std::vector<u8>& data, CPState& state
         // Games send all matrices again for each frame.
         settings.erase(settings.begin(), settings.lower_bound(0x10000));
         result.frames.push_back(std::move(frame));
-        frame = {.is_skipped = std::exchange(skips_next, false)};
+        frame = {.start = i + size, .is_skipped = std::exchange(skips_next, false)};
       }
       else if (reg == BPMEM_NEXT_FRAME)
         skips_next = value == u32(FrameSkip::NextFrame::Skip);
@@ -73,6 +77,8 @@ static GraphicsCommands ReadCommands(const std::vector<u8>& data, CPState& state
         result.signals.push_back(value);
       else if (reg == 0x70)
         is_random = value != 0;
+      else if (reg == 0x71)
+        frame.scene = value;
       else
         settings[0x10000 + reg] = value;
     }
@@ -142,9 +148,21 @@ static std::map<u32, std::string> ReadFunctionNames(const char* path)
 }
 
 // What LogRecord() has written, after draw-code.py or the test have got it out of the log.
-static bool ReadRecord(const std::vector<u8>& data, std::vector<CallPath>* paths,
-                       std::vector<CallUse>* uses)
+struct Record
 {
+  std::vector<CallPath> paths;
+  std::vector<CallUse> uses;
+  // (Older versions haven't written these.)
+  std::vector<CallSite> call_sites;
+
+  DrawCode::DrawFunctions FindFunctions() const
+  {
+    return {paths, uses, [](u32) { return false; }};
+  }
+};
+static std::optional<Record> ReadRecord(const std::vector<u8>& data)
+{
+  Record record;
   size_t position = 0;
   const auto number = [&] {
     u32 value = 0;
@@ -163,7 +181,7 @@ static bool ReadRecord(const std::vector<u8>& data, std::vector<CallPath>* paths
   };
   const u32 num_paths = number(), num_uses = number();
   if (num_paths == 0 || num_paths > 0x10000 || num_uses > 0x10000)
-    return false;
+    return std::nullopt;
   CallPath path;
   for (u32 i = 0; i < num_paths; ++i)
   {
@@ -178,9 +196,9 @@ static bool ReadRecord(const std::vector<u8>& data, std::vector<CallPath>* paths
     if (path.side_effect != DrawCode::CallRecord::SideEffect::None)
       path.side_effect_pc = difference(path.function / 4) * 4;
     if (path.parent >= std::max(i, 1u))
-      return false;
-    path.depth = path.parent == 0 ? 0 : (*paths)[path.parent].depth + 1;
-    paths->push_back(path);
+      return std::nullopt;
+    path.depth = path.parent == 0 ? 0 : record.paths[path.parent].depth + 1;
+    record.paths.push_back(path);
   }
   CallUse use;
   for (u32 i = 0; i < num_uses; ++i)
@@ -191,31 +209,49 @@ static bool ReadRecord(const std::vector<u8>& data, std::vector<CallPath>* paths
     use.kind = static_cast<DrawCode::CallRecord::UseKind>(number());
     use.word = difference(use.word);
     if (std::max({use.from, use.to, use.also}) >= num_paths)
-      return false;
-    use.reader_pc = difference((*paths)[use.to].function / 4) * 4;
-    uses->push_back(use);
+      return std::nullopt;
+    use.reader_pc = difference(record.paths[use.to].function / 4) * 4;
+    record.uses.push_back(use);
   }
-  return position == data.size();
+  if (position < data.size())
+  {
+    CallSite site;
+    for (u32 count = number(); count != 0 && position < data.size(); --count)
+    {
+      site.return_address = difference(site.return_address / 4) * 4;
+      site.path = difference(site.path);
+      site.through_pointer = number() != 0;
+      if (site.path >= num_paths)
+        return std::nullopt;
+      record.call_sites.push_back(site);
+    }
+  }
+  if (position != data.size())
+    return std::nullopt;
+  return record;
 }
 
-static std::string g_log;
 class TextListener final : public Common::Log::LogListener
 {
 public:
-  void Log(Common::Log::LogLevel, const char* text) override { g_log += text; }
+  void Log(Common::Log::LogLevel, const char* text) override
+  {
+    if (g_log)
+      *g_log += text;
+  }
 };
 
-// The bytes that LogRecord() has compressed and written to the log.
-static std::vector<u8> FindRecord()
+// The bytes that LogRecord() has compressed and written to this part of the log.
+static std::vector<u8> FindRecord(std::string_view log)
 {
   std::vector<u8> data;
   static constexpr std::string_view MARK = "Drawing code, data: ";
-  for (size_t i = 0; (i = g_log.find(MARK, i)) != std::string::npos;)
+  for (size_t i = 0; (i = log.find(MARK, i)) != std::string_view::npos;)
   {
     u32 bits = 0, num_bits = 0;
-    for (i += MARK.size(); i < g_log.size(); ++i)
+    for (i += MARK.size(); i < log.size(); ++i)
     {
-      const char c = g_log[i];
+      const char c = log[i];
       const int digit = c >= 'A' && c <= 'Z' ? c - 'A' :
                         c >= 'a' && c <= 'z' ? c - 'a' + 26 :
                         c >= '0' && c <= '9' ? c - '0' + 52 :
@@ -264,19 +300,18 @@ static std::string AddNames(const std::string& text, const std::map<u32, std::st
   return result;
 }
 
-// Whether the right functions are skipped, and only those.
-static std::string CheckFunctions(const std::map<u32, std::string>& names)
+// Whether it has found the right functions, and only those. Adds all that it has seen.
+static std::string CheckRecord(std::string_view log, const std::map<u32, std::string>& names,
+                               std::set<u32>* seen)
 {
-  std::vector<CallPath> paths;
-  std::vector<CallUse> uses;
-  if (!ReadRecord(FindRecord(), &paths, &uses))
+  const std::optional<Record> record = ReadRecord(FindRecord(log));
+  if (!record)
     return "  can't read the record from the log\n";
-  const std::string description = DrawCode::DrawFunctions(paths, uses).Describe(0);
+  const std::string description = record->FindFunctions().Describe(0);
   if (getenv("SHOW"))
     printf("%s\n", AddNames(description, names).c_str());
 
   std::string errors;
-  std::set<u32> seen;
   for (size_t i = 0; i < description.size();)
   {
     const size_t end = std::min(description.find('\n', i + 1), description.size());
@@ -294,10 +329,25 @@ static std::string CheckFunctions(const std::map<u32, std::string>& names)
     const auto name = names.find(address);
     if (name == names.end())
       continue;
-    seen.insert(address);
+    seen->insert(address);
     const bool is_skipped = !strcmp(kind, "skipped") || !strcmp(kind, "part");
     if (is_skipped ? name->second.starts_with("Keep") : name->second.starts_with("Draw"))
       errors += "  wrong:" + AddNames(line, names) + "\n";
+  }
+  return errors;
+}
+
+// The same for each time that it has learned something.
+static std::string CheckFunctions(const std::string& log, const std::map<u32, std::string>& names)
+{
+  std::string errors;
+  std::set<u32> seen;
+  static constexpr std::string_view MARK = "Boost: learning";
+  for (size_t i = log.find(MARK); i != std::string::npos;)
+  {
+    const size_t next = log.find(MARK, i + 1);
+    errors += CheckRecord(std::string_view(log).substr(i, next - i), names, &seen);
+    i = next;
   }
   for (const auto& [address, name] : names)
   {
@@ -310,28 +360,136 @@ static std::string CheckFunctions(const std::map<u32, std::string>& names)
   return errors;
 }
 
+// In each scene, few draws may be left in frames that are skipped, at the latest after the time
+// that it takes to learn something again. Adds the numbers to the text.
+static std::string CheckScenes(const std::vector<Frame>& frames, const std::vector<Frame>& right,
+                               bool learns, std::string* text)
+{
+  static constexpr double MAX_PERCENT = 25;
+  static constexpr u32 LAST_FRAMES = 8;
+  std::string errors;
+  for (size_t end = frames.size(); end != 0;)
+  {
+    const u32 scene = frames[end - 1].scene;
+    u32 count = 0;
+    double percent = 0, last_percent = 0;
+    for (; end != 0 && frames[end - 1].scene == scene; --end)
+    {
+      if (!frames[end - 1].is_skipped)
+        continue;
+      ++count;
+      percent += frames[end - 1].draws.size() * 100.0 / right[end - 1].draws.size();
+      if (count <= LAST_FRAMES)
+        last_percent = percent / count;
+    }
+    if (count != 0)
+      percent /= count;
+    char part[64];
+    snprintf(part, sizeof part, " %u/%.0f%%", count, percent);
+    text->insert(0, part);
+    if (count < LAST_FRAMES)
+      errors += "only " + std::to_string(count) + " frames are skipped in scene ";
+    else if ((learns ? last_percent : percent) > MAX_PERCENT)
+      errors += "too much is still drawn in scene ";
+    else
+      continue;
+    errors += std::to_string(scene) + "; ";
+  }
+  return errors;
+}
+
+// When to switch it on or off, in ticks, and where the game was in its commands then.
+struct Switch
+{
+  u64 ticks;
+  size_t position = 0;
+};
+static std::vector<Switch> g_switches;
+static size_t g_num_switched = 0;
+
+static size_t CountCommandBytes()
+{
+  return g_gather.size() + (g_ppc->gather_pipe_ptr - g_ppc->gather_pipe_base_ptr);
+}
+
+static void SwitchIfNeeded()
+{
+  if (g_num_switched == g_switches.size() ||
+      g_system->GetCoreTiming().GetTicks() < g_switches[g_num_switched].ticks)
+  {
+    return;
+  }
+  g_switches[g_num_switched++].position = CountCommandBytes();
+  DrawCode::Skipper::Toggle();
+}
+
+// If it was on at the start, and has been switched off and on: no frame may be skipped while it's
+// off.
+static std::string CheckSwitches(const std::vector<Frame>& frames)
+{
+  std::string errors;
+  u32 num_frames = 0;
+  for (size_t i = 0; i < g_num_switched; i += 2)
+  {
+    const size_t end = i + 1 < g_num_switched ? g_switches[i + 1].position : SIZE_MAX;
+    // The next frame may have been decided already.
+    bool is_first = true;
+    for (const Frame& frame : frames)
+    {
+      if (frame.start <= g_switches[i].position || frame.start >= end ||
+          std::exchange(is_first, false))
+      {
+        continue;
+      }
+      ++num_frames;
+      if (frame.is_skipped)
+        errors += "frame " + std::to_string(&frame - frames.data()) + " is skipped; ";
+    }
+  }
+  if (num_frames == 0)
+    errors += "there are no frames while it's off";
+  return errors;
+}
+
 static bool RunFrames(const char* path)
 {
   enum Mode
   {
     INTERPRETER,
     JIT,
-    SKIPPING,
+    // After a few frames, it finds out what can be skipped.
+    LEARNING,
+    // It has done so before, and starts with what it knew at the end.
+    KNOWING,
+    // The same, but it's switched off and on again a few times.
+    SWITCHING,
+    // It was off at the end of that.
+    OFF,
     NUM_MODES,
   };
+  static constexpr const char* MODE_NAMES[NUM_MODES] = {"interpreter", "JIT",       "learning",
+                                                        "knowing",     "switching", "off"};
   struct Result
   {
     std::string text;
     GraphicsCommands commands;
     u64 ticks = 0;
+    // For each scene, how many frames are skipped, and how much is still drawn in them.
+    std::string skipped;
   };
   std::array<Result, NUM_MODES> results;
   const std::map<u32, std::string> names = ReadFunctionNames(path);
-  std::string errors;
-  g_log.clear();
+  const std::string folder = File::CreateTempDir();
+  std::string errors, log;
+  g_log = &log;
   for (int mode = 0; mode < NUM_MODES; ++mode)
   {
+    const auto add_error = [&](const std::string& error) {
+      errors += std::string("  ") + MODE_NAMES[mode] + ": " + error + "\n";
+    };
     HLE::g_test_hooks.clear();
+    DrawCode::Skipper::SetFile(mode >= LEARNING ? folder + "/knowledge" : "");
+    HarnessAccess::ResetSkipper(*g_jit);
     g_jit->ClearCache();
     memset(g_ram, 0, RAM_SIZE);
     InitGuest(0x0000A032);
@@ -340,101 +498,122 @@ static bool RunFrames(const char* path)
     g_ppc->npc = g_ppc->pc;
     g_gather.clear();
     g_ppc->gpr[1] = 0x81700000;
-    // After a few frames, unless LEARN=n says how many ticks to wait.
+    g_num_switched = 0;
+    g_switches.clear();
     const u64 start = g_system->GetCoreTiming().GetTicks();
-    const char* const learn = getenv("LEARN");
-    g_learn_at = mode != SKIPPING ? 0 :
-                 learn            ? start + strtoul(learn, nullptr, 0) :
-                                    start + results[JIT].ticks / 6;
+    if (mode == LEARNING)
+    {
+      // After a few frames, unless LEARN=n says how many ticks to wait.
+      const char* const learn = getenv("LEARN");
+      g_switches = {{start + (learn ? strtoul(learn, nullptr, 0) : results[JIT].ticks / 6)}};
+    }
+    else if (mode == SWITCHING)
+    {
+      // (It takes at least as long as with everything skipped.)
+      constexpr u32 NUM_SWITCHES = 5;
+      for (u32 i = 1; i <= NUM_SWITCHES; ++i)
+        g_switches.push_back({start + results[KNOWING].ticks * i / (NUM_SWITCHES + 1)});
+    }
 
     Result& result = results[mode];
     result.ticks = RunCore(mode != INTERPRETER);
     if (g_timeout)
-      errors += "  timeout\n";
+      add_error("timeout");
     result.text.assign((const char*)g_ram + 0x3000, ReadGuest32(0x80002FFC));
     std::vector<u8> data = g_gather;
     data.insert(data.end(), (u8*)g_ppc->gather_pipe_base_ptr, (u8*)g_ppc->gather_pipe_ptr);
     CPState state;
     result.commands = ReadCommands(data, state);
     if (result.commands.error)
-      errors += std::string("  ") + result.commands.error + "\n";
-    if (result.text != results[0].text)
-      errors += "  another result: " + result.text;
-    if (result.commands.signals != results[0].commands.signals)
-      errors += "  the GPU's signals differ\n";
-  }
-
-  u32 num_skipped = 0;
-  u64 num_draws = 0, num_all_draws = 0;
-  const std::vector<Frame>& right = results[0].commands.frames;
-  for (int mode = JIT; mode < NUM_MODES; ++mode)
-  {
-    const std::vector<Frame>& frames = results[mode].commands.frames;
-    if (frames.size() != right.size() || right.empty())
+      add_error(result.commands.error);
+    if (mode == INTERPRETER)
     {
-      errors += "  " + std::to_string(frames.size()) + " frames instead of " +
-                std::to_string(right.size()) + "\n";
+      // From now on, a frame takes a third of a second.
+      g_us_per_tick = result.commands.frames.size() * 1e6 / 3 / result.ticks;
+      continue;
+    }
+
+    const Result& right = results[INTERPRETER];
+    if (result.text != right.text)
+      add_error("the result is " + result.text);
+    if (result.commands.signals != right.commands.signals)
+      add_error("the GPU's signals differ");
+    const std::vector<Frame>& frames = result.commands.frames;
+    const std::vector<Frame>& right_frames = right.commands.frames;
+    if (frames.size() != right_frames.size() || right_frames.empty())
+    {
+      add_error(std::to_string(frames.size()) + " frames instead of " +
+                std::to_string(right_frames.size()));
       continue;
     }
     for (size_t i = 0; i < frames.size(); ++i)
     {
       // Something may be missing in skipped frames, but nothing may be different.
+      const Frame& frame = frames[i];
+      const std::vector<std::pair<u64, u64>>& right_draws = right_frames[i].draws;
       size_t position = 0;
-      bool is_right = frames[i].is_skipped || frames[i].draws.size() == right[i].draws.size();
-      for (const auto& draw : frames[i].draws)
+      bool is_right = frame.is_skipped || frame.draws.size() == right_draws.size();
+      for (const auto& draw : frame.draws)
       {
-        while (frames[i].is_skipped && position < right[i].draws.size() &&
-               right[i].draws[position].first != draw.first)
+        while (frame.is_skipped && position < right_draws.size() &&
+               right_draws[position].first != draw.first)
         {
           ++position;
         }
-        is_right &= position < right[i].draws.size() &&
-                    (frames[i].is_skipped || right[i].draws[position] == draw);
+        is_right &=
+            position < right_draws.size() && (frame.is_skipped || right_draws[position] == draw);
         ++position;
       }
       if (!is_right)
       {
-        errors += "  frame " + std::to_string(i) + " is wrong, mode " + std::to_string(mode) +
-                  ", " + std::to_string(frames[i].draws.size()) + " draws, right would be " +
-                  std::to_string(right[i].draws.size()) + "\n";
-      }
-      if (frames[i].is_skipped)
-      {
-        ++num_skipped;
-        num_draws += frames[i].draws.size();
-        num_all_draws += right[i].draws.size();
+        add_error("frame " + std::to_string(i) + " is wrong, " +
+                  std::to_string(frame.draws.size()) + " draws, right would be " +
+                  std::to_string(right_draws.size()));
       }
     }
+    if (mode < LEARNING)
+      continue;
+    const bool is_on = mode == LEARNING || mode == KNOWING;
+    if (DrawCode::Skipper::GetState() != (is_on ? DrawCode::State::On : DrawCode::State::Off))
+      add_error(is_on ? "nothing is skipped" : "it isn't off");
+    if (std::ranges::any_of(frames, &Frame::is_skipped) != (mode != OFF))
+      add_error(mode == OFF ? "frames are skipped" : "no frames are skipped");
+    if (mode == SWITCHING)
+    {
+      if (const std::string error = CheckSwitches(frames); !error.empty())
+        add_error(error);
+    }
+    if (!is_on)
+      continue;
+    if (const std::string error =
+            CheckScenes(frames, right_frames, mode == LEARNING, &result.skipped);
+        !error.empty())
+    {
+      add_error(error);
+    }
   }
-  if (DrawCode::Skipper::GetState() != DrawCode::State::Skipping)
-    errors += "  nothing is skipped\n";
-  else if (num_skipped < 10)
-    errors += "  too few frames are skipped\n";
-  errors += CheckFunctions(names);
+  g_log = nullptr;
+  g_switches.clear();
+  DrawCode::Skipper::SetFile("");
+  File::DeleteDirRecursively(folder);
+  errors += CheckFunctions(log, names);
 
   const size_t name_start = std::string_view(path).rfind('/') + 1;
-  printf("%-28s %s %zu frames, %u skipped, with %.0f%% of their draws; %.1f%% of the code can be "
-         "skipped, ticks %llu/%llu/%llu\n",
-         path + name_start, errors.empty() ? "ok  " : "FAIL", right.size(), num_skipped,
-         num_draws * 100.0 / std::max<u64>(num_all_draws, 1), DrawCode::Skipper::GetPercent(),
-         (unsigned long long)results[0].ticks, (unsigned long long)results[1].ticks,
-         (unsigned long long)results[2].ticks);
+  printf("%-28s %s %zu frames, ticks %llu/%llu", path + name_start,
+         errors.empty() ? "ok  " : "FAIL", results[0].commands.frames.size(),
+         (unsigned long long)results[INTERPRETER].ticks, (unsigned long long)results[JIT].ticks);
+  printf(", skipped/with what's left:%s,%s\n", results[LEARNING].skipped.c_str(),
+         results[KNOWING].skipped.c_str());
   if (const char* const file = getenv("LOG"))
-  {
-    if (FILE* const f = fopen(file, "w"))
-    {
-      fwrite(g_log.data(), 1, g_log.size(), f);
-      fclose(f);
-    }
-  }
+    File::WriteStringToFile(file, log);
   if (!errors.empty())
   {
     // The log without the data.
-    for (size_t i = 0; i < g_log.size();)
+    for (size_t i = 0; i < log.size();)
     {
-      const size_t end = std::min(g_log.find('\n', i), g_log.size() - 1) + 1;
-      if (const std::string line = g_log.substr(i, end - i);
-          line.find("Drawing code, ") == std::string::npos)
+      const size_t end = std::min(log.find('\n', i), log.size() - 1) + 1;
+      if (const std::string line = log.substr(i, end - i);
+          line.find("Drawing code, ") == std::string::npos && !line.starts_with(' '))
       {
         errors += "  log: " + line;
       }
@@ -458,7 +637,10 @@ static int FramesMain(int argc, char** argv)
   Config::SetCurrent(Config::Info<LogLevel>{{Config::System::Logger, "Options", "Verbosity"}, {}},
                      LogLevel::LWARNING);
 
+  // A frame can be as long as a retrace or a few of them.
+  g_ticks_per_second = 5'000'000;
   g_flush_gpu = [] { ReadCommands(g_gather, g_main_cp_state); };
+  g_on_poll = SwitchIfNeeded;
   FrameSkip::s_max_skip = 3;
   FrameSkip::s_max_picture_time_us = 1'000'000'000;
   if (g_irq_period == 0)
@@ -481,18 +663,21 @@ static int FunctionsMain(int argc, char** argv)
       data.push_back(u8(c));
     fclose(f);
   }
-  std::vector<CallPath> paths;
-  std::vector<CallUse> uses;
-  if (!ReadRecord(data, &paths, &uses))
+  const std::optional<Record> record = ReadRecord(data);
+  if (!record)
   {
     printf("can't read %s\n", argv[1]);
     return 1;
   }
-  const DrawCode::DrawFunctions functions(paths, uses);
-  printf("%zu paths, %zu uses, %.1f%% can be skipped:\n", paths.size(), uses.size(),
+  const DrawCode::DrawFunctions functions = record->FindFunctions();
+  printf("%zu paths, %zu uses, %zu places with calls, %.1f%% can be skipped:\n",
+         record->paths.size(), record->uses.size(), record->call_sites.size(),
          functions.GetPercent());
   for (const DrawCode::DrawFunctions::Function& function : functions.Get())
-    printf(" %08x %.2f%%\n", function.address, function.percent);
+  {
+    if (function.CanBeSkipped())
+      printf(" %08x %.2f%%\n", function.address, functions.GetPercent(function.address));
+  }
   printf("%s\n", functions.Describe(argc > 2 ? atof(argv[2]) : 0.3f).c_str());
   return 0;
 }

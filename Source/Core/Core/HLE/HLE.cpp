@@ -30,7 +30,7 @@ static std::map<u32, u32> s_hooked_addresses;
 
 // clang-format off
 #ifdef __3DS__
-constexpr size_t NUM_PATCHES = 25;
+constexpr size_t NUM_PATCHES = 24;
 #else
 constexpr size_t NUM_PATCHES = 23;
 #endif
@@ -69,8 +69,7 @@ constexpr std::array<Hook, NUM_PATCHES> os_patches{{
     {"AppLoaderReport",              HLE_OS::HLE_GeneralDebugPrint,         HookType::Start,   HookFlag::Fixed}, // apploader needs OSReport-like function
 
 #ifdef __3DS__
-    // Installed by DrawCode::Skipper. JitArm11 doesn't call the first one: it knows what to do.
-    {"DrawCodeSkip",                 DrawCode::OnSkipHook,                  HookType::Start,   HookFlag::Fixed},
+    // Installed by DrawCode::Skipper.
     {"DrawCodeFrameEnd",             DrawCode::OnFrameEndHook,              HookType::Start,   HookFlag::Fixed},
 #endif
 }};

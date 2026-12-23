@@ -6,9 +6,11 @@
 #include <string_view>
 #include <vector>
 
+#include <fmt/format.h>
 #include <mbedtls/base64.h>
 #include <zlib.h>
 
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Core/PowerPC/DrawCode/CallRecord.h"
@@ -40,8 +42,9 @@ void LogRecord(const CallRecord& record)
 {
   const std::vector<CallRecord::Path>& paths = record.GetPaths();
   const std::vector<CallRecord::Use>& uses = record.GetUses();
+  const std::vector<CallRecord::CallSite>& call_sites = record.GetCallSites();
   std::vector<u8> data;
-  data.reserve(paths.size() * 12 + uses.size() * 14);
+  data.reserve(paths.size() * 12 + uses.size() * 14 + call_sites.size() * 5);
   AddNumber(&data, static_cast<u32>(paths.size()));
   AddNumber(&data, static_cast<u32>(uses.size()));
   CallRecord::Path last_path;
@@ -69,6 +72,15 @@ void LogRecord(const CallRecord& record)
     AddDifference(&data, use.reader_pc / 4, paths[use.to].function / 4);
     last_use = use;
   }
+  AddNumber(&data, static_cast<u32>(call_sites.size()));
+  CallRecord::CallSite last_site;
+  for (const CallRecord::CallSite& site : call_sites)
+  {
+    AddDifference(&data, site.return_address / 4, last_site.return_address / 4);
+    AddDifference(&data, site.path, last_site.path);
+    AddNumber(&data, site.through_pointer);
+    last_site = site;
+  }
 
   constexpr int LEVEL = 3;
   uLongf size = compressBound(static_cast<uLong>(data.size()));
@@ -87,7 +99,9 @@ void LogRecord(const CallRecord& record)
     size_t length = 0;
     mbedtls_base64_encode(reinterpret_cast<u8*>(line.data()), line.size(), &length,
                           compressed.data() + i, std::min(BYTES_PER_LINE, compressed.size() - i));
-    NOTICE_LOG_FMT(POWERPC, "Drawing code, data: {}", std::string_view(line).substr(0, length));
+    Common::CTR::BackgroundLog::Write(
+        Common::Log::LogType::POWERPC,
+        fmt::format("Drawing code, data: {}", std::string_view(line).substr(0, length)));
   }
 }
 }  // namespace DrawCode

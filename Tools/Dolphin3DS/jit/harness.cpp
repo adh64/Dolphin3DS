@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "Common/CTR/BackgroundLog.h"
+#include "Common/FileUtil.h"
 #include "Common/GekkoDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Common/Logging/LogManager.h"
@@ -155,13 +156,13 @@ bool IsUnmapped(u32 address, u32 size)
 }
 }  // namespace JitArm11Memory
 
-// The JIT's report, which looks like those in a dolphin.log.
-static FILE* g_report;
+// Where the reports go that would be in the dolphin.log.
+static std::string* g_log;
 
 void Common::CTR::BackgroundLog::Write(Common::Log::LogType, std::string text)
 {
-  if (g_report)
-    fprintf(g_report, "%s\n", text.c_str());
+  if (g_log)
+    *g_log += text + "\n";
 }
 
 bool g_all_hot = !getenv("TIERS");
@@ -329,6 +330,14 @@ struct HarnessAccess
     return JitArm11::GetHeader((u8*)code - sizeof(JitArm11::BlockHeader))->block;
   }
   static JitArm11BlockCache& Blocks(JitArm11& j) { return j.m_block_cache; }
+  // What it knows about a program's drawing code is for this one only.
+  static void ResetSkipper(JitArm11& j)
+  {
+    std::destroy_at(&j.m_skipper);
+    std::construct_at(&j.m_skipper, j.m_system);
+    j.m_context.outer_draw_call = 0;
+    j.m_context.pointer_calls = nullptr;
+  }
   static void Prepare(JitArm11& j) { j.PrepareToRun(); }
   static void Step(JitArm11& j) { j.RunBlock(); }
   // The time base stands still.
@@ -624,7 +633,6 @@ static CPU::State* g_cpu_state;
 static u64 g_irq_period = 0;
 static u32 g_irq_jitter = 0;  // a seed: interrupts come at irregular times
 static u64 g_max_ticks = 0;
-static u64 g_learn_at = 0;  // when to find out what can be skipped (see frames.inc)
 static u64 g_irqs = 0;
 static bool g_timeout;
 static u32 g_poll_period = 5000;
@@ -691,11 +699,6 @@ static void PollEvent(Core::System& system, u64, s64)
     g_measured_since = system.GetCoreTiming().GetTicks();
     for (PcCost& c : g_pc_costs)
       c = {};
-  }
-  if (g_learn_at && system.GetCoreTiming().GetTicks() > g_learn_at)
-  {
-    g_learn_at = 0;
-    DrawCode::Skipper::Request();
   }
   // (If an interrupt is still to be taken, the next time.)
   if ((g_ppc->pc & 0x3FFFFFFF) == (END_PC & 0x3FFFFFFF) &&
@@ -1230,12 +1233,11 @@ int RunElf(const char* path, bool jit_only)
     printf("  %zu hot blocks\n", HarnessAccess::HotBlocks(*g_jit).size());
   if (const char* report = getenv("REPORT"))  // for HotMain
   {
-    g_report = fopen(report, "w");
-    if (g_report)
-    {
-      HarnessAccess::LogProfile(*g_jit);
-      fclose(std::exchange(g_report, nullptr));
-    }
+    std::string log;
+    g_log = &log;
+    HarnessAccess::LogProfile(*g_jit);
+    g_log = nullptr;
+    File::WriteStringToFile(report, log);
   }
   if (getenv("TOP") &&
       !g_pc_costs.empty())  // TOP=n PROFILE=1 HOTPC=1: where the time goes, by block

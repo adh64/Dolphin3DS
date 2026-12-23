@@ -108,7 +108,7 @@ sdmc:/3ds/Dolphin/
   Saves/      GC/ (memory cards) and Wii/ (the Wii's memory with its saves)
   Config/     settings, controller mappings, and GameSettings/ (settings for single games)
   Load/       for mods (nothing uses it yet)
-  Cache/      made again when needed, and Logs/dolphin.log
+  Cache/      made again when needed: Boost/ (what Boost knows about your games), Logs/dolphin.log
 ```
 
 </details>
@@ -117,15 +117,17 @@ sdmc:/3ds/Dolphin/
 
 When a game is too slow, Dolphin3DS doesn't show all of its frames. The game doesn't know that, and still
 prepares every one of them down to the last polygon, which can be a large part of its work. Boost saves
-that:
+that. To switch it on, **tap SELECT** while a game runs:
 
-1. In a scene that's slow, **tap SELECT**. The game stands still for some seconds, while Dolphin3DS
-   watches what each of its functions does.
+1. The game stands still for some seconds, while Dolphin3DS watches what each of its functions does.
 2. After that, the functions that only draw are left out in every frame that isn't shown. The bottom screen
-   says how much of the game's code that is.
+   says how much less work these frames are.
 
-If another part of the game is slow later on, tap SELECT there too: what Boost already knows, it keeps. It
-starts from scratch with the next start of the game, so if something goes wrong, just start it again.
+Each part of a game has drawing code of its own, so Boost watches again when it notices something new. That's
+why the game stands still a few more times at first. Boost remembers what it has learned about each game, and
+that it's on.
+
+If something goes wrong with it, tap SELECT again to switch it off.
 
 ## Controls
 
@@ -166,8 +168,8 @@ Dolphin3DS remembers what you choose with Y, R and L.
 
 | Problem | What to try |
 | --- | --- |
-| A game is too slow | Tap **SELECT** in a slow scene ([Boost](#boost)). |
-| Something is missing, or stops moving, after that | Start the game again, and leave Boost out. |
+| A game is too slow | Tap **SELECT** to switch [Boost](#boost) on. |
+| Something goes wrong with Boost | Tap **SELECT** again to switch it off. If the game doesn't get that far any more, delete the folder `sdmc:/3ds/Dolphin/Cache/Boost/`. |
 | A game crashes or behaves strangely | Press **Y** in the game list until it says `JIT (compat.)`. It's slower, but does without the JIT's riskier tricks. |
 | Something looks wrong | Press **R** until it says `3DS GPU (compat.)`. If it's still wrong, `software` shows whether the 3DS GPU is to blame, very slowly. |
 | A game hangs, or its picture flickers | Press **L** until it says `always, in step`. |

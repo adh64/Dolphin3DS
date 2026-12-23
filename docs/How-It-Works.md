@@ -34,8 +34,8 @@ While a game runs, the bottom screen has a panel at the top:
 * `Frame`: the game's draws in each drawn frame `>` how many the 3DS GPU got after merging them,
   the triangles, and the textures that had to be converted.
 * The game's graphics commands per second, and how often the CPU waited for video.
-* `Boost`: whether the game's drawing code is left out in the frames that aren't shown, and how much of
-  the game's code that is (see [Boost](#boost)).
+* `Boost`: whether the game's drawing code is left out in the frames that aren't shown, and how much less
+  work these frames are for the game because of that (see [Boost](#boost)).
 
 Dolphin's warnings and errors scroll underneath the panel, shortened to fit. The game's own debug
 output (`OSREPORT`) and the list of files it opens are left off the screen.
@@ -48,7 +48,8 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 | Lines | What they say |
 | --- | --- |
 | `Profile:` | After a minute, then every five minutes, and when you stop the game: the speed since the last of these reports, also of every five seconds, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, where its branches usually lead, and a tree of the functions that call each other with the share of the time that each of them takes |
-| `Drawing code:` | What Boost found each time you tapped SELECT: the functions that it leaves out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
+| `Boost:` | When and why Boost watched the game, and how much that has helped |
+| `Drawing code:` | What it found each time. For the first few times, there are also the functions that can be left out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
 | `Trace:` | What both of them did in the last few frames, with the time of each step |
 | `Picture:` | What was on the screen when you held SELECT to stop: what the game drew, in which order, and with which colours, lights, textures and blending |
 | `Approximate colours:` | Effects that the 3DS GPU can't do exactly |
@@ -368,28 +369,38 @@ commands for it. A game can't leave that out by itself, because it doesn't know 
 frame. So Dolphin3DS finds the functions that do this and nothing else, and skips them
 (`Source/Core/Core/PowerPC/DrawCode/`):
 
-1. **Watching.** After a tap on SELECT, the game runs in an interpreter of its own for three frames, which
-   takes some seconds. This one writes down who called whom, and for each register and each word of
-   memory, which call wrote it and which others read it later.
+1. **Watching.** The game runs in an interpreter of its own for three frames, which takes some seconds. This
+   one writes down who called whom and from where, and for each register and each byte of memory, which call
+   wrote it and which others read it later.
 2. **Finding the functions.** A function only draws if nothing that it (or anything it calls) writes is
    ever read by a part of the game that goes on running: it only leads to graphics commands, or to values
-   that the function itself overwrites the next time. Functions that write to other hardware, switch
-   threads, or wait for something never count, and neither do those that change what the graphics
-   commands after them mean (such as the vertex format), if one of those is still sent.
-3. **Skipping them.** The JIT compiles these functions with a check in front: in a frame that won't be
-   shown, they return right away. Whether the next frame will be shown is decided when the game sends the
-   last command of a frame, and the video core learns that from an additional command there.
+   that are overwritten the next time. Functions that write to other hardware, switch threads, or wait for
+   something never count, and neither do those that change what the graphics commands after them mean (such
+   as the vertex format), if one of those is still sent.
+3. **Leaving them out.** In a frame that won't be shown, the JIT's code goes past the calls of these
+   functions. That's only done for calls that have been watched, from the same place to the same function with
+   the same code, so everything that's new in the game runs. Whether the next frame will be shown is decided
+   when the game sends the last command of a frame, and the video core learns that from an additional command
+   there.
+4. **Unknown objects.** The function that draws a scene often calls the code of each object through a
+   pointer, and the next level has other objects. So in the frames that are shown, the JIT looks up each
+   of these calls. If one of them hasn't been watched yet, or isn't harmless, the functions that led to it run
+   again in all frames.
+5. **Watching again.** Boost measures how much less work the hidden frames are. If that gets worse, or if a lot
+   of new code has run in the meantime, it has another look, 15 seconds after the last one at the earliest.
+   Each time that this doesn't help, it waits twice as long before the next one.
 
-At least every fourth frame is drawn completely, and if there's time to spare, all of them are. The list isn't
-kept when the game stops.
+At least every fourth frame is drawn completely, and if there's time to spare, all of them are. What Boost knows
+about a game, and whether it's on, is kept in `Cache/Boost/`.
 
-What can go wrong: only what happened in those three frames is known. If a function does something else
+What can go wrong: only what happened while it was watching is known. If a function does something else
 later on (starting a sound when an animation ends, for example), then that happens a few frames later than
 it should, when the next frame is drawn. If the game starts to read from addresses that don't exist, Boost
 turns itself off.
 
-It's tested with a small game written for this: a program that checks itself, with a library like
-Nintendo's, functions that only draw, and functions that look as if they did.
+It's tested with two small games written for this. They check themselves, and have a library like
+Nintendo's, functions that only draw, and functions that look as if they did. One of them has several scenes
+with objects of their own.
 
 ## The 3DS GPU renderer
 

@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iterator>
+#include <optional>
+#include <string>
 #include <unordered_map>
-#include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -20,14 +23,17 @@ using Use = CallRecord::Use;
 using UseKind = CallRecord::UseKind;
 using SideEffect = CallRecord::SideEffect;
 
-DrawFunctions::DrawFunctions(const std::vector<Path>& paths, const std::vector<Use>& uses)
+DrawFunctions::DrawFunctions(const std::vector<Path>& paths, const std::vector<Use>& uses,
+                             const std::function<bool(u32 address)>& has_drawn)
     : m_paths(paths), m_uses(uses), m_states(m_paths.size())
 {
-  FindCandidates();
-  KeepWhatIsUsed();
+  FindFunctions(has_drawn);
+  FindCycles();
+  FollowUses();
+  FindSkippedPaths();
 }
 
-void DrawFunctions::FindCandidates()
+void DrawFunctions::FindFunctions(const std::function<bool(u32 address)>& has_drawn)
 {
   // Calls come after the ones that they are a part of.
   for (size_t i = m_paths.size() - 1; i != CallRecord::NO_PATH; --i)
@@ -36,8 +42,6 @@ void DrawFunctions::FindCandidates()
     PathState& state = m_states[i];
     state.instructions += path.instructions;
     state.has_side_effect |= path.side_effect > SideEffect::Interrupts;
-    state.only_draws = (path.flags & CallRecord::SENDS_COMMANDS) != 0 &&
-                       (path.flags & CallRecord::IS_OPEN) == 0 && !state.has_side_effect;
     m_instructions += path.instructions;
     if (path.parent != CallRecord::NO_PATH)
     {
@@ -52,59 +56,113 @@ void DrawFunctions::FindCandidates()
   {
     const Path& path = m_paths[i];
     PathState& state = m_states[i];
+    // (Some were only called before the first frame.)
+    if (state.instructions == 0)
+      continue;
     const auto [number, is_new] =
         numbers.try_emplace(path.function, static_cast<u16>(m_functions.size()));
     if (is_new)
-      m_functions.emplace_back().address = path.function;
-    state.function = number->second;
-    FunctionState& function = m_functions[state.function];
-    function.draws |= (path.flags & CallRecord::DRAWS) != 0;
-    if (state.has_side_effect || path.side_effect != SideEffect::None ||
-        (path.flags & (CallRecord::SENDS_WITHOUT_DRAW | CallRecord::IS_OPEN)) != 0 ||
-        path.function == 0)
     {
-      function.kept_for = KEPT_FOR_SIDE_EFFECT;
-      if (function.side_effect_path == CallRecord::NO_PATH)
-        function.side_effect_path = static_cast<u16>(i);
+      m_functions.push_back(
+          {.address = path.function, .draws = path.function != 0 && has_drawn(path.function)});
     }
+    state.function = number->second;
+    Function& function = m_functions[state.function];
+    function.calls += path.calls;
+    function.instructions += state.instructions;
+    function.draws |= (path.flags & CallRecord::DRAWS) != 0;
   }
-  for (FunctionState& function : m_functions)
-    function.is_skipped = function.draws && function.kept_for == NOT_KEPT;
-}
-
-void DrawFunctions::UpdateSkippedPaths()
-{
   for (size_t i = 1; i < m_paths.size(); ++i)
   {
-    m_states[i].is_skipped =
-        m_functions[m_states[i].function].is_skipped || m_states[m_paths[i].parent].is_skipped;
+    const Path& path = m_paths[i];
+    PathState& state = m_states[i];
+    if (state.instructions == 0)
+      continue;
+    state.only_draws =
+        ((path.flags & CallRecord::SENDS_COMMANDS) != 0 || m_functions[state.function].draws) &&
+        (path.flags & CallRecord::IS_OPEN) == 0 && path.function != 0 && !state.has_side_effect;
   }
 }
 
-void DrawFunctions::Keep(u16 path, u32 use)
+// What a call does can have an influence on those that use something of it, and on the calls that
+// it makes. This is Tarjan's algorithm for strongly connected components. There can be long chains,
+// so it doesn't call itself.
+void DrawFunctions::FindCycles()
 {
-  for (; path != CallRecord::NO_PATH; path = m_paths[path].parent)
-  {
-    FunctionState& function = m_functions[m_states[path].function];
-    if (function.is_skipped)
+  // For each path, where the others are that it has an influence on.
+  std::vector<u32> starts(m_paths.size() + 1);
+  const auto for_each_influence = [this](auto function) {
+    for (size_t i = 1; i < m_paths.size(); ++i)
+      function(m_paths[i].parent, static_cast<u16>(i));
+    for (const Use& use : m_uses)
     {
-      function.is_skipped = false;
-      function.kept_for = use;
+      if (use.kind == UseKind::VertexFormat || use.kind == UseKind::SameCommand)
+        continue;
+      function(use.from, use.to);
+      function(use.also, use.to);
+    }
+  };
+  for_each_influence([&](u16 from, u16) { ++starts[from]; });
+  u32 num_influences = 0;
+  for (u32& start : starts)
+    start = num_influences += start;
+  std::vector<u16> influences(num_influences);
+  for_each_influence([&](u16 from, u16 to) { influences[--starts[from]] = to; });
+
+  // The numbers are in the order in which the paths are found, and 0 for the others.
+  std::vector<u16> numbers(m_paths.size());
+  std::vector<u16> lowest(m_paths.size());
+  std::vector<u32> next(starts.begin(), starts.end() - 1);
+  std::vector<u16> chain;
+  std::vector<u16> found;
+  u16 num_found = 0;
+  const auto enter = [&](u16 path) {
+    numbers[path] = lowest[path] = ++num_found;
+    chain.push_back(path);
+    found.push_back(path);
+  };
+  for (size_t i = 1; i < m_paths.size(); ++i)
+  {
+    if (numbers[i] == 0)
+      enter(static_cast<u16>(i));
+    while (!chain.empty())
+    {
+      const u16 path = chain.back();
+      if (next[path] != starts[path + 1])
+      {
+        const u16 to = influences[next[path]++];
+        if (numbers[to] == 0)
+          enter(to);
+        else if (m_states[to].cycle == 0)
+          lowest[path] = std::min(lowest[path], numbers[to]);
+        continue;
+      }
+      chain.pop_back();
+      if (!chain.empty())
+        lowest[chain.back()] = std::min(lowest[chain.back()], lowest[path]);
+      if (lowest[path] != numbers[path])
+        continue;
+      // All that were found since then, and that aren't in another cycle, are in one with it.
+      u16 last;
+      do
+      {
+        last = found.back();
+        found.pop_back();
+        m_states[last].cycle = numbers[path];
+      } while (last != path);
     }
   }
 }
 
-void DrawFunctions::SpreadUse(const Use& use)
+template <typename Action>
+void DrawFunctions::ForEachCaller(u16 from, u16 to, Action action)
 {
-  // Up to the call that both are a part of.
-  u16 from = use.from;
-  u16 to = use.to;
   while (from != to)
   {
     if (from != CallRecord::NO_PATH &&
         (to == CallRecord::NO_PATH || m_paths[from].depth >= m_paths[to].depth))
     {
-      m_states[from].only_draws = false;
+      action(from);
       from = m_paths[from].parent;
     }
     else
@@ -114,91 +172,134 @@ void DrawFunctions::SpreadUse(const Use& use)
   }
 }
 
-void DrawFunctions::KeepWhatIsUsed()
+bool DrawFunctions::RunsWith(u16 path, u16 other)
 {
-  std::vector<bool> is_spread(m_uses.size());
+  bool result = true;
+  ForEachCaller(path, other, [&](u16 caller) {
+    result &= !m_states[caller].only_draws || IsNeeded(caller) ||
+              !m_functions[m_states[caller].function].draws;
+  });
+  return result;
+}
+
+u16 DrawFunctions::FindNeededCall(const Use& use)
+{
+  if (use.also == CallRecord::NO_PATH)
+    return use.from;
+  if (RunsWith(use.from, use.to) || RunsWith(use.also, use.to))
+    return use.to;
+  return use.also;
+}
+
+void DrawFunctions::Keep(u16 from, u16 to, u32 use)
+{
+  ForEachCaller(from, to, [&](u16 caller) {
+    if (m_states[caller].needed_for == NO_USE)
+      m_states[caller].needed_for = use;
+  });
+}
+
+void DrawFunctions::FollowUses()
+{
+  // Those that call a function with a state have to run as well, or it wouldn't be called.
+  for (u32 i = 0; i < m_uses.size(); ++i)
+  {
+    const Use& use = m_uses[i];
+    if (use.kind != UseKind::GameState || m_states[use.from].cycle != m_states[use.to].cycle)
+      continue;
+    m_states[use.from].has_state = true;
+    Keep(use.from, CallRecord::NO_PATH, i);
+  }
+
+  std::vector<bool> is_done(m_uses.size());
   for (bool has_changed = true; has_changed;)
   {
     has_changed = false;
-    UpdateSkippedPaths();
+    for (size_t i = 1; i < m_paths.size(); ++i)
+    {
+      PathState& state = m_states[i];
+      state.is_harmless =
+          !state.has_state && (state.only_draws || m_states[m_paths[i].parent].is_harmless);
+    }
     for (u32 i = 0; i < m_uses.size(); ++i)
     {
       const Use& use = m_uses[i];
-      const PathState& to = m_states[use.to];
-      const bool is_command = use.kind == UseKind::VertexFormat || use.kind == UseKind::SameCommand;
+      if (is_done[i] || use.kind == UseKind::VertexFormat || use.kind == UseKind::SameCommand ||
+          m_states[use.to].is_harmless)
+      {
+        continue;
+      }
+      const u16 needed = FindNeededCall(use);
+      Keep(needed, use.to, i);
+      ForEachCaller(needed, use.to, [this](u16 caller) { m_states[caller].only_draws = false; });
+      is_done[i] = true;
+      has_changed = true;
+    }
+  }
 
-      // Without the part that is skipped, would something be wrong?
-      if (m_states[use.from].is_skipped)
-      {
-        const bool is_missing =
-            !to.is_skipped && (use.also == CallRecord::NO_PATH || m_states[use.also].is_skipped) &&
-            (is_command || !to.only_draws);
-        if (is_missing || use.kind == UseKind::GameState)
-        {
-          // The reader relies on the last one that has written there.
-          Keep(is_missing && use.also != CallRecord::NO_PATH ? use.also : use.from, i);
-          has_changed = true;
-        }
-      }
-      if (!to.is_skipped && !to.only_draws && !is_command && !is_spread[i])
-      {
-        SpreadUse(use);
-        is_spread[i] = true;
-        has_changed = true;
-      }
+  // Without one of these, the other call wouldn't just use older data, but something that has never
+  // been meant for it.
+  for (u32 i = 0; i < m_uses.size(); ++i)
+  {
+    const Use& use = m_uses[i];
+    if (use.kind == UseKind::Register || use.kind == UseKind::VertexFormat ||
+        use.kind == UseKind::SameCommand)
+    {
+      Keep(FindNeededCall(use), use.to, i);
     }
   }
 }
 
-// --- Results ---
-
-bool DrawFunctions::IsOutermost(u16 path) const
+bool DrawFunctions::IsNeeded(u16 path) const
 {
-  return m_functions[m_states[path].function].is_skipped &&
-         !m_states[m_paths[path].parent].is_skipped;
+  constexpr u8 FLAGS = CallRecord::IS_OPEN | CallRecord::SENDS_WITHOUT_DRAW;
+  return m_states[path].needed_for != NO_USE || m_states[path].has_side_effect ||
+         m_paths[path].side_effect != SideEffect::None || (m_paths[path].flags & FLAGS) != 0 ||
+         m_paths[path].function == 0;
 }
+
+void DrawFunctions::FindSkippedPaths()
+{
+  for (size_t i = 1; i < m_paths.size(); ++i)
+  {
+    if (m_states[i].instructions == 0)
+      continue;
+    Function& function = m_functions[m_states[i].function];
+    function.is_needed |= IsNeeded(static_cast<u16>(i));
+    function.is_harmless &= m_states[i].is_harmless;
+  }
+  for (size_t i = 1; i < m_paths.size(); ++i)
+  {
+    PathState& state = m_states[i];
+    if (state.instructions == 0)
+      continue;
+    state.is_skipped =
+        m_functions[state.function].CanBeSkipped() || m_states[m_paths[i].parent].is_skipped;
+  }
+}
+
+// --- Results ---
 
 float DrawFunctions::ToPercent(u64 instructions) const
 {
   return m_instructions == 0 ? 0 : static_cast<float>(instructions) * 100 / m_instructions;
 }
 
-std::vector<DrawFunctions::Function> DrawFunctions::Get() const
+float DrawFunctions::GetPercent(std::optional<u32> address) const
 {
-  constexpr float MIN_PERCENT = 0.02f;
-  constexpr size_t MAX_FUNCTIONS = 128;
-  std::vector<u64> instructions(m_functions.size());
+  u64 instructions = 0;
   for (size_t i = 1; i < m_paths.size(); ++i)
   {
-    if (IsOutermost(static_cast<u16>(i)))
-      instructions[m_states[i].function] += m_states[i].instructions;
+    if (m_states[i].is_skipped && !m_states[m_paths[i].parent].is_skipped &&
+        (!address || m_paths[i].function == *address))
+    {
+      instructions += m_states[i].instructions;
+    }
   }
-  std::vector<Function> functions;
-  for (size_t i = 0; i < m_functions.size(); ++i)
-  {
-    if (const float percent = ToPercent(instructions[i]); percent >= MIN_PERCENT)
-      functions.push_back({m_functions[i].address, percent});
-  }
-  std::ranges::sort(functions, std::ranges::greater{}, &Function::percent);
-  if (functions.size() > MAX_FUNCTIONS)
-    functions.resize(MAX_FUNCTIONS);
-  return functions;
+  return ToPercent(instructions);
 }
 
-float DrawFunctions::GetPercent() const
-{
-  float percent = 0;
-  for (const Function& function : Get())
-    percent += function.percent;
-  return percent;
-}
-
-bool DrawFunctions::HasSeen(u32 address) const
-{
-  return std::ranges::contains(m_functions, address, &FunctionState::address);
-}
-
-std::string DrawFunctions::DescribeReason(const FunctionState& function) const
+std::string DrawFunctions::DescribeReason(u16 path) const
 {
   static constexpr std::array<const char*, CallRecord::NUM_USE_KINDS> USE_NAMES = {
       "memory", "register", "vertex format", "same command", "game state"};
@@ -206,16 +307,23 @@ std::string DrawFunctions::DescribeReason(const FunctionState& function) const
       "",       "interrupts",   "hardware",        "end of frame",
       "signal", "display list", "system register", "thread switch"};
 
-  if (function.kept_for == KEPT_FOR_SIDE_EFFECT)
+  const Path& start = m_paths[path];
+  if ((start.flags & CallRecord::IS_OPEN) != 0)
+    return "doesn't end";
+  if ((start.flags & CallRecord::SENDS_WITHOUT_DRAW) != 0)
+    return "no draw";
+  if (m_states[path].has_side_effect || start.side_effect != SideEffect::None)
   {
-    const u16 path = function.side_effect_path;
     // The first call below it that has the side effect itself.
     for (size_t i = path; i < m_paths.size(); ++i)
     {
-      if (m_paths[i].side_effect == SideEffect::None)
+      if (m_paths[i].side_effect == SideEffect::None ||
+          (i != path && m_paths[i].side_effect == SideEffect::Interrupts))
+      {
         continue;
+      }
       u16 above = static_cast<u16>(i);
-      while (m_paths[above].depth > m_paths[path].depth)
+      while (m_paths[above].depth > start.depth)
         above = m_paths[above].parent;
       if (above == path)
       {
@@ -224,13 +332,10 @@ std::string DrawFunctions::DescribeReason(const FunctionState& function) const
                            m_paths[i].side_effect_pc);
       }
     }
-    if ((m_paths[path].flags & CallRecord::IS_OPEN) != 0)
-      return "doesn't end";
-    return "no draw";
   }
-  if (function.kept_for == NOT_KEPT)
-    return "";
-  const Use& use = m_uses[function.kept_for];
+  if (m_states[path].needed_for == NO_USE)
+    return "another call";
+  const Use& use = m_uses[m_states[path].needed_for];
   std::string reason = fmt::format("{} {:08x} from {:08x}", USE_NAMES[static_cast<u32>(use.kind)],
                                    use.word * 4, m_paths[use.from].function);
   if (use.also != CallRecord::NO_PATH)
@@ -244,7 +349,6 @@ std::string DrawFunctions::Describe(float min_percent) const
   std::vector<std::vector<u16>> parts(m_paths.size());
   for (size_t i = m_paths.size() - 1; i != CallRecord::NO_PATH; --i)
   {
-    // (Some were only called before the first frame.)
     if (m_states[i].instructions != 0 && ToPercent(m_states[i].instructions) >= min_percent)
       parts[m_paths[i].parent].push_back(static_cast<u16>(i));
   }
@@ -259,13 +363,13 @@ std::string DrawFunctions::Describe(float min_percent) const
 
     const Path& path = m_paths[index];
     const PathState& state = m_states[index];
-    const FunctionState& function = m_functions[state.function];
+    const Function& function = m_functions[state.function];
     const char* kind = "";
-    if (function.is_skipped)
+    if (function.CanBeSkipped())
       kind = " skipped";
     else if (state.is_skipped)
       kind = " part";
-    else if (state.only_draws)
+    else if (state.is_harmless)
       kind = " only draws";
     else if ((path.flags & CallRecord::DRAWS) != 0)
       kind = " draws";
@@ -275,7 +379,7 @@ std::string DrawFunctions::Describe(float min_percent) const
                    path.function, ToPercent(state.instructions), ToPercent(path.instructions),
                    path.calls, kind);
     if (function.draws && !state.is_skipped)
-      text += ": " + DescribeReason(function);
+      text += ": " + DescribeReason(index);
   }
   return text;
 }

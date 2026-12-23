@@ -30,6 +30,7 @@
 #include "Common/CommonPaths.h"
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
+#include "Common/FileUtil.h"
 #include "Common/Hash.h"
 #include "Common/Logging/Log.h"
 #include "Common/WindowSystemInfo.h"
@@ -532,20 +533,28 @@ void ShowBoost(Core::System& system)
   };
   if (!IsJitRunning(system))
     return show("needs the JIT", nullptr);
-  switch (Skipper::IsRequested() ? State::Recording : Skipper::GetState())
+  switch (Skipper::GetState())
   {
-  case State::Nothing:
-    return show("tap SELECT where it's slow", nullptr);
+  case State::Off:
+    return show("off, tap SELECT for more speed", nullptr);
   case State::Recording:
     return show("watching the game, please wait", "\x1b[33m");
-  case State::Skipping:
-    return show(fmt::format("on ({:.0f}% of the code only draws)", Skipper::GetPercent()),
+  case State::On:
+    return show(fmt::format("on, unseen frames take {:.0f}% less", Skipper::GetPercent()),
                 "\x1b[32m");
   case State::NothingFound:
-    return show("nothing found, try it elsewhere", nullptr);
+    return show("on, nothing to leave out here", nullptr);
   case State::Failed:
     return show("off, see below", "\x1b[31m");
   }
+}
+
+// Where Boost keeps what it knows about a game.
+std::string GetBoostFile(const Dolphin3DS::GameList::Entry& entry)
+{
+  if (entry.game_id.empty())
+    return {};
+  return File::GetUserPath(D_CACHE_IDX) + "Boost/" + entry.game_id + ".bin";
 }
 
 // Where the memory went, in dolphin.log, each time Dolphin's own use has grown by a good bit: the
@@ -590,8 +599,8 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   Screen::SetPanelLine(0, entry.title, "\x1b[36m");
   Screen::SetPanelLine(1, std::string(is_wii ? "Wii" : "GameCube") + "   Hold SELECT to stop");
   Screen::SetPanelLine(2, "Starting...");
-  Screen::Print("Boost: tap SELECT where the game is slow.\n"
-                "It stands still for some seconds, and\nis faster after that.\n\n"
+  Screen::Print("Tap SELECT to switch Boost on or off.\n"
+                "With it, the game is faster, but stands\nstill for some seconds now and then.\n\n"
                 "Hold buttons a bit longer than usual:\nthe slower the game runs, the less\n"
                 "often it reads them.\n\n");
   if (is_wii)
@@ -616,6 +625,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   s_stop_requested = false;
   // Draw at least every fourth frame.
   FrameSkip::s_max_skip = 3;
+  DrawCode::Skipper::SetFile(GetBoostFile(entry));
 
   Common::CTR::BackgroundLog::Start();
   if (!BootManager::BootCore(system, std::move(boot), wsi))
@@ -680,8 +690,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     {
       // First, a report about the time before that, to compare it with the next one.
       log_profile(NUM_TRACE_ENTRIES);
-      DrawCode::Skipper::Request();
-      ShowBoost(system);
+      DrawCode::Skipper::Toggle();
     }
 
     Core::HostDispatchJobs(system);
@@ -814,8 +823,8 @@ void ShowTopScreenInfo(const Dolphin3DS::MemoryMode::MemoryInfo& memory)
               " - GameCube and Wii games start and run, but\n"
               "   well below full speed.\n"
               " - The bottom screen shows the speed.\n"
-              " - Tap SELECT in a slow scene: the game is\n"
-              "   faster after that.\n\n"
+              " - Tap SELECT while a game runs to switch Boost\n"
+              "   on, which makes it faster.\n\n"
               "If a game hangs or looks wrong, try the other\n"
               "settings below its name: dual core first, then\n"
               "the CPU and the video renderer.\n");

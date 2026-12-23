@@ -356,6 +356,7 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
   {
     // destroy JIT blocks
     ErasePhysicalRange(physical_address, length);
+    OnCodeChange(address, length);
 
     // If the code was actually modified, we need to clear the relevant entries from the
     // FIFO write address cache, so we don't end up with FIFO checks in places they shouldn't
@@ -495,6 +496,12 @@ void JitBaseBlockCache::SetValidBlockRange(u32 start, u32 end)
   static_assert(VALID_BLOCK_LINES == SHARED_FIRST_LINE + SHARED_LINES);
   for (u64 address = start & ~(LINE_SIZE - 1); address < end; address += LINE_SIZE)
     valid_block.SetBit(ValidBlockLine(static_cast<u32>(address)));
+}
+
+void JitBaseBlockCache::WatchCode(u32 address, u32 length)
+{
+  if (const auto translated = m_jit.m_mmu.JitCache_TranslateAddress(address); translated.valid)
+    SetValidBlockRange(translated.address, translated.address + length);
 }
 
 bool JitBaseBlockCache::TestValidBlockLine(u32 physical_address) const

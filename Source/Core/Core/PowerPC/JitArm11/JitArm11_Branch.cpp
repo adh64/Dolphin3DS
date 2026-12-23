@@ -331,7 +331,10 @@ bool JitArm11::CompileBranch(UGeckoInstruction inst)
       return true;
     }
     if (inst.LK)
+    {
+      EmitDrawCallCheck(op.branchTo, pc + 4, cycles);
       FinishConstant(GUEST_LR, pc + 4);
+    }
     if (op.branchAction == PPCAnalyst::BranchAction::Follow)
       return true;
     EmitTakenBranch(op, cycles);

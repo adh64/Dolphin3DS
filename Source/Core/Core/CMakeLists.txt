@@ -694,6 +694,8 @@ elseif(NINTENDO_3DS)
     PowerPC/DrawCode/FrameRecorder.cpp
     PowerPC/DrawCode/FrameRecorder.h
     PowerPC/DrawCode/FrameRecorder_Plain.cpp
+    PowerPC/DrawCode/GameKnowledge.cpp
+    PowerPC/DrawCode/GameKnowledge.h
     PowerPC/DrawCode/RecordDump.cpp
     PowerPC/DrawCode/Skipper.cpp
     PowerPC/DrawCode/Skipper.h
@@ -708,6 +710,7 @@ elseif(NINTENDO_3DS)
     PowerPC/JitArm11/JitArm11_AccessExits.cpp
     PowerPC/JitArm11/JitArm11_Analysis.cpp
     PowerPC/JitArm11/JitArm11_Branch.cpp
+    PowerPC/JitArm11/JitArm11_DrawCode.cpp
     PowerPC/JitArm11/JitArm11_FloatingPoint.cpp
     PowerPC/JitArm11/JitArm11_FPRCache.cpp
     PowerPC/JitArm11/JitArm11_Integer.cpp
