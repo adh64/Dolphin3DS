@@ -12,6 +12,7 @@
 
 #include <fmt/format.h>
 
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "VideoCommon/FrameSkip.h"
@@ -32,7 +33,7 @@ std::string Describe(const Entry& entry)
   case Event::Idle:
     return fmt::format("idle at {:08x} after {:.1f} ms", value, detail / 1000.0);
   case Event::WaitForGpu:
-    return fmt::format("waits: {}", GetName(static_cast<FrameSkip::CpuWait>(value)));
+    return fmt::format("waits: {}", FrameSkip::GetName(static_cast<FrameSkip::CpuWait>(value)));
   case Event::WaitForDisc:
     return "waits: disc";
   case Event::GoOn:
@@ -70,17 +71,6 @@ std::string Describe(const Entry& entry)
 }
 }  // namespace
 
-std::string_view GetName(FrameSkip::CpuWait reason)
-{
-  // In the order of FrameSkip::CpuWait.
-  static constexpr std::array<std::string_view, FrameSkip::NUM_CPU_WAITS> NAMES{
-      "last frame", "full FIFO", "in step",   "register",     "reads off",   "breakpoint",
-      "mid-frame",  "long wait", "RAM write", "changed data", "just passed",
-  };
-  const auto index = static_cast<size_t>(reason);
-  return index < NAMES.size() ? NAMES[index] : "?";
-}
-
 std::vector<Entry> Take(size_t max_entries)
 {
   // The newest one may still be incomplete.
@@ -107,7 +97,9 @@ void Log(const std::vector<Entry>& trace)
     fmt::format_to(std::back_inserter(text), "{}{:.2f} {}", i % PER_LINE == 0 ? "\n  " : " | ",
                    time / 1000.0, Describe(trace[i]));
   }
-  NOTICE_LOG_FMT(VIDEO, "Trace: the last {:.0f} ms{}",
-                 static_cast<s32>(trace.back().time - trace[0].time) / 1000.0, text);
+  Common::CTR::BackgroundLog::Write(
+      Common::Log::LogType::VIDEO,
+      fmt::format("Trace: the last {:.0f} ms{}",
+                  static_cast<s32>(trace.back().time - trace[0].time) / 1000.0, text));
 }
 }  // namespace Dolphin3DS::TraceReport

@@ -42,26 +42,32 @@ GPFifoManager::GPFifoManager(Core::System& system) : m_system(system)
 
 size_t GPFifoManager::GetGatherPipeCount()
 {
-  return m_system.GetPPCState().gather_pipe_ptr - m_gather_pipe;
+  const auto& ppc_state = m_system.GetPPCState();
+  return ppc_state.gather_pipe_ptr - ppc_state.gather_pipe_base_ptr;
 }
 
-void GPFifoManager::SetGatherPipeCount(size_t size)
+void GPFifoManager::SetGatherPipe(u8* base, size_t size)
 {
-  m_system.GetPPCState().gather_pipe_ptr = m_gather_pipe + size;
+  auto& ppc_state = m_system.GetPPCState();
+  ppc_state.gather_pipe_ptr = base + size;
+  ppc_state.gather_pipe_base_ptr = base;
+#ifdef __3DS__
+  ppc_state.gather_pipe_limit = base + GATHER_PIPE_BATCH_SIZE;
+#endif
 }
 
 void GPFifoManager::DoState(PointerWrap& p)
 {
+  LeaveFifo();
   p.Do(m_gather_pipe);
   u32 pipe_count = static_cast<u32>(GetGatherPipeCount());
   p.Do(pipe_count);
-  SetGatherPipeCount(pipe_count);
+  SetGatherPipe(m_gather_pipe, pipe_count);
 }
 
 void GPFifoManager::Init()
 {
-  SetGatherPipeCount(0);
-  m_system.GetPPCState().gather_pipe_base_ptr = m_gather_pipe;
+  SetGatherPipe(m_gather_pipe, 0);
   memset(m_gather_pipe, 0, sizeof(m_gather_pipe));
 }
 
@@ -88,13 +94,14 @@ void GPFifoManager::ResetGatherPipe()
 {
   // Whole bursts have already left the real gather pipe.
   FastCheckGatherPipe();
-  SetGatherPipeCount(0);
+  SetGatherPipe(m_gather_pipe, 0);
 }
 
 void GPFifoManager::UpdateGatherPipe()
 {
 #ifdef __3DS__
-  const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Fifo);
+  namespace CpuProfile = Common::CTR::CpuProfile;
+  const CpuProfile::Scope scope(CpuProfile::Activity::Fifo);
 #endif
   auto& system = m_system;
   auto& memory = system.GetMemory();
@@ -103,10 +110,11 @@ void GPFifoManager::UpdateGatherPipe()
 
   command_processor.PrepareGatherPipeBursts();
 
+  const u8* data = system.GetPPCState().gather_pipe_base_ptr;
+  const bool is_in_place = data != m_gather_pipe;
   u32 pipe_count = static_cast<u32>(GetGatherPipeCount());
   FrameSkip::Count(FrameSkip::s_fifo_bytes, pipe_count);
   FrameSkip::Count(FrameSkip::s_fifo_pieces);
-  u32 processed = 0;
   while (pipe_count >= GATHER_PIPE_SIZE)
   {
     // As many bursts as there are before the FIFO's end, which is the address of its last one.
@@ -118,9 +126,15 @@ void GPFifoManager::UpdateGatherPipe()
     size = Common::AlignDown(size, GATHER_PIPE_SIZE);
 
     // copy the GatherPipe
-    memory.CopyToEmu(write_pointer, m_gather_pipe + processed, size);
+    if (!is_in_place)
+    {
+#ifdef __3DS__
+      const CpuProfile::Scope copying(CpuProfile::Activity::Fifo, CpuProfile::COPYING);
+#endif
+      memory.CopyToEmu(write_pointer, data, size);
+    }
     pipe_count -= size;
-    processed += size;
+    data += size;
 
     // increase the CPUWritePointer
     if (write_pointer + size - GATHER_PIPE_SIZE == end)
@@ -132,8 +146,37 @@ void GPFifoManager::UpdateGatherPipe()
   }
 
   // move back the spill bytes
-  memmove(m_gather_pipe, m_gather_pipe + processed, pipe_count);
-  SetGatherPipeCount(pipe_count);
+  u8* const place = GATHER_PIPE_IN_PLACE ? FindPlaceInFifo() : nullptr;
+  u8* const next = place ? place : m_gather_pipe;
+  if (next != data)
+    memmove(next, data, pipe_count);
+  SetGatherPipe(next, pipe_count);
+}
+
+// Where the next commands have to go, unless they could overtake what the GPU still has to read, or
+// get to the FIFO's end.
+u8* GPFifoManager::FindPlaceInFifo()
+{
+  const auto& processor_interface = m_system.GetProcessorInterface();
+  const u32 write_pointer = processor_interface.m_fifo_cpu_write_pointer;
+  const u32 end = processor_interface.m_fifo_cpu_end;
+  if (write_pointer > end || end - write_pointer < GATHER_PIPE_EXTRA_SIZE ||
+      !m_system.GetCommandProcessor().HasRoomInFifo(GATHER_PIPE_EXTRA_SIZE))
+  {
+    return nullptr;
+  }
+  return m_system.GetMemory().GetPointerForRange(write_pointer, GATHER_PIPE_EXTRA_SIZE);
+}
+
+void GPFifoManager::LeaveFifo()
+{
+  FastCheckGatherPipe();
+  const u8* const data = m_system.GetPPCState().gather_pipe_base_ptr;
+  if (data == m_gather_pipe)
+    return;
+  const size_t size = GetGatherPipeCount();
+  memcpy(m_gather_pipe, data, size);
+  SetGatherPipe(m_gather_pipe, size);
 }
 
 void GPFifoManager::FastCheckGatherPipe()

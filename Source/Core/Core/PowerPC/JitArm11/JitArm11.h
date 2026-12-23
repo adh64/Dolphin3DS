@@ -65,12 +65,15 @@
 #include <cstddef>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "Common/CTR/CpuProfile.h"
 #include "Common/CodeBlock.h"
 #include "Common/CommonTypes.h"
 #include "Core/HW/CPU.h"
@@ -191,6 +194,7 @@ public:
   static constexpr u32 COMPILING = 1;
   static constexpr u32 WATCHING = 2;
   static constexpr u32 INTERPRETING = 3;
+  static constexpr u32 REPORTING = 4;
   // Asks for a report in dolphin.log of what the CPU thread spends its time on, and of the game's
   // busiest code. There's one at the end, too.
   static void RequestProfile() { s_profile_requested.store(true, std::memory_order_relaxed); }
@@ -398,7 +402,9 @@ private:
 
   void CountSliceEnd();
   void AssignSamples();
+  std::string DescribeActivities();
   void LogBusyBlocks();
+  void LogPaths();
   void LogCalls();
   void LogProfile();
 
@@ -1199,6 +1205,7 @@ private:
   void FinishFarGatherPipeWrite(Reg pointer, const KeptRegs& kept, const u8* done);
   int UseGatherPipeBase();
   Reg EmitReadGatherPipePointer(int pipe_base, Reg scratch);
+  void EmitCompareWithBatch(Arm11Gen::Reg pointer);
   void EmitGatherPipeCheck();
   void EmitGatherPipeCall(const KeptRegs& kept);
   static s32 AccessOffset(UGeckoInstruction inst);  // of a load or store with a constant offset
@@ -1510,11 +1517,15 @@ private:
   {
     u32 samples = 0;
     u64 ticks = 0;
+    u64 hot_ticks = 0;
   };
-  // Since the last report, too.
-  std::unordered_map<u32, BlockSamples> m_block_samples;  // by address
+  // Since the last report, too, by the blocks' address and feature flags.
+  std::map<std::pair<u32, CPUEmuFeatureFlags>, BlockSamples> m_block_samples;
   CallTree m_call_tree;
   DrawCode::Skipper m_skipper;
+  // What the last report has said about the time.
+  std::array<u32, Common::CTR::CpuProfile::NUM_ACTIVITIES> m_reported_activities{};
+  std::map<std::pair<u32, u32>, u32> m_reported_details;  // by activity and detail
   // Since the last report.
   u32 m_compiled_blocks = 0;
   u32 m_compiled_hot_blocks = 0;

@@ -358,6 +358,16 @@ void CommandProcessorManager::PrepareGatherPipeBursts()
   }
 }
 
+bool CommandProcessorManager::HasRoomInFifo(u32 size) const
+{
+  if (!m_cp_ctrl_reg.GPLinkEnable || !m_cp_ctrl_reg.GPReadEnable)
+    return false;
+  const u32 distance = m_fifo.CPReadWriteDistance.load(std::memory_order_acquire);
+  const u32 capacity =
+      m_fifo.CPEnd.load(std::memory_order_relaxed) - m_fifo.CPBase.load(std::memory_order_relaxed);
+  return distance <= capacity && capacity - distance > size;
+}
+
 void CommandProcessorManager::GatherPipeBursted(u32 size)
 {
   SetCPStatusFromCPU();

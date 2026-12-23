@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // A made-up game that makes sounds with Dolphin's DSP HLE, once with everything on one thread and
-// once with the work beside the emulated CPU. Memory, mails and interrupts must be the same after
-// each frame.
+// twice with the work beside the emulated CPU: with the setting "in step", and without it. Memory,
+// mails and interrupts must be the same after each frame. Without the setting, the game mustn't
+// wait for the work until it has had some time.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +73,7 @@ struct Game
   DSPHLE* dsp;
   bool orderly;
   u32 mails_read = 0;
+  s64 hold_until = 0;
   void Mail(u32 mail)
   {
     dsp->DSP_WriteMailBoxHigh(true, mail >> 16);
@@ -99,6 +101,8 @@ struct Game
         Work();
       if (s_idle_rng() % 30 == 0)
         dsp->DSP_Update(0);
+      if (Now() + 25000 >= hold_until)
+        g_hold_work = false;
       Advance(5000 + s_idle_rng() % 20000);
     }
     Log("%s: no mail", what);
@@ -116,6 +120,14 @@ struct Game
     }
   }
   void Reset() { dsp->DSP_WriteControlRegister(1 | (dsp->DSP_ReadControlRegister() & ~1)); }
+  // Before the last mail for some work: makes that take a while, and maybe too long.
+  void HoldWork(int most_microseconds)
+  {
+    if (!orderly || !g_with_thread || g_in_step)
+      return;
+    hold_until = Now() + s64(486) * (s_idle_rng() % most_microseconds);
+    g_hold_work = true;
+  }
 
   u32 Buffer() { return BUFFERS + R(0x20) * 0x1000; }
   void RandomVoice(u32 address, u32 next, bool wii, u32 crc)
@@ -308,6 +320,7 @@ struct Game
     for (size_t i = 0; i < list.size(); ++i)
       W16(LIST + i * 2, list[i]);
     Mail(0xBABE0000 | u32(list.size()));
+    HoldWork(wii ? 2500 : 4500);
     Mail(LIST);
     Interfere();
   }
@@ -526,12 +539,14 @@ static const struct
 } ZELDA[] = {{0x86840740, 0, 0, 0, 0}, {0x56D36052, 1, 0, 0, 0}, {0x4BE6A5CB, 0, 1, 0, 0},
              {0xD643001F, 0, 0, 1, 1}, {0x6CA33A6D, 0, 0, 1, 0}, {0x42F64AC4, 0, 1, 0, 0}};
 
-static std::vector<std::string> Run(u32 seed, bool with_thread, int frames, bool orderly)
+static std::vector<std::string> Run(u32 seed, bool with_thread, bool in_step, int frames,
+                                    bool orderly)
 {
   rng.seed(seed);
   s_idle_rng.seed(seed);
   s_log.clear();
   g_with_thread = with_thread;
+  g_in_step = in_step;
   g_interrupts = 0;
   ResetTime();
   for (size_t i = 0; i < RAM_SIZE; i += 4)
@@ -617,14 +632,36 @@ static std::vector<std::string> Run(u32 seed, bool with_thread, int frames, bool
     else
       game.RunAX(kind == 1, kind == 1 ? WII_CRCS[which] : AX_CRCS[which]);
   }
+  g_hold_work = false;
   dsp.Shutdown();
   Log("kind %d.%u: %u mails, %u interrupts", kind, which, game.mails_read,
       orderly ? g_interrupts : 0);
   return s_log;
 }
 
+static bool Compare(u32 seed, bool orderly, const char* name, const std::vector<std::string>& one,
+                    const std::vector<std::string>& two)
+{
+  size_t i = 0;
+  while (i < one.size() && i < two.size() && one[i] == two[i])
+    ++i;
+  const bool different = i < one.size() || i < two.size();
+  if (different)
+  {
+    std::printf("seed %u (%s) differs at line %zu:\n  one thread:  %s\n  %s: %s\n", seed,
+                orderly ? "orderly" : "wild", i, i < one.size() ? one[i].c_str() : "-", name,
+                i < two.size() ? two[i].c_str() : "-");
+  }
+  if (std::getenv("SHOW"))
+    for (size_t j = 0; j < std::max(one.size(), two.size()); ++j)
+      std::printf("%3zu %-40s | %s\n", j, j < one.size() ? one[j].c_str() : "-",
+                  j < two.size() ? two[j].c_str() : "-");
+  return different;
+}
+
 int main(int argc, char** argv)
 {
+  g_cpu_thread = std::this_thread::get_id();
   const u32 first = argc > 1 ? std::atoi(argv[1]) : 1, count = argc > 2 ? std::atoi(argv[2]) : 20;
   const int frames = argc > 3 ? std::atoi(argv[3]) : 30;
   int different = 0;
@@ -632,23 +669,12 @@ int main(int argc, char** argv)
   for (u32 seed = first; seed < first + count; ++seed)
   {
     const bool orderly = seed & 1;
-    const auto one = Run(seed, false, frames, orderly);
-    const auto two = Run(seed, true, frames, orderly);
+    const auto one = Run(seed, false, false, frames, orderly);
+    const auto two = Run(seed, true, false, frames, orderly);
+    const auto three = Run(seed, true, true, frames, orderly);
     mails += one.size();
-    size_t i = 0;
-    while (i < one.size() && i < two.size() && one[i] == two[i])
-      ++i;
-    if (i < one.size() || i < two.size())
-    {
-      ++different;
-      std::printf("seed %u (%s) differs at line %zu:\n  one thread:  %s\n  two threads: %s\n", seed,
-                  orderly ? "orderly" : "wild", i, i < one.size() ? one[i].c_str() : "-",
-                  i < two.size() ? two[i].c_str() : "-");
-    }
-    if (std::getenv("SHOW"))
-      for (size_t j = 0; j < std::max(one.size(), two.size()); ++j)
-        std::printf("%3zu %-40s | %s\n", j, j < one.size() ? one[j].c_str() : "-",
-                    j < two.size() ? two[j].c_str() : "-");
+    different += Compare(seed, orderly, "two threads", one, two);
+    different += Compare(seed, orderly, "in step    ", one, three);
   }
   std::printf("%u games, %llu lines, %d differ, %u errors\n", count, (unsigned long long)mails,
               different, g_errors);

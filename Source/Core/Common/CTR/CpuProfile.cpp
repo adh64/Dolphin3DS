@@ -6,10 +6,13 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <string>
 
 #include <fmt/format.h>
 
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/CTR/CTRInclude.h"
+#include "Common/CTR/CacheTrial.h"
 #include "Common/CTR/Cores.h"
 #include "Common/Logging/Log.h"
 
@@ -60,12 +63,15 @@ struct Counters
     Unavailable,
     On,
   };
+  const char* core_name;
   State state = State::Off;
   u32 events = 0;  // the first of the pair
-  std::array<EventCount, NUM_EVENTS> counts;
+  std::array<EventCount, NUM_EVENTS> counts{};
+  // As this knows how fast the core is.
+  CacheTrial trial{};
 };
 std::mutex s_counts_lock;
-std::array<Counters, 2> s_counters;
+std::array<Counters, 2> s_counters{Counters{"game's core"}, Counters{"video core"}};
 
 std::array<std::atomic<u32>, NUM_ACTIVITIES> s_samples;
 std::array<std::atomic<u32>, MAX_VIDEO_PHASES> s_video_samples;
@@ -126,6 +132,7 @@ bool StartCounters(const Counters& counters)
          R_SUCCEEDED(ControlCounter(PERFCOUNTEROP_RESET, COUNTERS, COUNTERS));
 }
 
+// Also tells the trial, for which the first event has to be Instructions.
 bool ReadCounters(Counters* counters)
 {
   u64 first = 0, second = 0, cycles = 0;
@@ -134,6 +141,13 @@ bool ReadCounters(Counters* counters)
       R_FAILED(ControlCounter(PERFCOUNTEROP_GET_VALUE, PERFCOUNTERREG_CORE_CYCLE_COUNTER, 0, &cycles)))
   {
     return false;
+  }
+  static_assert(KERNEL_EVENTS[0] == PERFCOUNTEREVT_CORE_INST_EXECUTED);
+  const std::string result = counters->trial.OnInterval(first, cycles);
+  if (!result.empty())
+  {
+    BackgroundLog::Write(Log::LogType::COMMON,
+                         fmt::format("Caches of the {}: {}", counters->core_name, result));
   }
   std::lock_guard lk(s_counts_lock);
   EventCount* const counts = &counters->counts[counters->events];
@@ -160,7 +174,7 @@ void UpdateCounters(Counters* counters)
     break;
   case Counters::State::On:
     ok = ReadCounters(counters);
-    counters->events = (counters->events + 2) % NUM_EVENTS;
+    counters->events = counters->trial.IsRunning() ? 0 : (counters->events + 2) % NUM_EVENTS;
     break;
   }
   ok = ok && StartCounters(*counters);
@@ -189,13 +203,10 @@ void Sample(void*)
     if (activity >= NUM_ACTIVITIES)
       continue;
     Count(s_samples[activity]);
-    if (activity == static_cast<u32>(Activity::Interpreter) ||
-        activity == static_cast<u32>(Activity::Memory) ||
-        activity == static_cast<u32>(Activity::Events))
-    {
+    if (activity != static_cast<u32>(Activity::Game))
       CountDetail(activity, detail);
-    }
   }
+  s_counters[static_cast<size_t>(Core::Video)].trial.Stop();
 }
 }  // namespace
 
@@ -233,6 +244,8 @@ void Stop()
   threadJoin(s_thread, U64_MAX);
   threadFree(s_thread);
   s_thread = nullptr;
+  // (The main thread and the emulated CPU's thread share a core.)
+  s_counters[static_cast<size_t>(Core::EmulatedCpu)].trial.Stop();
 }
 
 void UpdateCounters()

@@ -19,5 +19,4 @@ std::vector<FrameTrace::Entry> Take(size_t max_entries);
 
 void Log(const std::vector<FrameTrace::Entry>& trace);
 
-std::string_view GetName(FrameSkip::CpuWait reason);
 }  // namespace Dolphin3DS::TraceReport

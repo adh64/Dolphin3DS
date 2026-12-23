@@ -9,6 +9,10 @@
 #include <chrono>
 #include <cstring>
 #include <optional>
+#include <string>
+#include <string_view>
+
+#include <fmt/format.h>
 
 #include "Common/Align.h"
 #include "Common/Assert.h"
@@ -46,12 +50,51 @@
 #include "VideoCommon/VideoBackendBase.h"
 
 #ifdef __3DS__
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/CTR/CpuProfile.h"
 #endif
 
 namespace Fifo
 {
 static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+
+namespace
+{
+// Says something about the game. That's no reason to stop it until the message is written.
+void LogNotice(std::string text)
+{
+#ifdef __3DS__
+  Common::CTR::BackgroundLog::Write(Common::Log::LogType::VIDEO, std::move(text));
+#else
+  NOTICE_LOG_FMT(VIDEO, "{}", text);
+#endif
+}
+
+std::string_view GetName(LateReadCheck::Kind kind)
+{
+  switch (kind)
+  {
+  case LateReadCheck::Kind::DisplayList:
+    return "a display list";
+  case LateReadCheck::Kind::Vertices:
+    return "vertices";
+  case LateReadCheck::Kind::Matrices:
+    return "matrices";
+  case LateReadCheck::Kind::Texture:
+    return "a texture";
+  }
+  return "something";
+}
+
+// Where the game has it.
+u32 GetVirtualAddress(Memory::MemoryManager& memory, const u8* data)
+{
+  const u8* const ram = memory.GetRAM();
+  if (data >= ram && data < ram + memory.GetRamSizeReal())
+    return 0x80000000 + static_cast<u32>(data - ram);
+  return 0x90000000 + static_cast<u32>(data - memory.GetEXRAM());
+}
+}  // namespace
 
 FifoManager::FifoManager(Core::System& system) : m_system{system}
 {
@@ -565,12 +608,14 @@ void FifoManager::WaitForCommands(FrameSkip::CpuWait reason, bool or_event)
   if (m_gpu_mainloop.IsDone())
     return;
 
-#ifdef __3DS__
-  const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Wait);
-#endif
   const auto& fifo = m_system.GetCommandProcessor().GetFifo();
   if (fifo.bFF_HiWatermark.load(std::memory_order_relaxed))
     reason = FrameSkip::CpuWait::FullFifo;
+#ifdef __3DS__
+  namespace CpuProfile = Common::CTR::CpuProfile;
+  const CpuProfile::Scope scope(CpuProfile::Activity::Wait,
+                                CpuProfile::FOR_VIDEO + static_cast<u32>(reason));
+#endif
   FrameTrace::Add(FrameTrace::Event::WaitForGpu, static_cast<u32>(reason));
   {
     const FrameSkip::CpuWaitScope wait(reason);
@@ -685,7 +730,9 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
   if (last_finish != PixelEngineManager::NO_ADDRESS)
   {
 #ifdef __3DS__
-    const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Wait);
+    namespace CpuProfile = Common::CTR::CpuProfile;
+    const CpuProfile::Scope scope(CpuProfile::Activity::Wait,
+                                  CpuProfile::FOR_VIDEO + static_cast<u32>(CpuWait::LastFrame));
 #endif
     FrameTrace::Add(FrameTrace::Event::WaitForGpu, static_cast<u32>(CpuWait::LastFrame));
     const FrameSkip::CpuWaitScope wait(CpuWait::LastFrame);
@@ -725,10 +772,6 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
       m_frames_in_step = m_pause;
       m_in_step_reason = CpuWait::ChangedData;
     }
-    INFO_LOG_FMT(VIDEO,
-                 "The game changed something that had only just been read for the last frame. "
-                 "It stays in step with the video thread for {} frames.",
-                 m_pause);
   }
   // A game that waits for the end of its frame gets here several times if there are other
   // interrupts before that.
@@ -775,10 +818,6 @@ bool FifoManager::LetGameGoOnInMidFrame(u64 now)
   {
     m_seen_changed_mid_frames = changed_mid_frames;
     m_mid_frame_pause.Start();
-    INFO_LOG_FMT(VIDEO,
-                 "The game changed something that had only just been read. It waits for the video "
-                 "thread in the middle of each frame for {} frames.",
-                 m_mid_frame_pause.GetLength());
   }
   if (!m_mid_frame_pause.IsOver() || m_wait_in_mid_frame.load(std::memory_order_relaxed))
     return false;
@@ -805,10 +844,9 @@ void FifoManager::OnTokenOrFinish(bool is_finish)
   {
     m_mid_frame_pause.Start();
     m_went_on_at.reset();
-    INFO_LOG_FMT(VIDEO,
-                 "The game may have been waiting for the video thread in the middle of a frame. It "
-                 "does that properly for {} frames.",
-                 m_mid_frame_pause.GetLength());
+    LogNotice(fmt::format("The game may have been waiting for this {} in the middle of a frame. It "
+                          "does that properly for {} frames.",
+                          is_finish ? "finish" : "token", m_mid_frame_pause.GetLength()));
   }
   if (is_finish)
   {
@@ -923,7 +961,7 @@ void FifoManager::OnRamWrite()
   m_ram_writes.fetch_add(1, std::memory_order_release);
 }
 
-void FifoManager::OnRamRead(const u8* data, u32 size)
+void FifoManager::OnRamRead(const u8* data, u32 size, LateReadCheck::Kind kind)
 {
   if (!IsGameAhead())
     return;
@@ -941,15 +979,20 @@ void FifoManager::OnRamRead(const u8* data, u32 size)
     m_late_finish = finish;
   }
   m_late_from_mid_frame |= finish == PixelEngineManager::NO_ADDRESS;
-  m_late_reads.Add(data, size);
+  m_late_reads.Add(data, size, kind);
 }
 
 void FifoManager::OnFrameDone()
 {
-  if (m_late_reads.HasChanged())
+  if (const LateReadCheck::Read* const read = m_late_reads.FindChanged())
   {
     (m_late_from_mid_frame ? m_changed_mid_frames : m_changed_frames)
         .fetch_add(1, std::memory_order_release);
+    LogNotice(fmt::format(
+        "The game changed {} (at {:08x}, {} bytes) that had only just been read. For a while, it "
+        "waits for the video thread {}.",
+        GetName(read->kind), GetVirtualAddress(m_system.GetMemory(), read->data), read->size,
+        m_late_from_mid_frame ? "in the middle of each frame" : "at the end of each frame"));
   }
   m_late_reads.Clear();
   m_late_finish = PixelEngine::PixelEngineManager::NO_ADDRESS;

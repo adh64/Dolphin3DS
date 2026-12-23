@@ -173,6 +173,8 @@ public:
   void SetCPStatusFromCPU();
   // The CPU is about to write bursts to its FIFO.
   void PrepareGatherPipeBursts();
+  // Whether what the game sends goes to the FIFO that the GPU reads, with room for this much.
+  bool HasRoomInFifo(u32 size) const;
   // The CPU has written this many bytes to its FIFO, in whole bursts.
   void GatherPipeBursted(u32 size);
   void UpdateInterrupts(u64 userdata);

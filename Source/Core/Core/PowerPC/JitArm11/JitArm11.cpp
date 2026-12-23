@@ -253,6 +253,8 @@ bool JitArm11::Init()
   m_sample_ticks = 0;
   m_block_samples.clear();
   m_call_tree.Clear();
+  m_reported_activities = {};
+  m_reported_details.clear();
   m_compiled_blocks = 0;
   m_compiled_hot_blocks = 0;
   m_first_runs = 0;
@@ -1062,8 +1064,8 @@ void JitArm11::EmitExitStores(const RegState& regs, const LiveSet& live)
     STR(BASE_REGS[regs.pipe_base], PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
   if (regs.pipe_unchecked == 0)
     return;
-  TST(EmitReadGatherPipePointer(regs.pipe_base, R1), Operand2::Imm(GPFifo::GATHER_PIPE_BATCH_SIZE));
-  BL(m_send_gather_pipe, CC_NE);
+  EmitCompareWithBatch(EmitReadGatherPipePointer(regs.pipe_base, R1));
+  BL(m_send_gather_pipe, CC_HS);
 }
 
 void JitArm11::EmitExit(const RegState& regs, u32 destination, u32 cycles, const LiveSet& live)

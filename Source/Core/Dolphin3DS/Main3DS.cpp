@@ -21,6 +21,7 @@
 
 #include <fmt/format.h>
 
+#include "Common/CTR/BackgroundLog.h"
 #include "Common/CTR/CTRInclude.h"
 #include "Common/CTR/CTRMemory.h"
 #include "Common/CTR/Cores.h"
@@ -243,14 +244,13 @@ public:
     using FrameSkip::Phase;
     const Interval interval{m_last_logged, Read(progress)};
     const auto& fifo = Core::System::GetInstance().GetCommandProcessor().GetFifo();
-    NOTICE_LOG_FMT(
-        VIDEO,
+    std::string text = fmt::format(
         "Profile: {:.2f}% speed for {:.0f} s, {:.2f} of {:.2f} frames/s drawn\n  Video {:.1f}%: "
         "commands {:.1f}% state {:.1f}% vertices {:.1f}% textures {:.1f}% copies {:.1f}% 3DS GPU "
         "{:.1f}%\n  Each frame: {:.0f} draws in {:.0f} batches, {:.1f}k triangles, {:.1f} "
         "textures\n"
         "  {:.0f}k commands/s, FIFO {} KiB, {:.0f} KiB/s in {:.0f} pieces/s\n"
-        "  The CPU waited {:.1f}% of the time:{}\n  Video core events {}",
+        "  The CPU waited {:.1f}% of the time:{}\n  Sound:{}\n  Video core events {}",
         interval.Speed(), interval.Seconds(), interval.PerSecond(&Counters::frames_drawn),
         interval.PerSecond(&Counters::frames_drawn) + interval.PerSecond(&Counters::frames_skipped),
         interval.Share(&Counters::video_us), interval.VideoShare(Phase::Commands),
@@ -264,7 +264,9 @@ public:
             10,
         interval.PerSecond(&Counters::fifo_bytes) / 1024.0,
         interval.PerSecond(&Counters::fifo_pieces), interval.Share(&Counters::cpu_wait_us),
-        interval.DescribeWaits(), CpuProfile::DescribeEvents(CpuProfile::Core::Video));
+        interval.DescribeWaits(), interval.DescribeSound(),
+        CpuProfile::DescribeEvents(CpuProfile::Core::Video));
+    Common::CTR::BackgroundLog::Write(Common::Log::LogType::VIDEO, std::move(text));
     m_last_logged = interval.now;
   }
 
@@ -292,6 +294,11 @@ private:
     // How often the emulated CPU waited for each FrameSkip::CpuWait, and for how many microseconds.
     std::array<u32, FrameSkip::NUM_CPU_WAITS> waits;
     std::array<u32, FrameSkip::NUM_CPU_WAITS> wait_times;
+
+    u32 sound_count;
+    u32 sound_voices;
+    u32 sound_time;
+    u32 sound_delay;
 
     // How often the two threads were found doing what.
     std::array<u32, CpuProfile::NUM_ACTIVITIES> cpu_samples;
@@ -325,6 +332,10 @@ private:
             .frames_skipped = get(FrameSkip::s_frames_skipped),
             .waits = waits,
             .wait_times = wait_times,
+            .sound_count = get(CpuProfile::s_sound_work.count),
+            .sound_voices = get(CpuProfile::s_sound_work.voices),
+            .sound_time = get(CpuProfile::s_sound_work.time),
+            .sound_delay = get(CpuProfile::s_sound_work.delay),
             .cpu_samples = CpuProfile::GetSamples(),
             .video_samples = CpuProfile::GetVideoSamples()};
   }
@@ -373,11 +384,24 @@ private:
         if (count == 0)
           continue;
         fmt::format_to(std::back_inserter(text), " {} {:.1f}% ({:.1f}/s)",
-                       Dolphin3DS::TraceReport::GetName(static_cast<FrameSkip::CpuWait>(i)),
+                       FrameSkip::GetName(static_cast<FrameSkip::CpuWait>(i)),
                        (now.wait_times[i] - before.wait_times[i]) / (Seconds() * 10'000.0),
                        count / Seconds());
       }
       return text;
+    }
+    std::string DescribeSound() const
+    {
+      const u32 count = now.sound_count - before.sound_count;
+      if (count == 0)
+        return " not on another core";
+      const auto average = [count](u32 total) { return double(total) / count; };
+      return fmt::format(" {:.1f} times/s, {:.2f} ms each (at most {:.2f}) for {:.1f} voices, "
+                         "started after {:.3f} ms",
+                         count / Seconds(), average(now.sound_time - before.sound_time) / 1000.0,
+                         CpuProfile::s_sound_work.longest_time.exchange(0) / 1000.0,
+                         average(now.sound_voices - before.sound_voices),
+                         average(now.sound_delay - before.sound_delay) / 1000.0);
     }
     double CpuShare(CpuProfile::Activity activity) const
     {
@@ -570,8 +594,10 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   // Draw at least every fourth frame.
   FrameSkip::s_max_skip = 3;
 
+  Common::CTR::BackgroundLog::Start();
   if (!BootManager::BootCore(system, std::move(boot), wsi))
   {
+    Common::CTR::BackgroundLog::Stop();
     Screen::Print("\x1b[31mBoot failed.\x1b[0m\nPress B.\n");
     WaitForKeys(KEY_B);
     Dolphin3DS::Present::LeaveEmulationMode();
@@ -582,8 +608,10 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   // Speed is measured from emulated CPU time here rather than from Dolphin's own speed meter,
   // which needs two samples within one second and so goes blank below ~0.1% speed.
   constexpr u64 PANEL_INTERVAL_MS = 1000;
-  // Reports of the speed and of what takes the time, in dolphin.log.
-  constexpr u64 PROFILE_INTERVAL_MS = 60'000;
+  // Reports of the speed and of what takes the time, in dolphin.log: the first after a minute, in
+  // case the game doesn't get much further.
+  constexpr u64 FIRST_PROFILE_MS = 60'000;
+  constexpr u64 PROFILE_INTERVAL_MS = 300'000;
   constexpr size_t NUM_TRACE_ENTRIES = 200;
   static_assert(FrameSkip::NUM_PHASES <= CpuProfile::MAX_VIDEO_PHASES);
   CpuProfile::Start(&FrameSkip::s_phase);
@@ -593,7 +621,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
                             double(system.GetSystemTimers().GetTicksPerSecond()),
             .frames = Dolphin3DS::Present::GetFrameCount()};
   };
-  u64 last_profile = osGetTime();
+  u64 next_profile = osGetTime() + FIRST_PROFILE_MS;
   u64 last_tick = osGetTime();
   LoadPanel::Progress last_progress = get_progress();
   LoadPanel load_panel(last_progress);
@@ -603,7 +631,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     JitArm11::RequestProfile();
     load_panel.Log(get_progress());
     Dolphin3DS::TraceReport::Log(trace);
-    last_profile = osGetTime();
+    next_profile = osGetTime() + PROFILE_INTERVAL_MS;
   };
   size_t logged_heap_use = 0;
   bool first_sample = true;
@@ -696,7 +724,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       last_progress = progress;
       last_tick = now;
     }
-    if (now - last_profile >= PROFILE_INTERVAL_MS)
+    if (now >= next_profile)
       log_profile(NUM_TRACE_ENTRIES);
     gspWaitForVBlank();
   }
@@ -721,6 +749,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   Core::Stop(system);
   Core::Shutdown(system);
   CpuProfile::Stop();
+  Common::CTR::BackgroundLog::Stop();
   FrameSkip::s_max_skip = 0;
   Dolphin3DS::Present::LeaveEmulationMode();
   Screen::LeaveGameLayout();

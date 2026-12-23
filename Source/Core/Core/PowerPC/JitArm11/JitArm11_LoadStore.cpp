@@ -100,8 +100,8 @@ u32 SignExt16(u32 value)
   return static_cast<u32>(static_cast<s32>(static_cast<s16>(value)));
 }
 
-// The buffer of the gather pipe has room for many times 32 bytes, so its fill level doesn't have
-// to be checked after every write.
+// There is room for many times 32 bytes where the gather pipe's data goes, so it doesn't have to be
+// checked after every write whether there's a batch.
 constexpr u32 MAX_UNCHECKED_BYTES = GPFifo::GATHER_PIPE_EXTRA_SIZE / 4;
 
 // The cached addresses of the RAM.
@@ -757,8 +757,8 @@ void JitArm11::FinishFarGatherPipeWrite(Reg pointer, const KeptRegs& kept, const
 {
   // The main path doesn't know about this: the pointer has to be right in both places.
   STR(pointer, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
-  TST(pointer, Operand2::Imm(GPFifo::GATHER_PIPE_BATCH_SIZE));
-  B(done, CC_EQ);
+  EmitCompareWithBatch(pointer);
+  B(done, CC_LO);
   EmitGatherPipeCall(kept);
   B(done);
 }
@@ -774,14 +774,20 @@ void JitArm11::EmitAppend(Reg pointer, const StoreValue& value, u32 size)
     STRB(reg, pointer, 1, Indexing::Post);
 }
 
-// In the main path: sends what's in the buffer if there's a batch. Uses R0-R3.
+// CC_HS if there's a batch. Uses R2.
+void JitArm11::EmitCompareWithBatch(Reg pointer)
+{
+  LDR(R2, PPC_REG, PPCSTATE_OFF(gather_pipe_limit));
+  CMP(pointer, Op(R2));
+}
+
+// In the main path: sends what there is if it's a batch. Uses R0-R3.
 void JitArm11::EmitGatherPipeCheck()
 {
   static_assert(GPFifo::GATHER_PIPE_BATCH_SIZE + MAX_UNCHECKED_BYTES + sizeof(u64) <=
                 GPFifo::GATHER_PIPE_EXTRA_SIZE);
-  TST(EmitReadGatherPipePointer(m_regs.pipe_base, R1),
-      Operand2::Imm(GPFifo::GATHER_PIPE_BATCH_SIZE));
-  const FixupBranch send = B(CC_NE);
+  EmitCompareWithBatch(EmitReadGatherPipePointer(m_regs.pipe_base, R1));
+  const FixupBranch send = B(CC_HS);
   AddFarCode(send, [this, kept = GetKeptRegs(), done = MarkReturnPoint()] {
     EmitGatherPipeCall(kept);
     B(done);

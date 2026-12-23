@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 #include "Common/CommonTypes.h"
@@ -78,6 +79,17 @@ enum class CpuWait : u32
                 // ahead
 };
 constexpr u32 NUM_CPU_WAITS = 11;
+
+constexpr std::string_view GetName(CpuWait reason)
+{
+  // In the order of CpuWait.
+  constexpr std::array<std::string_view, NUM_CPU_WAITS> NAMES{
+      "last frame", "full FIFO", "in step",   "register",     "reads off",   "breakpoint",
+      "mid-frame",  "long wait", "RAM write", "changed data", "just passed",
+  };
+  const auto index = static_cast<size_t>(reason);
+  return index < NAMES.size() ? NAMES[index] : "?";
+}
 
 // How often it waited for each of them, and for how many microseconds.
 struct CpuWaits

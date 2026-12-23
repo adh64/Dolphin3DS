@@ -47,7 +47,7 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 
 | Lines | What they say |
 | --- | --- |
-| `Profile:` | Once a minute, and when you stop the game: the speed, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, and a tree of the functions that call each other with the share of the time that each of them takes |
+| `Profile:` | After a minute, then every five minutes, and when you stop the game: the speed since the last of these reports, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, where its branches usually lead, and a tree of the functions that call each other with the share of the time that each of them takes |
 | `Drawing code:` | What Boost found each time you tapped SELECT: the functions that it leaves out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
 | `Trace:` | What both of them did in the last few frames, with the time of each step |
 | `Picture:` | What was on the screen when you held SELECT to stop: what the game drew, in which order, and with which colours, lights, textures and blending |
@@ -55,6 +55,7 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 | `Invalid read`, `Invalid write` | The game used an address where there's nothing, so the emulator has probably made a mistake somewhere before. With the place in the game's code, the CPU's registers, the functions that led there, their code and the memory around it |
 | `Input:` | Your buttons, on their way from the 3DS to the game |
 | `CPU speed`, `CPU settings` | How many cycles the 3DS's CPU needs for some instructions, and how fast its caches and its memory are |
+| `Caches of the` | Which of the two settings for the CPU's caches is faster in this game (see below) |
 
 It also lists what holds Dolphin's memory each time that has grown by 4 MB.
 
@@ -286,7 +287,8 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   frame while the video core still draws the last one. It's never more than one frame ahead.
   * A game may change a frame's data as soon as it hears that the chip is done with it. Dolphin3DS
     looks again at some of what the video core has read late. If the game has changed that, both stay
-    in step for a while, and `dolphin.log` says so.
+    in step for a while, and `dolphin.log` says so. Large textures don't count, as a game that plays a
+    movie changes those all the time.
   * Both also stay in step while the video core writes something to the emulated RAM, such as a screen
     copy that the game reads.
   * If the game has nothing to do but wait for the video core, it goes on as soon as that sends it an
@@ -299,10 +301,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
 * **Auto frameskip:** after each frame, Dolphin3DS works out whether drawing holds the game back: whether
   the emulated CPU waits for the video core for more than 4% of the time, and for longer than it has
   to spare. As long as that's so, it skips up to 3 frames after each one that it draws.
-* **Command FIFO:** the emulated CPU hands over the game's commands 512 bytes at a time, and the
-  video thread takes up to 4 KB of them at a time. Dolphin does both for every 32 bytes, and that
-  bookkeeping took longer than most commands. Everything the game could notice it by, such as a
-  hardware register, hands over the rest first.
+* **Command FIFO:** the game's commands go straight to where the video thread reads them, in emulated
+  RAM, instead of a buffer from which they would be copied. The emulated CPU tells the video thread
+  about them 2 KB at a time, and that takes up to 4 KB of them at a time. Dolphin does both for every
+  32 bytes, and that bookkeeping took longer than most commands. Everything the game could notice it
+  by, such as a hardware register, hands over the rest first.
 * **Reading the commands:** with the 3DS GPU renderer, one short loop reads the game's graphics
   commands right where the game wrote them. Dolphin copies them first, and keeps the state of its
   own shaders and pipelines up to date with each of them, which nothing here needs.
@@ -310,10 +313,18 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   second, mostly to count. Here they wake up when something happens that the game can see, and
   catch up on the counting when it looks.
 * **Sound mixing:** a real console's DSP mixes the game's sounds beside its CPU. Here, core 3 does. The
-  game gets the DSP's answer about as late as on a real console, and never has to wait for the
-  mixing. 240 made-up games got exactly the same sound with and without that on a PC. The GameCube's
+  game gets the DSP's answer about as late as on a real console, or once the mixing is done. It only
+  has to wait if that isn't the case until shortly before the next piece of sound. 240 made-up games
+  got exactly the same sound with and without that on a PC. The GameCube's
   AX sound ucode also reads, resamples and mixes whole blocks of samples at once. If core 3 can't be
   used, the emulated CPU's core mixes in between.
+* **CPU caches:** a game's code is much larger than the 16 KB that the CPU can get at quickly. In Sonic
+  Adventure 2's intro, it waited 29% of the time for more of it. When new code comes in, the 3DS's
+  system lets the CPU throw out one line of the old code after the other. It could also throw out
+  random ones. While a game runs, Dolphin3DS switches between both ten times a second for 48 seconds,
+  compares how long an instruction takes, and leaves it at the faster one. It does so again every few
+  minutes, as the game may be doing something else by then, and it puts the system's setting back when
+  the game stops.
 * **Wii Remote at rest:** the emulated Wii Remote sends its movements to the game 200 times a second.
   In Mario Galaxy 2, working out how it moves, tilts and points took half of all the time that the
   console's timed events need. Now that's only done again when the Circle Pad, the C-Stick or the

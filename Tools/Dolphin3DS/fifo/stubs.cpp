@@ -113,6 +113,15 @@ void MemoryManager::CopyToEmu(u32 address, const void* data, size_t size)
   }
   memcpy(g_ram + address, data, size);
 }
+u8* MemoryManager::GetPointerForRange(u32 address, size_t size) const
+{
+  if (address >= RAM_SIZE || size > RAM_SIZE - address)
+  {
+    printf("outside of RAM: %x %zx\n", address, size);
+    exit(1);
+  }
+  return g_ram + address;
+}
 }  // namespace Memory
 namespace Fifo
 {

@@ -395,7 +395,7 @@ const C3D_Tex* LoadTexture(u32 texmap, float (&scale)[2])
 
   const FrameSkip::PhaseScope phase(FrameSkip::Phase::Textures);
   if (!unit.texImage1.cache_manually_managed)
-    Core::System::GetInstance().GetFifo().OnRamRead(src, size);
+    Core::System::GetInstance().GetFifo().OnRamRead(src, size, Fifo::LateReadCheck::Kind::Texture);
   if (!known || !HasContents(texture, src, size))
   {
     s_decoded.resize(std::max(s_decoded.size(), size_t(expanded_width) * expanded_height * 4));
@@ -465,7 +465,8 @@ std::optional<u32> GetOnlyTexel(u32 texmap)
       Core::System::GetInstance().GetMemory().GetSpanForAddress(unit.texImage3.image_base << 5);
   if (span.size() < size)
     return std::nullopt;
-  Core::System::GetInstance().GetFifo().OnRamRead(span.data(), size);
+  Core::System::GetInstance().GetFifo().OnRamRead(span.data(), size,
+                                                  Fifo::LateReadCheck::Kind::Texture);
 
   s_decoded.resize(std::max(s_decoded.size(), size_t(expanded_width) * expanded_height * 4));
   TexDecoder_Decode(s_decoded.data(), span.data(), int(expanded_width), int(expanded_height),

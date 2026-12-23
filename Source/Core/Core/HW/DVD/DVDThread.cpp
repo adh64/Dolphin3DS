@@ -303,8 +303,8 @@ void DVDThread::WaitForLateRead()
   if (HasResult(m_late_reads.front()))
     return;
 
-  const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Events,
-                                             reinterpret_cast<uintptr_t>(m_finish_late_reads));
+  namespace CpuProfile = Common::CTR::CpuProfile;
+  const CpuProfile::Scope scope(CpuProfile::Activity::Wait, CpuProfile::FOR_DISC);
   FrameTrace::Add(FrameTrace::Event::WaitForDisc);
   do
     m_result_queue.WaitForData();

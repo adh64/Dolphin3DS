@@ -223,6 +223,12 @@ const char* const KIND_NAMES[] = {
     "DrawDone", "SetDrawDone", "NoRetrace",  "Token",    "Poll",      "TwoFifos",    "Copies",
     "Skipping", "Rewriting",   "MidRetrace", "LateWait", "LateToken", "MidRewriting"};
 
+// A game that changes what the GPU is reading may send it nonsense, and then wait forever for an
+// answer to a command that was lost.
+struct GaveUp
+{
+};
+
 struct Stats
 {
   u64 frames = 0, ahead = 0, waits = 0, idles = 0, finishes = 0, suspends = 0;
@@ -304,12 +310,12 @@ private:
   // As MMU.cpp does before each access to a hardware register.
   void W16(u32 a, u32 v)
   {
-    m_pipe.FastCheckGatherPipe();
+    m_pipe.LeaveFifo();
     m_mmio.Write<u16>(m_system, a, static_cast<u16>(v));
   }
   void W32(u32 a, u32 v)
   {
-    m_pipe.FastCheckGatherPipe();
+    m_pipe.LeaveFifo();
     m_mmio.Write<u32>(m_system, a, v);
   }
   u16 R16(u32 a)
@@ -334,6 +340,8 @@ private:
   // The OS has nothing to run: its idle loop, which Dolphin notices.
   void Idle()
   {
+    if (g_alerts != 0 && m_kind == Kind::MidRewriting)
+      throw GaveUp{};
     ++m_stats.idles;
     m_timing.Idle();
     m_timing.Advance();
@@ -1099,7 +1107,14 @@ int main(int argc, char** argv)
     Stats stats;
     {
       auto game = std::make_unique<Game>(system, random, kind);
-      game->Run(1 + random(frames));
+      try
+      {
+        game->Run(1 + random(frames));
+      }
+      catch (const GaveUp&)
+      {
+        printf("%s gave up\n", g_what.c_str());
+      }
       stats = game->m_stats;
     }
     const double seconds = std::chrono::duration<double>(Clock::now() - start).count();

@@ -149,6 +149,9 @@ struct PowerPCState
   // gather pipe pointer for JIT access
   StoredPointer gather_pipe_ptr{};
   StoredPointer gather_pipe_base_ptr{};
+#ifdef __3DS__
+  StoredPointer gather_pipe_limit{};  // from here on, there's a batch
+#endif
 
   // General purpose registers. r1 = stack pointer. (Aligned for loads and stores of two.)
   alignas(8) StoredGPR gpr[32]{};
