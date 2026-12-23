@@ -1,0 +1,75 @@
+diff -ru a/Core/CoreTiming.cpp b/Core/CoreTiming.cpp
+--- a/Core/CoreTiming.cpp
++++ b/Core/CoreTiming.cpp
+@@ -578,7 +578,7 @@
+     // When the FIFO is processing data we must not advance because in this way
+     // the VI will be desynchronized. So, We are waiting until the FIFO finish and
+     // while we process only the events required by the FIFO.
+-    m_system.GetFifo().FlushGpu();
++    m_system.GetFifo().FlushGpu(FrameSkip::CpuWait::LongWait);
+   }
+ 
+   auto& ppc_state = m_system.GetPPCState();
+diff -ru a/Core/HW/GPFifo.cpp b/Core/HW/GPFifo.cpp
+--- a/Core/HW/GPFifo.cpp
++++ b/Core/HW/GPFifo.cpp
+@@ -92,6 +92,7 @@
+   size_t processed;
+   for (processed = 0; pipe_count >= GATHER_PIPE_SIZE; processed += GATHER_PIPE_SIZE)
+   {
++    system.GetCommandProcessor().PrepareGatherPipeBursts();
+     // copy the GatherPipe
+     memory.CopyToEmu(processor_interface.m_fifo_cpu_write_pointer, m_gather_pipe + processed,
+                      GATHER_PIPE_SIZE);
+diff -ru a/VideoCommon/CommandProcessor.cpp b/VideoCommon/CommandProcessor.cpp
+--- a/VideoCommon/CommandProcessor.cpp
++++ b/VideoCommon/CommandProcessor.cpp
+@@ -336,13 +336,9 @@
+   mmio->Register(base | FIFO_READ_POINTER_HI, fifo_read_hi_r, fifo_read_hi_w);
+ }
+ 
+-void CommandProcessorManager::GatherPipeBursted()
++void CommandProcessorManager::PrepareGatherPipeBursts()
+ {
+-  SetCPStatusFromCPU();
+-
+   auto& processor_interface = m_system.GetProcessorInterface();
+-
+-  // if we aren't linked, we don't care about gather pipe data
+   if (!m_cp_ctrl_reg.GPLinkEnable)
+   {
+     if (IsOnThread(m_system) && !m_system.GetFifo().UseDeterministicGPUThread())
+@@ -353,9 +349,21 @@
+           (processor_interface.m_fifo_cpu_base == m_fifo.CPBase.load(std::memory_order_relaxed)) &&
+           m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > 0)
+       {
+-        m_system.GetFifo().FlushGpu();
++        m_system.GetFifo().FlushGpu(FrameSkip::CpuWait::LongWait);
+       }
+     }
++  }
++}
++
++void CommandProcessorManager::GatherPipeBursted()
++{
++  SetCPStatusFromCPU();
++
++  auto& processor_interface = m_system.GetProcessorInterface();
++
++  // if we aren't linked, we don't care about gather pipe data
++  if (!m_cp_ctrl_reg.GPLinkEnable)
++  {
+     m_system.GetFifo().RunGpu();
+     return;
+   }
+diff -ru a/VideoCommon/CommandProcessor.h b/VideoCommon/CommandProcessor.h
+--- a/VideoCommon/CommandProcessor.h
++++ b/VideoCommon/CommandProcessor.h
+@@ -171,6 +171,7 @@
+ 
+   void SetCPStatusFromGPU();
+   void SetCPStatusFromCPU();
++  void PrepareGatherPipeBursts();
+   void GatherPipeBursted();
+   void UpdateInterrupts(u64 userdata);
+   void UpdateInterruptsFromVideoBackend(u64 userdata);

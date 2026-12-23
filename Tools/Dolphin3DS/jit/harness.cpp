@@ -1,0 +1,1520 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Runs PowerPC programs with Dolphin's interpreter and with the real JitArm11 (generated ARM code
+// in a simulator), and compares registers and memory.
+//
+//   jit ELF...                      programs of guest-programs, which end by themselves
+//   jit self ROUNDS SEED ELF...     programs that check themselves, with interrupts at random times
+//   jit fuzz SEED COUNT             random programs; with COUNT = 1, it shows the program
+//   jit time COUNT SEED             the time base register
+//   jit hot LOG [ADDRESS...]        compiles the blocks of a game that dolphin.log lists
+//
+// README.md lists the most useful settings (environment variables).
+#include <cinttypes>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <elf.h>
+#include <malloc.h>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <string>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <vector>
+
+#include "Common/GekkoDisassembler.h"
+#include "Common/Logging/Log.h"
+#include "Common/Swap.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/Core.h"
+#include "Core/CoreTiming.h"
+#include "Core/HW/CPU.h"
+#include "Core/HW/GPFifo.h"
+#include "Core/HW/Memmap.h"
+#include "Core/HW/SystemTimers.h"
+#include "Core/PowerPC/Interpreter/Interpreter.h"
+#include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
+#include "Core/PowerPC/JitArm11/JitArm11.h"
+#include "Core/PowerPC/JitArm11/JitArm11Memory.h"
+#include "Core/PowerPC/JitInterface.h"
+#include "Core/PowerPC/MMU.h"
+#include "Core/PowerPC/PPCAnalyst.h"
+#include "Core/PowerPC/PPCSymbolDB.h"
+#include "Core/PowerPC/PowerPC.h"
+#include "Core/System.h"
+#include "arm/armsim.h"
+#include "harness.h"
+
+static ArmSimulator g_sim;
+static u8* g_region = nullptr;
+static size_t g_region_size = 4 * 1024 * 1024;
+alignas(16) static u8 g_stack[0x80000];
+static u32 g_flushes = 0, g_line_flushes = 0;
+
+// FARSPLIT=1: what if the code beside the main path was somewhere else? Only for the cache model.
+static const bool g_far_split = getenv("FARSPLIT");
+static void PlaceBlock(const void* begin, const void* end);
+
+namespace JitArm11Memory
+{
+u8* GetCodeRegion(size_t* size)
+{
+  *size = g_region_size;
+  return g_region;
+}
+void FlushCode(const void* begin, const void* end, std::span<u8* const> patches)
+{
+  g_flushes++;
+  g_sim.FlushCode(begin, end);
+  g_line_flushes += u32(patches.size());
+  for (const u8* const patch : patches)
+    g_sim.FlushCode(patch, patch + 4);
+  if (g_far_split)
+    PlaceBlock(begin, end);
+  if (getenv("DUMPALL"))  // every block as it was compiled, even if it's erased later
+  {
+    char name[64];
+    snprintf(name, sizeof name, "/tmp/jitseq_%03u.bin", g_flushes);
+    printf("jitseq_%03u: %08x, %u bytes at %08x\n", g_flushes,
+           Core::System::GetInstance().GetPPCState().pc, u32((const u8*)end - (const u8*)begin),
+           u32(uintptr_t(begin)));
+    FILE* f = fopen(name, "wb");
+    fwrite(begin, 1, (const u8*)end - (const u8*)begin, f);
+    fclose(f);
+  }
+}
+bool IsEndiannessKept(u8*)
+{
+  return true;
+}
+void* AllocateTable(size_t size)
+{
+  void* const table = memalign(4096, size);
+  memset(table, 0, size);
+  g_sim.readable.push_back(
+      {u32(uintptr_t(table)), u32(uintptr_t(table)) + u32(size), "dispatch table"});
+  return table;
+}
+void FreeTable(void* table)
+{
+  free(table);
+}
+void StartCatchingAborts(FindExitFunction find_exit, void* context)
+{
+  g_sim.find_exit = find_exit;
+  g_sim.find_exit_context = context;
+}
+void StopCatchingAborts()
+{
+  g_sim.find_exit = nullptr;
+}
+bool BeginRiskyTest()
+{
+  return !getenv("NOTRAPS");
+}
+void EndRiskyTest()
+{
+}
+// In the simulator, all other memory is out of reach.
+bool IsUnmapped(u32 address, u32 size)
+{
+  for (const auto* ranges : {&g_sim.writable, &g_sim.readable})
+    for (const ArmSimulator::Range& range : *ranges)
+      if (range.begin < u64{address} + size && address < range.end)
+      {
+        fprintf(stderr, "%08x-%08x isn't free: %s\n", address, address + size, range.name);
+        return false;
+      }
+  return true;
+}
+}  // namespace JitArm11Memory
+
+bool g_all_hot = !getenv("TIERS");
+
+void ArmSimEnterCode(const u8* code, void* context, const u8* entry)
+{
+  g_sim.r[0] = (u32)(uintptr_t)context;
+  g_sim.r[1] = (u32)(uintptr_t)entry;
+  g_sim.r[13] = (u32)(uintptr_t)(g_stack + sizeof(g_stack));
+  for (int i = 4; i < 12; i++)
+    g_sim.r[i] = 0x44440000 + i;
+  g_sim.Run((u32)(uintptr_t)code);
+}
+
+static u64 g_prof[16];
+static const char* const PROF_NAMES[16] = {"gprLDR", "gprSTR", "crLDR", "crSTR", "pcSTR",   "downc",
+                                           "xer",    "spr",    "fprLD", "fprST", "stOther", "table",
+                                           "memLD",  "memST",  "rev",   "alu/br"};
+// HOTPC=1: how often each instruction ran and how many cycles went by until the next one.
+struct PcCost
+{
+  u32 count;
+  u64 cycles;
+};
+static std::vector<PcCost> g_pc_costs;
+static u32 g_last_pc_offset = ~0u;
+static u64 g_last_pc_time = 0;
+static void CountPc(const ArmSimulator& sim)
+{
+  const u32 offset = (sim.r[15] - (u32)(uintptr_t)g_region) / 4;
+  if (g_last_pc_offset < g_pc_costs.size())
+  {
+    g_pc_costs[g_last_pc_offset].count++;
+    g_pc_costs[g_last_pc_offset].cycles += sim.now - g_last_pc_time;
+  }
+  g_last_pc_offset = offset;
+  g_last_pc_time = sim.now;
+}
+static std::map<u32, u64> g_call_targets;  // CALLS=1
+static u32 g_common_counts[256];           // of the instructions in the dispatcher
+static std::map<std::pair<u32, u32>, u32> g_missed_returns;  // wanted and popped address -> count
+static void ProfileInsn(ArmSimulator& sim, uint32_t insn)
+{
+  using PowerPC::PowerPCState;
+  if (!g_pc_costs.empty())
+    CountPc(sim);
+  const u32 common_offset = sim.r[15] - (u32)(uintptr_t)g_region;
+  if (common_offset < sizeof g_common_counts)
+    g_common_counts[common_offset / 4]++;
+  if (common_offset == 4)
+    g_missed_returns[{sim.r[0], sim.r[2]}]++;
+  int cat = 15;
+  const bool word = (insn & 0x0C000000) == 0x04000000 && !((insn & (1u << 25)) && (insn & 0x10));
+  const bool half = (insn & 0x0E000090) == 0x00000090 && ((insn >> 5) & 3) != 0;
+  const bool vfp = (insn & 0x0E000E00) == 0x0C000A00 && (insn & 0x0F200000) == 0x0D000000;
+  if ((insn & 0x0FFF0FF0) == 0x06BF0F30 || (insn & 0x0FFF0FF0) == 0x06BF0FB0 ||
+      (insn & 0x0FFF0FF0) == 0x06FF0FB0)
+    cat = 14;
+  else if (word || half || vfp)
+  {
+    const uint32_t rn = (insn >> 16) & 0xF;
+    const bool load = insn & (1u << 20), up = insn & (1u << 23);
+    const uint32_t imm = word ? (insn & 0xFFF) :
+                         half ? (((insn >> 4) & 0xF0) | (insn & 0xF)) :
+                                (insn & 0xFF) * 4;
+    const uint32_t off = up ? imm : 0u - imm;
+    const bool is_state = rn == 4, is_table = rn == 6;
+    const uint32_t off2 = off + (is_state ? offsetof(PowerPCState, cr) : 0);
+#define off off2
+    if (is_table)
+      cat = 11;
+    else if (is_state)
+    {
+#define IN(field)                                                                                  \
+  (off >= offsetof(PowerPCState, field) &&                                                         \
+   off < offsetof(PowerPCState, field) + sizeof(PowerPCState::field))
+      if (IN(gpr))
+        cat = load ? 0 : 1;
+      else if (IN(cr))
+        cat = load ? 2 : 3;
+      else if (IN(pc) || IN(npc))
+        cat = 4;
+      else if (IN(downcount))
+        cat = 5;
+      else if (IN(xer_ca) || IN(xer_so_ov))
+        cat = 6;
+      else if (IN(spr) || IN(lr) || IN(ctr))
+        cat = 7;
+      else if (IN(ps))
+        cat = load ? 8 : 9;
+      else
+        cat = 10;
+#undef off
+    }
+    else if (rn == 5 || rn == 13)
+      cat = 10;
+    else
+      cat = load ? 12 : 13;
+  }
+  g_prof[cat]++;
+}
+static void PrintProfile(u64 ticks)
+{
+  for (int i = 0; i < 16; ++i)
+    printf("%s %.2f  ", PROF_NAMES[i], (double)g_prof[i] / ticks);
+  printf("\n");
+  memset(g_prof, 0, sizeof g_prof);
+  if (!g_pc_costs.empty())
+  {
+    FILE* f = fopen("/tmp/hotpc.txt", "w");
+    for (size_t i = 0; i < g_pc_costs.size(); ++i)
+      if (g_pc_costs[i].count != 0)
+        fprintf(f, "%08x %08x %u %llu\n", (u32)(uintptr_t)g_region + u32(i) * 4,
+                ((const u32*)g_region)[i], g_pc_costs[i].count,
+                (unsigned long long)g_pc_costs[i].cycles);
+    fclose(f);
+  }
+  if (getenv("COMMON"))
+  {
+    // Runs of instructions that ran equally often.
+    for (u32 i = 0; i < 256; ++i)
+      if (g_common_counts[i] != 0 && (i == 0 || g_common_counts[i] != g_common_counts[i - 1]))
+        printf("  +%03x: %u\n", i * 4, g_common_counts[i]);
+    std::vector<std::pair<u32, std::pair<u32, u32>>> misses;
+    for (const auto& [addresses, count] : g_missed_returns)
+      misses.push_back({count, addresses});
+    std::sort(misses.rbegin(), misses.rend());
+    for (size_t i = 0; i < misses.size() && i < 25; ++i)
+      printf("  return to %08x, but the last call came from %08x: %u\n", misses[i].second.first,
+             misses[i].second.second, misses[i].first);
+    g_missed_returns.clear();
+    FILE* f = fopen("/tmp/common.bin", "wb");
+    fwrite(g_region, 1, 0x400, f);
+    fclose(f);
+  }
+  memset(g_common_counts, 0, sizeof g_common_counts);
+}
+
+struct HarnessAccess
+{
+  static const JitBlock* BlockAt(const u8* code)
+  {
+    return JitArm11::GetHeader((u8*)code - sizeof(JitArm11::BlockHeader))->block;
+  }
+  static JitArm11BlockCache& Blocks(JitArm11& j) { return j.m_block_cache; }
+  static void Prepare(JitArm11& j) { j.PrepareToRun(); }
+  static void Step(JitArm11& j) { j.RunBlock(); }
+  // The time base stands still.
+  template <typename Jit>
+  static void StopTime(Jit& j)
+  {
+    if constexpr (requires { j.m_context.time_scale; })  // (Older ones have the interpreter do it.)
+      j.m_context.time_scale = 0;
+  }
+  static size_t HotBlocks(JitArm11& j) { return j.m_hot_blocks.size(); }
+  // The tests are about compiled code, so everything is compiled the first time, unless
+  // FIRSTRUNS=1.
+  template <typename Jit>
+  static void SkipFirstRuns(Jit& j)
+  {
+    if constexpr (requires { j.m_interprets_first_runs; })
+      j.m_interprets_first_runs = getenv("FIRSTRUNS") != nullptr;
+  }
+  // The way that a hot block would take if it was compiled now.
+  static std::string DescribePath(JitArm11& j, u32 address)
+  {
+    const u32 next = j.analyzer.AnalyzeUsualPath(address, &j.code_block, &j.m_code_buffer,
+                                                 {j.m_branch_history, j.m_hot_blocks, true});
+    std::string text;
+    char part[64];
+    const u32 count = j.code_block.m_num_instructions;
+    for (u32 i = 0; i < count;)
+    {
+      u32 n = i + 1;
+      while (n < count && j.m_code_buffer[n].address == j.m_code_buffer[n - 1].address + 4)
+        ++n;
+      snprintf(part, sizeof part, " %x-%x", j.m_code_buffer[i].address & 0xFFFFFF,
+               (j.m_code_buffer[n - 1].address & 0xFFFFFF) + 4);
+      text += part;
+      i = n;
+    }
+    snprintf(part, sizeof part, ", last %08x, then %x%s", j.m_code_buffer[count - 1].inst.hex,
+             next & 0xFFFFFF, j.m_hot_blocks.contains(next) ? " (hot)" : "");
+    return text + part;
+  }
+  // Made-up memories of where branches went and who called functions: right, wrong and impossible
+  // ones.
+  static void GuessWays(JitArm11& j, u32 seed, u32 percent, u32 begin, u32 end, u32 (*read)(u32))
+  {
+    std::mt19937 rng(seed);
+    const auto U = [&](u32 n) { return u32(rng() % n); };
+    j.m_branch_history.Clear();
+    for (u32 a = begin; a < end; a += 4)
+    {
+      const u32 i = read(a), op = i >> 26;
+      if (U(100) >= percent)
+        continue;
+      const u32 sure = U(3), somewhere = begin + 4 * U((end - begin) / 4);
+      if (op == 16 || op == 18)
+      {
+        const u32 offset = op == 16 ? u32(s32(s16(i & 0xFFFC))) : u32(s32(i << 6) >> 6) & ~3u;
+        const u32 target = (i & 2) ? offset : a + offset;
+        if (op == 18)
+        {
+          if (i & 1)
+            for (u32 n = 0; n < 1 + 3 * sure; ++n)
+              j.m_branch_history.AddCall(target, U(5) ? a : somewhere);
+          continue;
+        }
+        const u32 next = U(12) == 0 ? somewhere : U(2) ? target : a + 4;
+        for (u32 n = 0; n < 1 + 3 * sure; ++n)
+          j.m_branch_history.Add(a, U(5) ? next : a + 4);
+      }
+      else if (op == 19 && ((i >> 1) & 0x3FF) % 512 == 16)
+        for (u32 n = 0; n < 1 + 3 * sure; ++n)
+          j.m_branch_history.Add(a, U(5) ? somewhere : a + 4);
+    }
+  }
+  static bool IsInHotRing(JitArm11& j, const JitBlock& b)
+  {
+    return b.near_begin >= j.m_hot_code.begin && b.near_begin < j.m_hot_code.end;
+  }
+  // What it learned about the program so far.
+  static void Forget(JitArm11& j)
+  {
+    j.m_format_notes.clear();
+    j.m_gqr_failures.clear();
+    j.m_access_targets.clear();
+    j.m_steady_losses = {};
+    j.m_so_possible = false;
+  }
+};
+
+static void PlaceBlock(const void* begin, const void* end)
+{
+  const u8* const code = (const u8*)begin;
+  if (code < g_region + 0x1000 || (uintptr_t(code) & 7) != 0)
+    return;
+  const JitBlock* const b = HarnessAccess::BlockAt(code);
+  if (!b || (u8*)b < (u8*)0x10000 || b->near_begin != code - 8 || b->near_end != end ||
+      !b->far_begin)
+    return;
+  if (g_sim.places.empty())
+  {
+    g_sim.places.resize(g_region_size / 4);
+    for (size_t i = 0; i < g_sim.places.size(); ++i)
+      g_sim.places[i] = (u32)(uintptr_t)g_region + 4 * i;
+  }
+  // Two rows for blocks of the usual kind and two for the hot ones, wherever the ring is.
+  static u32 near_place[2]{0x50000000, 0x60000000}, far_place[2]{0x58000000, 0x68000000};
+  const bool hot = code >= g_region + g_region_size * 3 / 4;
+  static const int mode = atoi(getenv("FARSPLIT"));
+  static bool moved = false;
+  if (!std::exchange(moved, true))  // LAYOUT=seed: layouts differ by luck, so look at several
+  {
+    std::mt19937 rng(getenv("LAYOUT") ? atoi(getenv("LAYOUT")) : 0);
+    for (u32* place : {near_place, far_place})
+      for (int i = 0; i < 2; ++i)
+        place[i] += (rng() & 0xFFFFF) * 4;
+  }
+  if (mode == 2)
+    near_place[hot] = (near_place[hot] + 31 & ~31u) - 8;  // the header lies in the line before
+  if (mode == 3)
+    near_place[hot] = (near_place[hot] + 15 & ~15u) - 8;
+  if (mode == 4)
+    near_place[hot] -= 8;  // no header
+  for (const u8* p = b->near_begin; p < b->near_end; p += 4)
+  {
+    u32& place = p < b->far_begin || mode >= 2 ? near_place[hot] : far_place[hot];
+    g_sim.places[(p - g_region) / 4] = place;
+    place += 4;
+  }
+}
+
+static Core::System* g_system;
+static PowerPC::PowerPCState* g_ppc;
+static JitArm11* g_jit;
+static u8* g_ram;
+static u8* g_exram;
+static constexpr u32 RAM_SIZE = 0x01800000, EXRAM_SIZE = 0x04000000;
+static constexpr u32 END_PC = 0x80002F00;  // "b ." here ends a program
+
+static const char* g_phase = "setup";
+
+static JitBlock* FindBlock(u32 host_pc)
+{
+  JitBlock* found = nullptr;
+  if (!g_jit)
+    return nullptr;
+  HarnessAccess::Blocks(*g_jit).RunOnBlocks(
+      Core::CPUThreadGuard{*g_system}, [&](const JitBlock& b) {
+        if ((u32)(uintptr_t)b.near_begin <= host_pc && host_pc < (u32)(uintptr_t)b.near_end)
+          found = const_cast<JitBlock*>(&b);
+      });
+  return found;
+}
+
+static void DumpBlock(const JitBlock& b, FILE* f)
+{
+  char name[64];
+  snprintf(name, sizeof name, "/tmp/jitblk_%08x.bin", b.effectiveAddress);
+  FILE* o = fopen(name, "wb");
+  fwrite(b.near_begin, 1, b.near_end - b.near_begin, o);
+  fclose(o);
+  fprintf(f, "  block %08x (%u PPC instructions, %d bytes of code) saved to %s\n",
+          b.effectiveAddress, b.originalSize, (int)(b.near_end - b.near_begin), name);
+  auto& mmu = g_system->GetMMU();
+  u32 a = b.effectiveAddress;
+  for (u32 i = 0; i < b.originalSize && i < 64; i++, a += 4)
+  {
+    const u32 op = Common::swap32(g_ram + (a & 0x01FFFFFF));
+    fprintf(f, "    %08x: %08x  %s\n", a, op,
+            Common::GekkoDisassembler::Disassemble(op, a).c_str());
+  }
+}
+
+static void SimFail(ArmSimulator& sim, const char* what, u32 v)
+{
+  fflush(stdout);
+  fprintf(stderr, "ARM simulator failure in %s: %s (%08x) at %08x, PPC pc=%08x npc=%08x lr=%08x\n",
+          g_phase, what, v, sim.r[15], g_ppc->pc, g_ppc->npc, (u32)LR(*g_ppc));
+  for (int i = 0; i < 16; i++)
+    fprintf(stderr, " r%d=%08x%s", i, sim.r[i], i % 8 == 7 ? "\n" : "");
+  fprintf(stderr, " srr0=%08x srr1=%08x msr=%08x exceptions=%x ctr=%08x r1=%08x r3=%08x\n",
+          g_ppc->spr[26], g_ppc->spr[27], g_ppc->msr.Hex, g_ppc->Exceptions, (u32)CTR(*g_ppc),
+          (u32)g_ppc->gpr[1], (u32)g_ppc->gpr[3]);
+  for (int i = 0; i < 24; i++)
+  {
+    const int k = (sim.hist + ArmSimulator::HIST - 24 + i) % ArmSimulator::HIST;
+    fprintf(stderr, "  %08x: %08x\n", sim.hist_pc[k], sim.hist_insn[k]);
+  }
+  const int last = (sim.hist + ArmSimulator::HIST - 1) % ArmSimulator::HIST;
+  if (JitBlock* b = FindBlock(sim.hist_pc[last]))
+    DumpBlock(*b, stderr);
+  fflush(stderr);
+  _exit(3);
+}
+
+static void OnSegv(int, siginfo_t* info, void* uc)
+{
+  const auto* c = static_cast<ucontext_t*>(uc);
+  fprintf(stderr, "SIGSEGV at %p (eip %08x)\n", info->si_addr, (u32)c->uc_mcontext.gregs[REG_EIP]);
+  SimFail(g_sim, "host segfault", (u32)(uintptr_t)info->si_addr);
+}
+
+// Timer events: stop when the program reached END_PC, and optionally raise decrementer exceptions.
+static CoreTiming::EventType* g_ev_poll;
+static CoreTiming::EventType* g_ev_irq;
+static CPU::State* g_cpu_state;
+static u64 g_irq_period = 0;
+static u32 g_irq_jitter = 0;  // a seed: interrupts come at irregular times
+static u64 g_max_ticks = 0;
+static u64 g_irqs = 0;
+static bool g_timeout;
+static u32 g_poll_period = 5000;
+bool g_ref_nonfused = false;   // the interpreter rounds the products of multiply-adds, like the JIT
+bool g_nan_to_zero = false;    // fctiw of a NaN
+bool g_saw_subnormal = false;  // the interpreter had to do with a subnormal single
+
+// (From fuzz.inc) How often the event changes the format of FPRs: the JIT has to cope with any.
+static u32 g_format_changes = 0;
+static u32 g_format_seed = 1;
+static void ChangeFormats()
+{
+  const auto next = [] { return (g_format_seed = g_format_seed * 1664525 + 1013904223) >> 8; };
+  if (g_format_changes == 0 || next() % 100 >= g_format_changes)
+    return;
+  const u32 which = next() % 3 == 0 ? next() & next() & next() :
+                    next() % 3 == 0 ? ~0u :
+                                      1u << (next() % 32);
+  const u32 to_double = next() % 4 == 0 ? 0 : next() % 4 == 0 ? ~0u : next();
+  for (u32 i = 0; i < 32; ++i)
+  {
+    if (!(which >> i & 1))
+      continue;
+    if (to_double >> i & 1)
+      g_ppc->ps.MakePS0Double(i);
+    else
+      g_ppc->ps.MakePS0Single(i);
+  }
+}
+
+// WARM=n: for the first n ticks, slices of WARMSLICE ticks, so that all the usual code gets hot
+// soon, then the statistics start from 0.
+static u64 g_warm_until = 0;
+static u64 g_measured_since = 0;
+static void ResetStatistics()
+{
+  g_sim.insns = g_sim.calls = g_sim.entries = g_sim.loads = g_sim.stores = 0;
+  for (u64& t : g_sim.ready)
+    t = 0;
+  for (u64& t : g_sim.sready)
+    t = 0;
+  g_sim.now = 0;
+  g_sim.c_stall = g_sim.c_branch = g_sim.c_icache = g_sim.c_dcache = 0;
+  g_sim.good_returns = g_sim.bad_returns = 0;
+  g_sim.l1i.misses = g_sim.l1d.misses = 0;
+  memset(g_prof, 0, sizeof g_prof);
+  memset(g_common_counts, 0, sizeof g_common_counts);
+  g_call_targets.clear();
+}
+
+static void PollEvent(Core::System& system, u64, s64)
+{
+  ChangeFormats();
+  if (g_warm_until && !strcmp(g_phase, "jit") && system.GetCoreTiming().GetTicks() > g_warm_until)
+  {
+    g_warm_until = 0;
+    g_poll_period = 10000;
+    ResetStatistics();
+    g_measured_since = system.GetCoreTiming().GetTicks();
+    for (PcCost& c : g_pc_costs)
+      c = {};
+  }
+  // (If an interrupt is still to be taken, the next time.)
+  if ((g_ppc->pc & 0x3FFFFFFF) == (END_PC & 0x3FFFFFFF) &&
+      ((g_ppc->Exceptions & EXCEPTION_DECREMENTER) == 0 || !g_ppc->msr.EE))
+  {
+    *g_cpu_state = CPU::State::Stepping;
+    return;
+  }
+  if (g_max_ticks && system.GetCoreTiming().GetTicks() > g_max_ticks)
+  {
+    g_timeout = true;
+    *g_cpu_state = CPU::State::Stepping;
+    return;
+  }
+  system.GetCoreTiming().ScheduleEvent(g_poll_period, g_ev_poll);
+}
+static void IrqEvent(Core::System& system, u64, s64)
+{
+  if ((g_ppc->pc & 0x3FFFFFFF) != (END_PC & 0x3FFFFFFF))
+  {
+    g_ppc->Exceptions |= EXCEPTION_DECREMENTER;
+    g_irqs++;
+  }
+  u64 next = g_irq_period;
+  if (g_irq_jitter)
+  {
+    g_irq_jitter = g_irq_jitter * 1664525 + 1013904223;
+    next = 1 + next / 4 + (g_irq_jitter >> 8) % (next * 3 / 2);
+  }
+  system.GetCoreTiming().ScheduleEvent(next, g_ev_irq);
+}
+
+extern std::vector<unsigned char> g_gather;
+struct Snapshot
+{
+  std::vector<u8> state, ram, exram, gather;
+  void Take(size_t ram_bytes)
+  {
+    gather = g_gather;
+    // What's still in the buffer.
+    gather.insert(gather.end(), (u8*)g_ppc->gather_pipe_base_ptr, (u8*)g_ppc->gather_pipe_ptr);
+    state.assign((u8*)g_ppc, (u8*)g_ppc + sizeof(*g_ppc));
+    ram.assign(g_ram, g_ram + ram_bytes);
+  }
+  void Restore() const
+  {
+    g_gather.clear();
+    memcpy((void*)g_ppc, state.data(), state.size());
+    memcpy(g_ram, ram.data(), ram.size());
+  }
+  const PowerPC::PowerPCState& S() const { return *(const PowerPC::PowerPCState*)state.data(); }
+};
+
+static bool Near(u64 a, u64 b, double rel)
+{
+  double x, y;
+  memcpy(&x, &a, 8);
+  memcpy(&y, &b, 8);
+  if (x != x && y != y)
+    return true;
+  if (x == y)
+    return true;
+  return std::fabs(x - y) <= std::fabs(x) * rel;
+}
+
+static double g_fp_tolerance = 0;
+
+// Compiled programs follow the calling convention, so the JIT may leave anything in what that
+// leaves undefined (as it does unless ABI=0).
+static bool g_abi_compare = false;
+static bool g_abi = false;
+
+static std::string Compare(const Snapshot& ref, const Snapshot& jit, bool check_ram = true)
+{
+  std::string diff;
+  char buf[256];
+  static const std::set<std::string> undefined = {"r0",  "r5",  "r6",  "r7",  "r8",  "r9",
+                                                  "r10", "r11", "r12", "cr0", "cr5", "cr6",
+                                                  "cr7", "ca",  "lr",  "ctr"};
+  const auto &a = ref.S(), &b = jit.S();
+  auto add = [&](const char* name, u32 x, u32 y) {
+    if (g_abi_compare && undefined.count(name))
+      return;
+    if (x != y)
+    {
+      snprintf(buf, sizeof buf, "  %s: interpreter %08x jit %08x\n", name, x, y);
+      diff += buf;
+    }
+  };
+  add("pc", a.pc, b.pc);
+  for (int i = 0; i < 32; i++)
+  {
+    char n[8];
+    snprintf(n, sizeof n, "r%d", i);
+    add(n, a.gpr[i], b.gpr[i]);
+  }
+  for (int i = 0; i < 8; i++)
+  {
+    char n[8];
+    snprintf(n, sizeof n, "cr%d", i);
+    add(n, a.cr.GetField(i), b.cr.GetField(i));
+  }
+  add("ca", a.xer_ca, b.xer_ca);
+  add("gather pipe bytes", ref.gather.size(), jit.gather.size());
+  if (ref.gather != jit.gather && ref.gather.size() == jit.gather.size())
+  {
+    int shown = 0;
+    for (size_t i = 0; i < ref.gather.size() && shown < 4; ++i)
+      if (ref.gather[i] != jit.gather[i])
+      {
+        // Same exceptions as for memory, but here nothing is aligned: only small differences count.
+        if (g_fp_tolerance || (ref.gather[i] ^ jit.gather[i]) == 0x40 ||
+            (ref.gather[i] ^ jit.gather[i]) == 0x08 || (ref.gather[i] & 0x7F) == 0 ||
+            (jit.gather[i] & 0x7F) == 0)
+          continue;
+        snprintf(buf, sizeof buf, "  gather pipe byte %zu: interpreter %02x jit %02x\n", i,
+                 ref.gather[i], jit.gather[i]);
+        diff += buf;
+        shown++;
+      }
+  }
+  add("so_ov", a.xer_so_ov, b.xer_so_ov);
+  add("stringctrl", a.xer_stringctrl, b.xer_stringctrl);
+  add("msr", a.msr.Hex, b.msr.Hex);
+
+  add("fpscr.low", a.fpscr.Hex & 0xFF, b.fpscr.Hex & 0xFF);
+  add("lr", LR(a), LR(b));
+  add("ctr", CTR(a), CTR(b));
+  for (u32 s : {26u, 27u, 272u, 273u, 274u, 275u, 912u, 913u, 914u, 915u, 916u, 917u, 918u, 919u,
+                1008u, 268u, 269u})
+  {
+    if (g_irq_period && (s == 26 || s == 27 || (s >= 272 && s <= 275)))
+      continue;  // depend on where the interrupts came
+    if (s == 26 && g_fp_tolerance && a.spr[s] - b.spr[s] < 0x100)
+      continue;  // FP unavailable: loops check for that before the first round
+    snprintf(buf, sizeof buf, "spr%u", s);
+    const std::string n = buf;
+    add(n.c_str(), a.spr[s], b.spr[s]);
+  }
+  for (int i = 0; i < 32; i++)
+    for (int h = 0; h < 2; h++)
+    {
+      if (g_abi_compare && i != 1 && i < 14)
+        continue;
+      const u64 x = h ? a.ps[i].PS1AsU64() : a.ps[i].PS0AsU64();
+      const u64 y = h ? b.ps[i].PS1AsU64() : b.ps[i].PS0AsU64();
+      if (h && g_irq_period && g_poll_period == 5000)
+        continue;  // the interrupt handler only keeps ps0
+      if (x == y || (g_fp_tolerance && Near(x, y, g_fp_tolerance)))
+        continue;
+      if ((x ^ y) == 0x0008000000000000ull && (x & 0x7FF0000000000000ull) == 0x7FF0000000000000ull)
+        continue;  // on the PC, functions that return doubles make NaNs quiet
+      const auto same_single = [](u32 p, u32 q) {
+        return p == q || ((p ^ q) == 0x80000000 && (p & 0x7FFFFFFF) > 0x7F800000);
+      };
+      if (g_fp_tolerance && same_single(x >> 32, y >> 32) && same_single(u32(x), u32(y)))
+        continue;  // two singles read as a double: the sign of NaNs doesn't matter
+      if (g_fp_tolerance && (y << 1) == (0x7FF0000000000000ull << 1) &&
+          (x & 0x7FF0000000000000ull) >= 0x5FE0000000000000ull)
+        continue;  // the estimate for a subnormal double, which the JIT takes for 0
+      snprintf(buf, sizeof buf, "  f%d.ps%d: interpreter %016" PRIx64 " jit %016" PRIx64 "\n", i, h,
+               x, y);
+      diff += buf;
+    }
+  if (check_ram && ref.ram != jit.ram)
+  {
+    int shown = 0;
+    for (size_t i = 0; i < ref.ram.size() && shown < 8; i += 4)
+      if (memcmp(&ref.ram[i], &jit.ram[i], 4) != 0)
+      {
+        if (i >= 0x1800 && i < 0x1900)
+          continue;  // the interrupt handler's save area
+        // The stack of functions that have returned: some save arguments they didn't get.
+        if (const u32 sp = u32(a.gpr[1]) & 0x01FFFFFF; g_abi_compare && i < sp && i + 0x8000 >= sp)
+          continue;
+        if (g_fp_tolerance)
+        {
+          const u32 x = Common::swap32(&ref.ram[i]), y = Common::swap32(&jit.ram[i]);
+          float f, g;
+          memcpy(&f, &x, 4);
+          memcpy(&g, &y, 4);
+          if (std::fabs(f - g) <= std::fabs(f) * 1e-6f)
+            continue;
+          if (i >= 4 && memcmp(&ref.ram[i & ~7], &jit.ram[i & ~7], 4) == 0)
+            continue;  // the low half of a double
+        }
+        snprintf(buf, sizeof buf, "  [%08x]: interpreter %08x jit %08x\n", (u32)i + 0x80000000,
+                 Common::swap32(&ref.ram[i]), Common::swap32(&jit.ram[i]));
+        diff += buf;
+        shown++;
+      }
+  }
+  return diff;
+}
+
+static void SetupBats(bool wii)
+{
+  auto& s = *g_ppc;
+  s.spr[SPR_IBAT0U] = 0x80001FFF;
+  s.spr[SPR_IBAT0L] = 0x00000002;
+  s.spr[SPR_DBAT0U] = 0x80001FFF;
+  s.spr[SPR_DBAT0L] = 0x00000002;
+  // (The uncached mirrors, but without WIMG's W and I: writes there of less than a word would leave
+  // more of the register in memory.)
+  s.spr[SPR_DBAT1U] = 0xC0001FFF;
+  s.spr[SPR_DBAT1L] = 0x00000002;
+  s.spr[SPR_DBAT3U] = 0xE00001FE;
+  s.spr[SPR_DBAT3L] = 0xE0000002;  // the locked cache
+  if (wii)
+  {
+    s.spr[SPR_HID4] = 0x82000000;  // SBE: the extra BATs
+    s.spr[SPR_IBAT4U] = 0x90001FFF;
+    s.spr[SPR_IBAT4L] = 0x10000002;
+    s.spr[SPR_DBAT4U] = 0x90001FFF;
+    s.spr[SPR_DBAT4L] = 0x10000002;
+    s.spr[SPR_DBAT5U] = 0xD0001FFF;
+    s.spr[SPR_DBAT5L] = 0x10000002;
+  }
+  s.spr[SPR_HID0] = 0x0011C464;
+  s.spr[SPR_HID2] = 0xE0000000;  // LSQE | WPE | PSE
+  g_system->GetMMU().DBATUpdated();
+  g_system->GetMMU().IBATUpdated();
+}
+
+static u32 ReadGuest32(u32 a)
+{
+  return Common::swap32(g_ram + (a & 0x01FFFFFF));
+}
+static void WriteGuest32(u32 a, u32 v)
+{
+  v = Common::swap32(v);
+  memcpy(g_ram + (a & 0x01FFFFFF), &v, 4);
+}
+
+extern std::vector<unsigned char> g_gather;
+extern unsigned g_gather_overflows;
+
+static void InitGuest(u32 msr)
+{
+  g_system->GetPowerPC().Reset();
+  g_system->GetGPFifo().Init();
+  SetupBats(true);
+  g_ppc->msr.Hex = msr;
+  g_system->GetPowerPC().MSRUpdated();
+  WriteGuest32(END_PC, 0x48000000);  // b .
+}
+
+// Runs the current guest state to the end. Returns emulated ticks.
+static u64 RunCore(bool use_jit)
+{
+  auto& ct = g_system->GetCoreTiming();
+  ct.RemoveAllEvents(g_ev_poll);
+  ct.RemoveAllEvents(g_ev_irq);
+  g_ppc->downcount = 0;
+  ct.GetGlobals().slice_length = 0;
+  ct.ScheduleEvent(g_poll_period, g_ev_poll);
+  if (g_irq_period)
+    ct.ScheduleEvent(g_irq_period, g_ev_irq);
+  g_timeout = false;
+  const u64 start = ct.GetTicks();
+  *g_cpu_state = CPU::State::Running;
+  g_phase = use_jit ? "jit" : "interpreter";
+  if (use_jit)
+    g_jit->Run();
+  else if (const char* watch = getenv("WATCH"))  // which instructions change this word of MEM1
+  {
+    const u8* const word = g_ram + (strtoul(watch, nullptr, 16) & 0x01FFFFFC);
+    u32 last = Common::swap32(word);
+    while (*g_cpu_state == CPU::State::Running)
+    {
+      const u32 pc = g_ppc->pc;
+      const u32 inst = Common::swap32(g_ram + (pc & 0x01FFFFFC));
+      g_system->GetInterpreter().SingleStep();
+      if (const u32 value = Common::swap32(word); value != last)
+      {
+        printf("  %08x: %-28s %08x -> %08x  (lr %08x, r1 %08x)\n", pc,
+               Common::GekkoDisassembler::Disassemble(inst, pc).c_str(), last, value, LR(*g_ppc),
+               u32(g_ppc->gpr[1]));
+        last = value;
+      }
+    }
+  }
+  else if (getenv("TRACEPC"))  // every instruction that isn't followed by the next one
+  {
+    while (*g_cpu_state == CPU::State::Running)
+    {
+      const u32 pc = g_ppc->pc, exceptions = g_ppc->Exceptions, msr = g_ppc->msr.Hex;
+      g_system->GetInterpreter().SingleStep();
+      if (g_ppc->pc != pc + 4 || g_ppc->Exceptions != exceptions || g_ppc->msr.Hex != msr)
+        printf("  %08x -> %08x: msr %08x -> %08x, exceptions %x -> %x, srr0 %08x, srr1 %08x, lr "
+               "%08x\n",
+               pc, g_ppc->pc, msr, g_ppc->msr.Hex, exceptions, g_ppc->Exceptions, g_ppc->spr[26],
+               g_ppc->spr[27], LR(*g_ppc));
+    }
+  }
+  else
+    g_system->GetInterpreter().Run();
+  return ct.GetTicks() - start;
+}
+
+static void InitSystem()
+{
+  struct sigaction sa
+  {
+  };
+  sa.sa_sigaction = OnSegv;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  static u8 altstack[65536];
+  stack_t ss{};
+  ss.ss_sp = altstack;
+  ss.ss_size = sizeof altstack;
+  sigaltstack(&ss, nullptr);
+  sigaction(SIGSEGV, &sa, nullptr);
+
+  // In .bss, like on the 3DS: close enough to the C++ functions for BL.
+  alignas(4096) static u8 region[4 * 1024 * 1024];
+  g_region = region;
+  g_sim.on_fail = SimFail;
+  g_sim.Init(g_region, g_region_size);
+  g_sim.returns_64 = [](u32 t) {
+    using namespace JitArm11Helpers;
+    return t == (u32)(uintptr_t)&ReadU64Helper || t == (u32)(uintptr_t)&ReciprocalPairHelper ||
+           t == (u32)(uintptr_t)&ReciprocalSquareRootHelper ||
+           t == (u32)(uintptr_t)&ReciprocalSquareRootPairHelper;
+  };
+  // Subnormal numbers count as 0, as in the 3DS's RunFast mode.
+  __builtin_ia32_ldmxcsr(__builtin_ia32_stmxcsr() | 0x8040);
+
+  auto& system = Core::System::GetInstance();
+  g_system = &system;
+  system.SetIsWii(true);
+  system.GetMemory().Init();
+  g_ram = system.GetMemory().GetRAM();
+  g_exram = system.GetMemory().GetEXRAM();
+  g_ppc = &system.GetPPCState();
+  system.GetCoreTiming().Init();
+  Config::Init();
+  if (!getenv("ACC"))
+    Config::SetCurrent(Config::MAIN_ACCURATE_FMADDS, false);
+  Config::SetCurrent(Config::MAIN_JIT_CALLING_CONVENTION, g_abi);
+  if (getenv("COMPAT"))
+    Config::SetCurrent(Config::MAIN_JIT_COMPATIBLE, true);
+  const auto range = [](const void* begin, size_t size, const char* name) {
+    return ArmSimulator::Range{(u32)(uintptr_t)begin, (u32)((uintptr_t)begin + size), name};
+  };
+  g_sim.writable = {
+      range(g_ppc, sizeof(*g_ppc), "PowerPCState"),
+      range(g_ram, RAM_SIZE, "MEM1"),
+      range(g_exram, EXRAM_SIZE, "MEM2"),
+      range(g_stack, sizeof(g_stack), "stack"),
+      range(&system.GetGPFifo(), sizeof(system.GetGPFifo()), "gather pipe"),
+      range(system.GetMemory().GetL1Cache(), system.GetMemory().GetL1CacheSize(), "L1"),
+  };
+  g_sim.readable = {range(g_region, g_region_size, "code")};
+  // While the JIT tests data aborts, its code writes to variables of the function that does it.
+  u8 here;
+  g_sim.writable.push_back(range(&here - 0x10000, 0x10000, "test"));
+  auto& timing = system.GetCoreTiming().GetGlobals();
+  timing.last_OC_factor_inverted = 1.0f;
+  timing.fake_TB_start_value = 0x0000000123456789ull;
+  g_sim.readable.push_back(range(&timing, sizeof timing, "timing"));
+  system.GetPowerPC().Init(PowerPC::CPUCore::JITARM11);
+  g_sim.writable.pop_back();
+  g_jit = static_cast<JitArm11*>(system.GetJitInterface().GetCore());
+  if (!g_jit)
+  {
+    fprintf(stderr, "no JIT\n");
+    _exit(4);
+  }
+  if (SystemTimers::TIMER_RATIO != 12)
+    HarnessAccess::StopTime(*g_jit);
+  HarnessAccess::SkipFirstRuns(*g_jit);
+  g_cpu_state = const_cast<CPU::State*>(system.GetCPU().GetStatePtr());
+  g_ev_poll = system.GetCoreTiming().RegisterEvent("poll", PollEvent);
+  g_ev_irq = system.GetCoreTiming().RegisterEvent("irq", IrqEvent);
+  g_sim.readable.push_back(range(g_jit, sizeof(*g_jit), "JitArm11"));
+  // (A bit for each cache line of the memory that code can be in.)
+  g_sim.readable.push_back(range(static_cast<JitBase*>(g_jit)->GetBlockCache()->GetBlockBitSet(),
+                                 (0x02000000 + 0x04000000 + 0x02000000 + 0x40000) / 32 / 8 + 256,
+                                 "blocks"));
+  if (getenv("VERBOSE"))
+    for (const auto* ranges : {&g_sim.writable, &g_sim.readable})
+      for (const ArmSimulator::Range& r : *ranges)
+        printf("%08x-%08x %s\n", r.begin, r.end, r.name);
+}
+
+static bool LoadElf(const char* path, u32* entry)
+{
+  FILE* f = fopen(path, "rb");
+  if (!f)
+  {
+    perror(path);
+    return false;
+  }
+  std::vector<u8> d;
+  u8 buf[65536];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+    d.insert(d.end(), buf, buf + n);
+  fclose(f);
+  const auto* eh = (const Elf32_Ehdr*)d.data();
+  *entry = Common::swap32(eh->e_entry);
+  const u32 phoff = Common::swap32(eh->e_phoff), phnum = Common::swap16(eh->e_phnum);
+  for (u32 i = 0; i < phnum; i++)
+  {
+    const auto* ph = (const Elf32_Phdr*)(d.data() + phoff) + i;
+    if (Common::swap32(ph->p_type) != PT_LOAD)
+      continue;
+    const u32 va = Common::swap32(ph->p_vaddr) & 0x01FFFFFF;
+    memset(g_ram + va, 0, Common::swap32(ph->p_memsz));
+    memcpy(g_ram + va, d.data() + Common::swap32(ph->p_offset), Common::swap32(ph->p_filesz));
+  }
+  return true;
+}
+
+static void PrintGuestOutput()
+{
+  // The test runtime appends characters at 0x80003000 (length at 0x80002FFC).
+  const u32 len = ReadGuest32(0x80002FFC);
+  if (len && len < 0x10000)
+    fwrite(g_ram + 0x3000, 1, len, stdout);
+}
+
+struct Stats
+{
+  u64 ppc = 0;
+};
+
+static u64 g_ppc_insns;  // counted by the interpreter run
+
+int RunElf(const char* path, bool jit_only)
+{
+  g_jit->ClearCache();
+  memset(g_ram, 0, RAM_SIZE);
+  InitGuest(0x0000A032);  // EE FP ME IR DR RI... (EE | FP | ME | IR | DR | RI)
+  u32 entry;
+  if (!LoadElf(path, &entry))
+    return 2;
+  g_ppc->pc = g_ppc->npc = entry;
+  g_ppc->gpr[1] = 0x81700000;
+  Snapshot init, ref, jit;
+  init.Take(RAM_SIZE);
+
+  u64 ref_ticks = 0;
+  bool ref_timeout = false;
+  const u64 max_ticks = g_max_ticks;
+  if (!jit_only)
+  {
+    g_max_ticks = max_ticks ? g_system->GetCoreTiming().GetTicks() + max_ticks : 0;
+    ref_ticks = RunCore(false);
+    ref_timeout = g_timeout;
+    ref.Take(RAM_SIZE);
+  }
+  init.Restore();
+  g_jit->ClearCache();
+  g_sim.insns = g_sim.calls = g_sim.now = g_sim.entries = g_sim.loads = g_sim.stores = 0;
+  g_sim.c_stall = g_sim.c_branch = g_sim.c_icache = g_sim.c_dcache = 0;
+  memset(g_sim.ready, 0, sizeof g_sim.ready);
+  memset(g_sim.sready, 0, sizeof g_sim.sready);
+  g_max_ticks = max_ticks ? g_system->GetCoreTiming().GetTicks() + max_ticks : 0;
+  if (getenv("WARM"))
+  {
+    g_warm_until = g_system->GetCoreTiming().GetTicks() + strtoul(getenv("WARM"), nullptr, 0);
+    g_poll_period = getenv("WARMSLICE") ? atoi(getenv("WARMSLICE")) : 300;
+  }
+  u64 jit_ticks = RunCore(true);
+  if (g_measured_since)
+    jit_ticks = g_system->GetCoreTiming().GetTicks() - std::exchange(g_measured_since, 0);
+  g_max_ticks = max_ticks;
+  if (g_timeout && !ref_timeout && !jit_only)
+    printf("%s: only the JIT timed out, at pc %08x\n", path, g_ppc->pc);
+  jit.Take(RAM_SIZE);
+  const bool skip = ref_timeout && g_timeout;
+  std::string diff = jit_only || skip ? "" : Compare(ref, jit);
+  if (getenv("SHOW"))
+    PrintGuestOutput();
+  u64 blocks = 0, bytes = 0, ppc_size = 0;
+  HarnessAccess::Blocks(*g_jit).RunOnBlocks(Core::CPUThreadGuard{*g_system},
+                                            [&](const JitBlock& b) {
+                                              blocks++;
+                                              bytes += b.near_end - b.near_begin;
+                                              ppc_size += b.originalSize;
+                                            });
+  const double t = (double)(jit_ticks ? jit_ticks : 1);
+  if (g_sim.profile)
+    PrintProfile(jit_ticks);
+  if (g_sim.count_stalls)
+  {
+    std::vector<std::pair<u64, std::string>> rows;
+    for (const auto& [who, n] : g_sim.stall_counts)
+      rows.push_back({n, who.first + " -> " + who.second});
+    std::sort(rows.rbegin(), rows.rend());
+    for (size_t i = 0; i < std::min<size_t>(rows.size(), 40); ++i)
+      printf("  %.4f %s\n", rows[i].first / t, rows[i].second.c_str());
+  }
+  if (getenv("TIERS"))
+    printf("  %zu hot blocks\n", HarnessAccess::HotBlocks(*g_jit));
+  if (getenv("TOP") &&
+      !g_pc_costs.empty())  // TOP=n PROFILE=1 HOTPC=1: where the time goes, by block
+  {
+    struct Row
+    {
+      u32 address, size, entries;
+      u64 insns, cycles, end_exits;
+      bool hot;
+      std::string ranges;
+    };
+    std::vector<Row> rows;
+    u64 all = 0, in_blocks = 0, in_hot = 0;
+    double ppc_run = 0, entries = 0, hot_entries = 0;
+    for (PcCost& c : g_pc_costs)
+    {
+      if (c.cycles >> 40)
+        c.cycles = 0;
+      all += c.cycles;
+    }
+    HarnessAccess::Blocks(*g_jit).RunOnBlocks(
+        Core::CPUThreadGuard{*g_system}, [&](const JitBlock& b) {
+          Row row{b.effectiveAddress,
+                  b.originalSize,
+                  0,
+                  0,
+                  0,
+                  0,
+                  HarnessAccess::IsInHotRing(*g_jit, b),
+                  {}};
+          for (const auto& [from, to] : b.physical_addresses)
+          {
+            char text[32];
+            snprintf(text, sizeof text, " %x-%x", from, to);
+            row.ranges += text;
+          }
+          const u32 first = u32(b.near_begin - g_region) / 4, last = u32(b.near_end - g_region) / 4;
+          for (u32 i = first; i < last; ++i)
+          {
+            row.insns += g_pc_costs[i].count;
+            row.cycles += g_pc_costs[i].cycles;
+          }
+          row.entries = g_pc_costs[u32(b.checked_entry - g_region) / 4].count;
+          // How often the main path was left at its end: its last instruction but the dispatcher's
+          // address and call.
+          row.end_exits = g_pc_costs[u32(b.far_begin - g_region) / 4 - 4].count;
+          in_blocks += row.cycles;
+          if (row.hot)
+            in_hot += row.cycles, hot_entries += row.entries;
+          entries += row.entries;
+          rows.push_back(row);
+        });
+    std::sort(rows.begin(), rows.end(),
+              [](const Row& a, const Row& b) { return a.cycles > b.cycles; });
+    printf("  cycles: %.1f%% in blocks, %.1f%% in hot ones; block entries per 1,000 ticks: %.1f, "
+           "of hot ones %.1f\n",
+           in_blocks * 100.0 / all, in_hot * 100.0 / all, entries * 1000 / t,
+           hot_entries * 1000 / t);
+    for (size_t i = 0; i < rows.size() && i < strtoul(getenv("TOP"), nullptr, 0); ++i)
+      printf("  %08x %s %3u instructions, %8u entries, %5.2f%%, per entry %.1f ARM instructions, "
+             "%.1f cycles; %.0f%% leave at the end |%s\n",
+             rows[i].address, rows[i].hot ? "hot" : "   ", rows[i].size, rows[i].entries,
+             rows[i].cycles * 100.0 / all, double(rows[i].insns) / rows[i].entries,
+             double(rows[i].cycles) / rows[i].entries, rows[i].end_exits * 100.0 / rows[i].entries,
+             getenv("BLOCKS") ? rows[i].ranges.c_str() :
+             getenv("PATHS")  ? HarnessAccess::DescribePath(*g_jit, rows[i].address).c_str() :
+                                "");
+    (void)ppc_run;
+  }
+  for (const auto& [target, count] : g_call_targets)
+    printf("  call %08x: %.2f per 1,000 ticks\n", target, count * 1000.0 / t);
+  if (getenv("RETURNS"))
+    printf("  returns: %llu predicted, %llu not; per 1,000 ticks %.1f and %.1f\n",
+           (unsigned long long)g_sim.good_returns, (unsigned long long)g_sim.bad_returns,
+           g_sim.good_returns * 1000 / t, g_sim.bad_returns * 1000 / t);
+  printf("%-28s %s ticks %llu/%llu irqs %llu | ARM insns/tick %.2f est cycles/tick %.2f (stall "
+         "%.2f br %.2f i$ %.2f "
+         "d$ %.2f) calls/ktick %.1f | %llu blocks, %.1f ARM bytes per PPC insn\n",
+         strrchr(path, '/') ? strrchr(path, '/') + 1 : path,
+         skip         ? "time" :
+         diff.empty() ? "ok  " :
+                        "FAIL",
+         (unsigned long long)ref_ticks, (unsigned long long)jit_ticks, (unsigned long long)g_irqs,
+         g_sim.insns / t, g_sim.now / t, g_sim.c_stall / t, g_sim.c_branch / t, g_sim.c_icache / t,
+         g_sim.c_dcache / t, g_sim.calls * 1000.0 / t, (unsigned long long)blocks,
+         (double)bytes / (ppc_size ? ppc_size : 1));
+  if (getenv("HEAP"))
+  {
+    // How often the same instructions were compiled.
+    std::map<u32, int> copies;
+    HarnessAccess::Blocks(*g_jit).RunOnBlocks(Core::CPUThreadGuard{*g_system},
+                                              [&](const JitBlock& b) {
+                                                for (const auto& [from, to] : b.physical_addresses)
+                                                  for (u32 a = from; a < to; a += 4)
+                                                    copies[a]++;
+                                              });
+    printf("  %zu different instructions, compiled %.2f times each\n", copies.size(),
+           double(ppc_size) / copies.size());
+    if (getenv("BLOCKS"))
+      HarnessAccess::Blocks(*g_jit).RunOnBlocks(
+          Core::CPUThreadGuard{*g_system}, [&](const JitBlock& b) {
+            printf("  %08x %3u:", b.effectiveAddress, b.originalSize);
+            for (const auto& [from, to] : b.physical_addresses)
+              printf(" %x-%x", from, to);
+            printf("\n");
+          });
+    // Heap memory that goes with the blocks.
+    const size_t with = mallinfo2().uordblks;
+    g_jit->ClearCache();
+    const size_t without = mallinfo2().uordblks;
+    printf("  heap: %.0f bytes per block, %.0f bytes of code per block, %.1f instructions\n",
+           double(with - without) / blocks, double(bytes) / blocks, double(ppc_size) / blocks);
+    return 0;
+  }
+  if (getenv("JITTIME"))
+  {
+    // How long compiling takes: all blocks again, a few times.
+    std::vector<u32> addresses;
+    HarnessAccess::Blocks(*g_jit).RunOnBlocks(
+        Core::CPUThreadGuard{*g_system},
+        [&](const JitBlock& b) { addresses.push_back(b.effectiveAddress); });
+    timespec a, b;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a);
+    const int rounds = 20;
+    for (int i = 0; i < rounds; ++i)
+    {
+      g_jit->ClearCache();
+      for (const u32 address : addresses)
+      {
+        g_ppc->pc = address;
+        g_jit->Jit(address);
+      }
+    }
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b);
+    const double ns = (b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec);
+    printf("  compiling: %.0f ns per PPC instruction, %.1f us per block (%.0f instructions)\n",
+           ns / rounds / ppc_size, ns / 1000 / rounds / blocks, double(ppc_size) / blocks);
+  }
+  if (!diff.empty())
+    fputs(diff.c_str(), stdout);
+  g_irqs = 0;
+  return diff.empty() ? 0 : 1;
+}
+
+// Compiles the blocks of the "Profile:" lines in a dolphin.log as if a game had come to them, and
+// writes their code to HOTDIR/hot_<address>.bin. With TICKS=n, runs each for about that long.
+// SETUP="r24=80500000 r30=1000 80bd4f58:80600000 ..." sets registers and words.
+static int HotMain(int argc, char** argv)
+{
+  FILE* f = fopen(argv[1], "r");
+  if (!f)
+  {
+    perror(argv[1]);
+    return 2;
+  }
+  InitGuest(0x0000A032);
+  // Code that the log doesn't show returns. Most of what games load into registers are pointers.
+  for (u32 i = 0; i < RAM_SIZE; i += 4)
+    WriteGuest32(0x80000000 | i, i < 0x00A00000 ? 0x4E800020 : 0x80A00000 | (i & 0xFFFC));
+  std::vector<std::pair<u32, std::string>> blocks;
+  static char line[1 << 16];
+  while (fgets(line, sizeof line, f))
+  {
+    u32 address, n = 0;
+    float share;
+    if (line[0] != ' ' && sscanf(line, "%x %f%%", &address, &share) == 2)
+    {
+      blocks.push_back({address, std::string(line, strcspn(line, "\n"))});
+      continue;
+    }
+    // The instructions are in lines like " 005b551c: 7c001fec 38630020".
+    char* p = line;
+    address = strtoul(p, &p, 16);
+    if (line[0] != ' ' || p != line + 9 || *p != ':')
+      continue;
+    for (++p; *p && *p != '\n'; address += 4)
+    {
+      const u32 word = strtoul(p, &p, 16);
+      WriteGuest32(0x80000000 | address, word);
+      ++n;
+      while (*p == ' ')
+        ++p;
+    }
+  }
+  fclose(f);
+  Snapshot init;
+  init.Take(RAM_SIZE);
+  for (const auto& [address, head] : blocks)
+  {
+    bool wanted = argc <= 2;
+    for (int i = 2; i < argc; ++i)
+      wanted |= strtoul(argv[i], nullptr, 16) == address;
+    if (!wanted)
+      continue;
+    init.Restore();
+    g_jit->ClearCache();
+    for (u32 i = 0; i < 32; ++i)
+    {
+      g_ppc->gpr[i] = 0x80E00000 + i * 0x4000;
+      g_ppc->ps[i].SetPS0(1.5 + i);
+      g_ppc->ps[i].SetPS1(2.5 + i);
+    }
+    g_ppc->gpr[1] = 0x81700000;
+    if (const char* setup = getenv("SETUP"))
+    {
+      for (const char* p = setup; *p;)
+      {
+        char* end;
+        if (*p == 'r')
+        {
+          const u32 reg = strtoul(p + 1, &end, 10);
+          g_ppc->gpr[reg] = strtoul(end + 1, &end, 16);
+        }
+        else
+        {
+          const u32 a = strtoul(p, &end, 16);
+          WriteGuest32(a, strtoul(end + 1, &end, 16));
+        }
+        while (*end == ' ')
+          ++end;
+        p = end;
+      }
+    }
+    LR(*g_ppc) = END_PC;
+    g_ppc->pc = g_ppc->npc = address;
+    g_sim.insns = g_sim.calls = g_sim.now = g_sim.entries = g_sim.loads = g_sim.stores = 0;
+    g_sim.c_stall = g_sim.c_branch = g_sim.c_icache = g_sim.c_dcache = 0;
+    memset(g_sim.ready, 0, sizeof g_sim.ready);
+    memset(g_sim.sready, 0, sizeof g_sim.sready);
+    if (getenv("TICKS"))
+    {
+      g_max_ticks = g_system->GetCoreTiming().GetTicks() + strtoul(getenv("TICKS"), nullptr, 0);
+      const double t = (double)RunCore(true);
+      printf("%s | ran %.0f ticks, pc %08x: %.2f insns/tick, est %.2f cycles/tick (stall %.2f br "
+             "%.2f i$ %.2f d$ %.2f), %.1f calls/ktick\n",
+             head.c_str(), t, g_ppc->pc, g_sim.insns / t, g_sim.now / t, g_sim.c_stall / t,
+             g_sim.c_branch / t, g_sim.c_icache / t, g_sim.c_dcache / t, g_sim.calls * 1000.0 / t);
+    }
+    else
+    {
+      HarnessAccess::Prepare(*g_jit);
+      g_jit->Jit(address);
+    }
+    HarnessAccess::Blocks(*g_jit).RunOnBlocks(
+        Core::CPUThreadGuard{*g_system}, [&](const JitBlock& b) {
+          if (b.effectiveAddress != address)
+            return;
+          char name[64];
+          snprintf(name, sizeof name, "%s/hot_%08x.bin",
+                   getenv("HOTDIR") ? getenv("HOTDIR") : "/tmp", address);
+          FILE* out = fopen(name, "wb");
+          fwrite(b.near_begin, 1, b.near_end - b.near_begin, out);
+          fclose(out);
+          if (!getenv("TICKS"))
+            printf("%s | here: %u instructions, %u bytes, %u in the main path\n", head.c_str(),
+                   b.originalSize, u32(b.near_end - b.near_begin),
+                   b.far_begin ? u32(b.far_begin - b.near_begin) : 0);
+        });
+  }
+  return 0;
+}
+
+int FuzzMain(int argc, char** argv);
+
+// Programs that check themselves (guest/os.c), with interrupts at other times in each round. With
+// INTERPRETER=1, by the interpreter. SHOW=1 prints what they say.
+static int SelfMain(int argc, char** argv)
+{
+  const u32 count = strtoul(argv[1], nullptr, 0);
+  const u32 first_seed = strtoul(argv[2], nullptr, 0);
+  const bool use_interpreter = getenv("INTERPRETER") != nullptr;
+  u32 failures = 0;
+  u64 interrupts = 0;
+  for (u32 seed = first_seed; seed < first_seed + count; ++seed)
+  {
+    std::mt19937 rng(seed);
+    const char* path = argv[3 + rng() % (argc - 3)];
+    g_jit->ClearCache();
+    memset(g_ram, 0, RAM_SIZE);
+    memset(g_exram, rng() % 3 ? 0xCD : 0, EXRAM_SIZE);
+    InitGuest(0x0000A032);
+    u32 entry;
+    if (!LoadElf(path, &entry))
+      return 2;
+    g_ppc->pc = g_ppc->npc = entry;
+    g_ppc->gpr[1] = 0x81700000;
+    static const u32 periods[] = {300, 700, 1500, 3000, 7000, 15000, 40000};
+    g_irq_period = periods[rng() % 7] + rng() % 100;
+    g_irq_jitter = rng() | 1;
+    static const u32 slices[] = {150, 300, 1000, 5000};
+    g_poll_period = slices[rng() % 4];
+    g_max_ticks = g_system->GetCoreTiming().GetTicks() + 60'000'000;
+    g_irqs = 0;
+    const u64 ticks = RunCore(!use_interpreter);
+    interrupts += g_irqs;
+    const u32 length = std::min(ReadGuest32(0x80002FFC), 0xC000u);
+    const std::string text((const char*)g_ram + 0x3000, length);
+    if (g_timeout || text.rfind("0 failures", 0) != 0)
+    {
+      ++failures;
+      printf("seed %u: %s, interrupts every %llu, slices %u, %llu ticks%s, pc %08x r1 %08x\n  %s\n",
+             seed, strrchr(path, '/') ? strrchr(path, '/') + 1 : path,
+             (unsigned long long)g_irq_period, g_poll_period, (unsigned long long)ticks,
+             g_timeout ? ", STUCK" : "", g_ppc->pc, u32(g_ppc->gpr[1]), text.c_str());
+    }
+    else if (getenv("SHOW"))
+      printf("seed %u: %s, %llu ticks, %llu interrupts: %s", seed,
+             strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (unsigned long long)ticks,
+             (unsigned long long)g_irqs, text.c_str());
+  }
+  printf("self: %u rounds from seed %u, %u failures, %llu interrupts\n", count, first_seed,
+         failures, (unsigned long long)interrupts);
+  return failures != 0;
+}
+
+// The JIT's code for the time base against Dolphin's formula.
+static int TimeMain(int argc, char** argv)
+{
+  const u32 count = argc > 1 ? strtoul(argv[1], nullptr, 0) : 100000;
+  std::mt19937_64 rng(argc > 2 ? strtoul(argv[2], nullptr, 0) : 1);
+  const auto U = [&](u64 n) { return rng() % n; };
+  auto& ct = g_system->GetCoreTiming();
+  auto& globals = ct.GetGlobals();
+  InitGuest(0x0000A032);
+  ct.Advance();
+  constexpr u32 CODE = 0x80004000;
+  // mftbu r3; mftb r4; mftbu r5; mftb r6; mtspr TBL, r7; mftb r8; b END_PC
+  const u32 code[] = {0x7C6D42E6,
+                      0x7C8C42E6,
+                      0x7CAD42E6,
+                      0x7CCC42E6,
+                      0x7CFC43A6,
+                      0x7D0C42E6,
+                      0x48000000 | ((END_PC - (CODE + 24)) & 0x03FFFFFC)};
+  WriteGuest32(END_PC, 0x48000000);
+  u32 failures = 0, writes = 0;
+  bool with_write = false;
+  for (u32 n = 0; n < count && failures < 5; ++n)
+  {
+    if (n == 0 || U(5000) == 0)
+    {
+      with_write = !with_write;
+      for (u32 i = 0; i < 7; ++i)
+        WriteGuest32(CODE + i * 4, !with_write && (i == 4 || i == 5) ? 0x60000000 : code[i]);
+      g_system->GetJitInterface().InvalidateICache(CODE, 0x20, true);
+    }
+    globals.slice_length = U(3) ? 1 + U(50000) : 1 + U(98000);
+    switch (U(12))
+    {
+    case 0:
+      globals.global_timer = rng() >> (1 + U(63));
+      globals.fake_TB_start_ticks = U(2) ? 0 : U(globals.global_timer + 1);
+      break;
+    case 1:
+      globals.fake_TB_start_value = rng() >> U(64);
+      break;
+    case 2:
+      globals.fake_TB_start_value = (rng() << 32) - U(100000);
+      break;
+    default:
+      globals.global_timer += U(100000);
+      break;
+    }
+    u32 elapsed = U(globals.slice_length);
+    // (It can't have been set later than now.)
+    if (globals.fake_TB_start_ticks > u64(globals.global_timer) + elapsed)
+      globals.fake_TB_start_ticks = globals.global_timer + elapsed - U(elapsed + 1);
+    if (U(20) == 0)  // it was set in this slice
+    {
+      globals.fake_TB_start_ticks = globals.global_timer + U(globals.slice_length);
+      elapsed = globals.fake_TB_start_ticks - globals.global_timer;
+      elapsed += U(globals.slice_length - elapsed);
+    }
+    g_ppc->downcount = globals.slice_length - elapsed;
+    g_ppc->pc = g_ppc->npc = CODE;
+    g_ppc->gpr[7] = u32(rng());
+    const u64 expected = globals.fake_TB_start_value +
+                         (globals.global_timer + elapsed - globals.fake_TB_start_ticks) / 12;
+    HarnessAccess::Prepare(*g_jit);
+    for (u32 i = 0; i < 6 && g_ppc->pc != END_PC && g_ppc->downcount > 0; ++i)
+    {
+      HarnessAccess::Prepare(*g_jit);
+      HarnessAccess::Step(*g_jit);
+    }
+    const u32 hi = u32(expected >> 32), lo = u32(expected);
+    bool ok =
+        g_ppc->gpr[3] == hi && g_ppc->gpr[4] == lo && g_ppc->gpr[5] == hi && g_ppc->gpr[6] == lo;
+    if (ok && with_write && g_ppc->pc == END_PC)
+    {
+      ++writes;
+      ok = g_ppc->gpr[8] - g_ppc->gpr[7] < 3;
+    }
+    if (!ok)
+    {
+      ++failures;
+      printf("%u: timer %lld start %llu/%016llx slice %d elapsed %u: expected %08x %08x, got %08x "
+             "%08x %08x %08x, written %08x, read %08x, pc %08x\n",
+             n, (long long)globals.global_timer, (unsigned long long)globals.fake_TB_start_ticks,
+             (unsigned long long)globals.fake_TB_start_value, globals.slice_length, elapsed, hi, lo,
+             u32(g_ppc->gpr[3]), u32(g_ppc->gpr[4]), u32(g_ppc->gpr[5]), u32(g_ppc->gpr[6]),
+             u32(g_ppc->gpr[7]), u32(g_ppc->gpr[8]), g_ppc->pc);
+    }
+  }
+  printf("time base: %u rounds, %u with a new value, %u failures\n", count, writes, failures);
+  return failures != 0;
+}
+
+int main(int argc, char** argv)
+{
+  if (getenv("PROFILE"))
+    g_sim.profile = ProfileInsn;
+  if (getenv("CALLS"))
+    g_sim.on_call = [](uint32_t target) { ++g_call_targets[target]; };
+  if (getenv("TRACECALLS"))  // every call of C++, with the state at the time
+    g_sim.on_call = [](uint32_t target) {
+      printf("call %08x (r0-r3 %08x %08x %08x %08x): pc %08x msr %08x srr0 %08x srr1 %08x "
+             "exceptions %x\n",
+             target, g_sim.r[0], g_sim.r[1], g_sim.r[2], g_sim.r[3], g_ppc->pc, g_ppc->msr.Hex,
+             g_ppc->spr[26], g_ppc->spr[27], g_ppc->Exceptions);
+    };
+  if (getenv("HOTPC"))
+    g_pc_costs.resize(g_region_size / 4);
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  if (getenv("REGION"))
+    g_region_size = strtoul(getenv("REGION"), nullptr, 0);
+  g_sim.count_stalls = getenv("STALLS");
+  if (getenv("FRESH_ICACHE"))
+    g_sim.strict_icache = false;
+  if (getenv("IRQ"))
+    g_irq_period = strtoul(getenv("IRQ"), nullptr, 0);
+  if (getenv("MAX"))
+    g_max_ticks = strtoull(getenv("MAX"), nullptr, 0);
+  if (getenv("FPTOL"))
+    g_fp_tolerance = atof(getenv("FPTOL"));
+  g_ref_nonfused = !getenv("ACC");
+  const bool is_fuzz = argc > 1 && !strcmp(argv[1], "fuzz");
+  g_abi = getenv("ABI") ? atoi(getenv("ABI")) != 0 : !is_fuzz;
+  g_abi_compare = g_abi && !is_fuzz;
+  // Usually the time base stands still, as the JIT doesn't count the cycles of single instructions.
+  const bool is_time = argc > 1 && !strcmp(argv[1], "time");
+  if (!is_time)
+    SystemTimers::TIMER_RATIO = 0x40000000;
+  InitSystem();
+  if (is_time)
+  {
+    const int rc = TimeMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (argc > 1 && !strcmp(argv[1], "fuzz"))
+  {
+    const int rc = FuzzMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (argc > 4 && !strcmp(argv[1], "self"))
+  {
+    const int rc = SelfMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (argc > 2 && !strcmp(argv[1], "hot"))
+  {
+    const int rc = HotMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
+  int rc = 0;
+  for (int i = 1; i < argc; i++)
+    rc |= RunElf(argv[i], getenv("JITONLY") != nullptr);
+  fflush(stdout);
+  _exit(rc);
+}
+
+#include "fuzz.inc"
