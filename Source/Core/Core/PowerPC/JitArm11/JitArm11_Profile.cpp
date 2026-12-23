@@ -108,6 +108,7 @@ std::string GetDetailName(CpuProfile::Activity activity, u32 detail)
            detail == JitArm11::WATCHING     ? "watching the game" :
            detail == JitArm11::INTERPRETING ? "first runs" :
            detail == JitArm11::REPORTING    ? "this report" :
+           detail == JitArm11::REVIVING     ? "using blocks again" :
                                               "between blocks";
   case CpuProfile::Activity::Wait:
     if (detail == CpuProfile::FOR_DISC)
@@ -288,11 +289,10 @@ bool JitArm11::IsFirstRun(u32 address)
 {
   if (!m_interprets_first_runs)
     return false;
-  const u32 index = ((address >> 2) ^ (address >> 18)) % m_runs.size();
-  if (m_runs[index] >= MIN_FIRST_RUNS + index % MIN_FIRST_RUNS)
+  const u32 index = GetRunsIndex(address);
+  if (m_runs[index].count >= GetMaxFirstRuns(index))
     return false;
-  ++m_runs[index];
-  ++m_first_runs;
+  ++m_runs[index].count;
   return true;
 }
 
@@ -300,6 +300,7 @@ bool JitArm11::IsFirstRun(u32 address)
 void JitArm11::InterpretBlock()
 {
   const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
+  ++m_first_runs;
   const u32 start = m_ppc_state.pc;
   const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
   if (m_ppc_state.pc != address + 4)
@@ -363,12 +364,15 @@ void JitArm11::LogProfile()
       "since the last report, ran {} time slices with {} short breaks, compiled {} "
       "blocks, ran {} in the interpreter and looked up {}; compiled {} hot ones, now {} "
       "in {} KiB; changed the format of FPRs {} times, and compiled {} blocks again for "
-      "that",
+      "that; used {} blocks again, now {} are in use and {} aren't, with {} KiB of code",
       std::exchange(m_slices, 0), std::exchange(m_short_breaks, 0),
       std::exchange(m_compiled_blocks, 0), std::exchange(m_first_runs, 0),
       std::exchange(m_slow_dispatches, 0), std::exchange(m_compiled_hot_blocks, 0),
       m_hot_blocks.size(), (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
-      std::exchange(m_format_repairs, 0), std::exchange(m_format_changes, 0)));
+      std::exchange(m_format_repairs, 0), std::exchange(m_format_changes, 0),
+      std::exchange(m_revived_blocks, 0), m_block_cache.GetBlockCount(),
+      m_block_cache.GetKeptBlockCount(),
+      (m_usual_code.GetSize() - m_usual_code.GetFreeSpace()) / 1024));
   LogBusyBlocks();
   LogPaths();
   LogCalls();

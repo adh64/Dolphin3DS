@@ -80,7 +80,8 @@ std::string JitArm11::DescribeLastSteps() const
     const char* const name = step.step == Step::Run       ? "ran" :
                              step.step == Step::Interpret ? "interpreted" :
                              step.step == Step::Watch     ? "watched" :
-                                                            "compiled";
+                             step.step == Step::Compile   ? "compiled" :
+                                                            "used again";
     fmt::format_to(std::back_inserter(text), "\n {}: {} {:08x} {:08x} {:08x} {}", i + 1, name,
                    step.from, step.to, step.lr, step.exceptions);
     if (step.step != Step::Run)

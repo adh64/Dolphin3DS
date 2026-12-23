@@ -609,12 +609,7 @@ void JitArm11::EmitEntry(JitBlock* b)
   b->single_operands = m_checked_fprs & m_single_operands & ~m_entry_doubles;
   b->double_operands = m_single_operands & (b->double_fprs | m_mixed_fprs);
   b->exact_operands = m_exact_operands;
-  if ((b->double_operands | m_mixed_fprs) != 0)
-  {
-    FormatNotes& notes = GetFormatNotes(js.blockStart);
-    if (notes.retry_time == 0)
-      notes.retry_time = GetFormatRetryTime(notes.retries);
-  }
+  NoteDoubles(js.blockStart, b->double_operands | m_mixed_fprs);
   b->loops = m_loop_end != NO_LOOP;
   for (const ExitFormats& formats : m_exit_formats)
     b->linkData[formats.link].known_fprs &= ~formats.unchanged_fprs | m_checked_fprs;
@@ -711,7 +706,17 @@ u64 JitArm11::GetFormatRetryTime(u32 retries) const
 
 // If the block computes with doubles where singles would do, that may only have been necessary for
 // a while. So when it's still busy after some time, it's compiled again as if nothing was known
-// about it. Returns whether it is.
+// about it.
+void JitArm11::NoteDoubles(u32 address, u32 fprs)
+{
+  if (fprs == 0)
+    return;
+  FormatNotes& notes = GetFormatNotes(address);
+  if (notes.retry_time == 0)
+    notes.retry_time = GetFormatRetryTime(notes.retries);
+}
+
+// Returns whether that's so now.
 bool JitArm11::RetryFormats(u32 address)
 {
   const auto it = m_format_notes.find(address);

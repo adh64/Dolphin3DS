@@ -278,6 +278,8 @@ public:
 #ifdef __3DS__
   // How often the game has read or written where there's nothing.
   u64 GetNumBadAccesses() const { return m_bad_accesses.GetCount(); }
+  // Including jumps to where there's no code. After that, the game isn't what it should be.
+  bool HasBadAccesses() const { return !m_bad_accesses.IsEmpty(); }
   // It wants to go on where there's nothing.
   void LogBadJump(u32 address) { m_bad_accesses.AddJump(m_system, address); }
 #endif

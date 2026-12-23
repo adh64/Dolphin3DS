@@ -549,12 +549,12 @@ void ShowBoost(Core::System& system)
   }
 }
 
-// Where Boost keeps what it knows about a game.
-std::string GetBoostFile(const Dolphin3DS::GameList::Entry& entry)
+// For things that Dolphin finds out about a game, and would have to find out again without them.
+std::string GetCacheFile(const Dolphin3DS::GameList::Entry& entry, std::string_view folder)
 {
   if (entry.game_id.empty())
     return {};
-  return File::GetUserPath(D_CACHE_IDX) + "Boost/" + entry.game_id + ".bin";
+  return fmt::format("{}{}/{}.bin", File::GetUserPath(D_CACHE_IDX), folder, entry.game_id);
 }
 
 // Where the memory went, in dolphin.log, each time Dolphin's own use has grown by a good bit: the
@@ -613,11 +613,12 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     Screen::Print("GameCube pad: same buttons, ZL/ZR = Z.\n\n");
   }
 
+  const u32 code_checksum = GetCodeChecksum();
   NOTICE_LOG_FMT(
       COMMON,
       "Dolphin3DS, code {:08x}: video on core {}, sound, disc reads and the like on core "
       "{}",
-      GetCodeChecksum(), std::max(Common::CTR::GetVideoCore(), 0),
+      code_checksum, std::max(Common::CTR::GetVideoCore(), 0),
       std::max(Common::CTR::GetHelperCore(), 0));
   Dolphin3DS::LogCpuSpeed();
 
@@ -625,7 +626,8 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   s_stop_requested = false;
   // Draw at least every fourth frame.
   FrameSkip::s_max_skip = 3;
-  DrawCode::Skipper::SetFile(GetBoostFile(entry));
+  DrawCode::Skipper::SetFile(GetCacheFile(entry, "Boost"));
+  JitArm11::SetCodeFile(GetCacheFile(entry, "JIT"), code_checksum);
 
   Common::CTR::BackgroundLog::Start();
   if (!BootManager::BootCore(system, std::move(boot), wsi))
@@ -778,6 +780,8 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       gspWaitForVBlank();
     }
   }
+  // (Compiled code may take a few seconds.)
+  Screen::SetPanelLine(2, "Stopping and saving, please wait...");
   Core::Stop(system);
   Core::Shutdown(system);
   CpuProfile::Stop();

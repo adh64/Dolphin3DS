@@ -28,6 +28,7 @@
 #include <malloc.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -42,6 +43,7 @@
 #include "Common/CTR/BackgroundLog.h"
 #include "Common/FileUtil.h"
 #include "Common/GekkoDisassembler.h"
+#include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/Logging/LogManager.h"
 #include "Common/MsgHandler.h"
@@ -125,6 +127,9 @@ void* AllocateTable(size_t size)
 }
 void FreeTable(void* table)
 {
+  std::erase_if(g_sim.readable, [table](const ArmSimulator::Range& range) {
+    return range.begin == u32(uintptr_t(table));
+  });
   free(table);
 }
 void StartCatchingAborts(FindExitFunction find_exit, void* context)
@@ -349,6 +354,19 @@ struct HarnessAccess
       j.m_context.time_scale = 0;
   }
   static const std::unordered_set<u32>& HotBlocks(JitArm11& j) { return j.m_hot_blocks; }
+  // How many blocks were compiled, and how many were used again.
+  static std::pair<u32, u32> GetBlockCounts(JitArm11& j)
+  {
+    return {j.m_compiled_blocks, j.m_revived_blocks};
+  }
+  // Usually, only a certain number of new blocks is worth the time.
+  static void SaveInAnyCase(JitArm11& j) { j.m_num_new_blocks = 1000000; }
+  static u32 GetLoadedBlocks(JitArm11& j) { return j.m_num_loaded_blocks; }
+  static void LoadCode(JitArm11& j)
+  {
+    j.m_has_to_load_code = false;
+    j.LoadCode();
+  }
   static std::string DescribeCalls(JitArm11& j) { return j.m_call_tree.Describe(); }
   static void LogProfile(JitArm11& j) { j.LogProfile(); }
   // What it learned about a program elsewhere.
@@ -498,8 +516,8 @@ struct HarnessAccess
     }
     if (j.m_interprets_first_runs)
     {
-      for (u8& runs : j.m_runs)
-        runs = rng() % (3 * JitArm11::MIN_FIRST_RUNS);
+      for (JitArm11::FirstRuns& runs : j.m_runs)
+        runs.count = rng() % (3 * JitArm11::MIN_FIRST_RUNS);
     }
   }
 };
@@ -558,6 +576,12 @@ static const char* g_phase = "setup";
 // JIT.
 static constexpr int WRONG_PROGRAM = 5;
 static bool g_has_wrong_address = false;
+
+// (see patch_mmu in patch.py)
+void NoteWrongAddress()
+{
+  g_has_wrong_address = true;
+}
 
 static JitBlock* FindBlock(u32 host_pc)
 {
@@ -1046,6 +1070,87 @@ static u64 RunCore(bool use_jit, const std::function<void()>& step = {})
   return ct.GetTicks() - start;
 }
 
+// While the JIT tests data aborts, its code writes to variables of the function that does it.
+template <typename Function>
+static void StartJit(Function start)
+{
+  u8 here;
+  const u32 stack = u32(uintptr_t(&here));
+  g_sim.writable.push_back({stack - 0x10000, stack, "test"});
+  start();
+  g_sim.writable.pop_back();
+}
+
+// The blocks that were compiled and used again before the last StartSession().
+static std::pair<u32, u32> g_old_blocks;
+
+// As if a game ended: the JIT saves its code to the game's file. Then as if one started: the JIT
+// gets the code from its file if there is one.
+static void EndSession()
+{
+  HarnessAccess::SaveInAnyCase(*g_jit);
+  const auto [compiled, revived] = HarnessAccess::GetBlockCounts(*g_jit);
+  g_old_blocks.first += compiled;
+  g_old_blocks.second += revived;
+  g_jit->Shutdown();
+}
+static void StartSession(std::string file)
+{
+  JitArm11::SetCodeFile(std::move(file), 1);
+  StartJit([] {
+    if (!g_jit->Init())
+      _exit(4);
+  });
+  if (SystemTimers::TIMER_RATIO != 12)
+    HarnessAccess::StopTime(*g_jit);
+  HarnessAccess::SkipFirstRuns(*g_jit);
+  HarnessAccess::LoadCode(*g_jit);
+}
+
+static std::string GetCodeFile(u32 number)
+{
+  return "/tmp/dolphin-jit-" + std::to_string(getpid()) + "-" + std::to_string(number) + ".bin";
+}
+static void DeleteCodeFile(u32 number)
+{
+  unlink(GetCodeFile(number).c_str());
+  unlink((GetCodeFile(number) + ".tmp").c_str());
+}
+
+// Changes one byte in a file. Returns whether it exists.
+static bool DamageFile(const std::string& path, u32 seed)
+{
+  File::IOFile file(path, "r+b");
+  if (!file)
+    return false;
+  const u64 position = seed % file.GetSize();
+  u8 value;
+  file.Seek(position, File::SeekOrigin::Begin);
+  file.ReadBytes(&value, 1);
+  value ^= 1 << (seed % 8);
+  file.Seek(position, File::SeekOrigin::Begin);
+  return file.WriteBytes(&value, 1);
+}
+
+// The same game once more, so the JIT gets all of its code back. It has to notice if there's
+// something wrong with the file.
+static void RestartSession(std::optional<u32> damage_seed = {})
+{
+  const std::string file = GetCodeFile(0);
+  JitArm11::SetCodeFile(file, 1);
+  EndSession();
+  const bool is_damaged = damage_seed && DamageFile(file, *damage_seed);
+  StartSession(file);
+  if (is_damaged && HarnessAccess::GetLoadedBlocks(*g_jit) != 0)
+  {
+    printf("%s: the JIT has used a damaged file\n", file.c_str());
+    fflush(stdout);
+    _exit(5);
+  }
+  JitArm11::SetCodeFile({}, 1);
+  DeleteCodeFile(0);
+}
+
 static void InitSystem()
 {
   struct sigaction sa
@@ -1113,15 +1218,11 @@ static void InitSystem()
       range(system.GetMemory().GetL1Cache(), system.GetMemory().GetL1CacheSize(), "L1"),
   };
   g_sim.readable = {range(g_region, g_region_size, "code")};
-  // While the JIT tests data aborts, its code writes to variables of the function that does it.
-  u8 here;
-  g_sim.writable.push_back(range(&here - 0x10000, 0x10000, "test"));
   auto& timing = system.GetCoreTiming().GetGlobals();
   timing.last_OC_factor_inverted = 1.0f;
   timing.fake_TB_start_value = 0x0000000123456789ull;
   g_sim.readable.push_back(range(&timing, sizeof timing, "timing"));
-  system.GetPowerPC().Init(PowerPC::CPUCore::JITARM11);
-  g_sim.writable.pop_back();
+  StartJit([&system] { system.GetPowerPC().Init(PowerPC::CPUCore::JITARM11); });
   g_jit = static_cast<JitArm11*>(system.GetJitInterface().GetCore());
   if (!g_jit)
   {
@@ -1223,6 +1324,14 @@ int RunElf(const char* path, bool jit_only)
   {
     g_warm_until = g_system->GetCoreTiming().GetTicks() + strtoul(getenv("WARM"), nullptr, 0);
     g_poll_period = getenv("WARMSLICE") ? atoi(getenv("WARMSLICE")) : 300;
+  }
+  if (getenv("SESSIONS"))  // The second run then uses the first one's code.
+  {
+    RunCore(true);
+    init.Restore();
+    RestartSession();
+    g_irqs = 0;
+    g_max_ticks = max_ticks ? g_system->GetCoreTiming().GetTicks() + max_ticks : 0;
   }
   u64 jit_ticks = RunCore(true);
   if (g_measured_since)
@@ -1643,19 +1752,30 @@ static void TraceCall(uint32_t target)
 }
 
 // Programs that check themselves (guest/os.c), with interrupts at other times in each round. With
-// INTERPRETER=1, by the interpreter. SHOW=1 prints what they say.
+// INTERPRETER=1, by the interpreter. SHOW=1 prints what they say. With SESSIONS=1, the JIT keeps
+// each program's code in a file.
 static int SelfMain(int argc, char** argv)
 {
   const u32 count = strtoul(argv[1], nullptr, 0);
   const u32 first_seed = strtoul(argv[2], nullptr, 0);
   const bool use_interpreter = getenv("INTERPRETER") != nullptr;
+  const bool has_sessions = getenv("SESSIONS") != nullptr;
   u32 failures = 0;
   u64 interrupts = 0;
   for (u32 seed = first_seed; seed < first_seed + count; ++seed)
   {
     std::mt19937 rng(seed);
-    const char* path = argv[3 + rng() % (argc - 3)];
-    g_jit->ClearCache();
+    const u32 program = rng() % (argc - 3);
+    const char* path = argv[3 + program];
+    if (has_sessions)
+    {
+      EndSession();
+      StartSession(GetCodeFile(program));
+    }
+    else
+    {
+      g_jit->ClearCache();
+    }
     memset(g_ram, 0, RAM_SIZE);
     memset(g_exram, rng() % 3 ? 0xCD : 0, EXRAM_SIZE);
     InitGuest(0x0000A032);
@@ -1690,6 +1810,14 @@ static int SelfMain(int argc, char** argv)
   }
   printf("self: %u rounds from seed %u, %u failures, %llu interrupts\n", count, first_seed,
          failures, (unsigned long long)interrupts);
+  if (has_sessions)
+  {
+    const auto [compiled, revived] = HarnessAccess::GetBlockCounts(*g_jit);
+    printf("  %u blocks compiled, %u used again\n", g_old_blocks.first + compiled,
+           g_old_blocks.second + revived);
+    for (int program = 0; program < argc - 3; ++program)
+      DeleteCodeFile(program);
+  }
   return failures != 0;
 }
 
@@ -1843,6 +1971,7 @@ static int TimeMain(int argc, char** argv)
 }
 
 void (*g_flush_gpu)() = nullptr;
+size_t g_free_memory = MUCH_FREE_MEMORY;
 #include "frames.inc"
 
 int main(int argc, char** argv)

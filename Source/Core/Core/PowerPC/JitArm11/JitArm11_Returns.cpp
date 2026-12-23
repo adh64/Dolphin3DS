@@ -316,13 +316,15 @@ JitArm11::LiveSet JitArm11::LiveAfterReturn(u32 address) const
 // compiled before may have left out stores that are needed after all.
 bool JitArm11::CheckCalls()
 {
-  if (!m_follows_convention || IsDebuggingEnabled())
-    return true;
+  m_calls.clear();
   bool is_fine = true;
   for (u32 i = 0; i < code_block.m_num_instructions; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
-    if (SetsLR(op.inst) && op.branchTo != op.address + 4 && !CheckCall(op.inst, op.address))
+    if (!SetsLR(op.inst) || op.branchTo == op.address + 4)
+      continue;
+    m_calls.push_back(op.address);
+    if (m_follows_convention && !IsDebuggingEnabled() && !CheckCall(op.inst, op.address))
       is_fine = false;
   }
   return is_fine;

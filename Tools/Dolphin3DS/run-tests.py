@@ -22,12 +22,14 @@ REPOSITORY = pathlib.Path(__file__).resolve().parents[2]
 TIME_LIMIT = 900
 
 # How the compiled programs run on the JIT. The first is what compilers and games do, and the others
-# add interrupts at odd times, recompiled hot blocks, or turn the newer parts of the JIT off.
+# add interrupts at odd times, recompiled hot blocks, or turn the newer parts of the JIT off. With
+# sessions, a program runs once more with the code that the JIT has kept in a file.
 JIT_SETTINGS = {
     "usual": {"ABI": "1"},
     "interrupts": {"IRQ": "997"},
     "hot-blocks": {"TIERS": "1", "HISTORY": "100", "IRQ": "1501"},
     "compatible": {"COMPAT": "1", "TIERS": "1"},
+    "sessions": {"SESSIONS": "1", "TIERS": "1", "HISTORY": "100", "ABI": "1"},
 }
 
 # What there's more of in random programs, in percent: accesses to arrays and loops with pointers,

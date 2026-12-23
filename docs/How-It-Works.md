@@ -48,11 +48,13 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 | Lines | What they say |
 | --- | --- |
 | `Profile:` | After a minute, then every five minutes, and when you stop the game: the speed since the last of these reports, also of every five seconds, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, where its branches usually lead, and a tree of the functions that call each other with the share of the time that each of them takes |
+| `JitArm11:` | How many blocks of compiled code there were from the last session, how many are kept for the next one, and what else the JIT has to say |
 | `Boost:` | When and why Boost watched the game, and how much that has helped |
 | `Drawing code:` | What it found each time. For the first few times, there are also the functions that can be left out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
 | `Trace:` | What both of them did in the last few frames, with the time of each step |
 | `Picture:` | What was on the screen when you held SELECT to stop: what the game drew, in which order, and with which colours, lights, textures and blending |
 | `Approximate colours:` | Effects that the 3DS GPU can't do exactly |
+| `EFB copy to` | A copy of the picture that the game needs in its memory. The game has to wait for the video core before each of these |
 | `Invalid read`, `Invalid write` | The game used an address where there's nothing, so the emulator has probably made a mistake somewhere before. With the place in the game's code, the CPU's registers, the functions that led there, their code and the memory around it |
 | `The game went on at` | The game jumped to an address where there's no code. The next lines say what the CPU's registers and the stack looked like, which exceptions and interrupts came last, and which blocks of code ran last |
 | `Input:` | Your buttons, on their way from the 3DS to the game |
@@ -274,6 +276,15 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     blocks make room for new ones, a little at a time. The rest stays compiled. After compiling a
     block, only that block's lines are thrown out of the ARM CPU's instruction cache, and not
     everything in it (that takes Luma3DS's `svcCustomBackdoor`).
+  * **Code that comes back:** games load the code of a level or a menu over that of the last one. The
+    old code's blocks stay in the code cache, out of use. When the game gets to an address again that
+    there's such a block for, the JIT compares checksums of the game's code, and looks at whether
+    everything else is still as it was when the block was compiled. If so, it's back in use.
+  * **Compiled code on the SD card:** when a game stops, all of its blocks go into a file in
+    `Cache/JIT/`. The next session starts with them, as if the game had only loaded other code
+    meanwhile. The file is for one build of Dolphin3DS and one choice of settings. While the game runs,
+    it has another name (`.tmp`). It only gets the right one back if the game ends in an orderly way
+    and hasn't used addresses where there's nothing. So code that's wrong isn't there for long.
   * **Accuracy:** multiply-adds round the product first (the ARM11 has no fused multiply-add; set
     `AccurateFmadds = True` under `[Core]` for exact results at some cost), and subnormal numbers
     count as zero.

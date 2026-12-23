@@ -48,6 +48,8 @@ struct alignas(32) JitArm11Context
   std::array<Globals, 2> globals{};
   BigEndian<const void*> dispatch_table{};
   BigEndian<const void*> host_page_table{};
+  // JitBaseBlockCache::GetBlockBitSet()
+  BigEndian<const void*> lines_with_blocks{};
   BigEndian<JitArm11*> jit{};
   BigEndian<Interpreter*> interpreter{};
   BigEndian<PowerPC::MMU*> mmu{};

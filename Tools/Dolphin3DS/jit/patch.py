@@ -153,6 +153,21 @@ def patch_memmap(source):
         sys.exit("patch.py: didn't find the hardware registers")
 
 
+def patch_mmu(source):
+    """Addresses behind the end of MEM1 count as wrong ones. The interpreter finds mirrors of it
+    there, but neither the JIT nor a real console does."""
+    note = (
+        "    if (em_address >= m_memory.GetRamSizeReal())\n"
+        "      NoteWrongAddress();\n"
+        "    em_address &= m_memory.GetRamMask();\n"
+    )
+    mask = "    em_address &= m_memory.GetRamMask();\n"
+    source.replace("    T value;\n" + mask, "    T value;\n" + note)
+    comment = "    // mirrors of memory).\n"
+    source.replace(comment + mask, comment + note)
+    source.insert_before("\nnamespace PowerPC\n{\n", "\nvoid NoteWrongAddress();\n")
+
+
 PATCHES = {
     "JitArm11.h": patch_jit_header,
     "SystemTimers.h": patch_timers,
@@ -160,6 +175,7 @@ PATCHES = {
     "Interpreter_FPUtils.h": patch_fp_utils,
     "Interpreter_FloatingPoint.cpp": patch_floating_point,
     "Memmap.cpp": patch_memmap,
+    "MMU.cpp": patch_mmu,
 }
 
 

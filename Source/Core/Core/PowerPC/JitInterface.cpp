@@ -266,7 +266,7 @@ void JitInterface::ClearCache(const Core::CPUThreadGuard&)
 void JitInterface::ClearSafe()
 {
   if (m_jit)
-    m_jit->GetBlockCache()->Clear();
+    m_jit->ClearSafe();
 }
 
 void JitInterface::EraseSingleBlock(const JitBlock& block)
