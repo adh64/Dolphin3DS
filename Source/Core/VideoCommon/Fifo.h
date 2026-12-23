@@ -178,6 +178,8 @@ private:
   u64 m_ahead_since = 0;
   // This game changes what the video thread still has to read.
   std::atomic<bool> m_stay_in_step = false;
+  // While the CPU thread waits in FlushGpu().
+  std::atomic<bool> m_flushing = false;
   // How often the video thread has written to emulated RAM, and in how many frames the game has
   // changed something that the video thread had only just read. Then how much of that the CPU
   // thread knows of.

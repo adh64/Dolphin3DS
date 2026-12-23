@@ -241,7 +241,8 @@ private:
   UPECtrlReg m_control;
 
   std::mutex m_token_finish_mutex;
-  u16 m_token = 0;
+  // The video thread only changes it where it passes a finish that the game knows of already.
+  std::atomic<u16> m_token = 0;
   u16 m_token_pending = 0;
   bool m_token_interrupt_pending = false;
   bool m_finish_interrupt_pending = false;

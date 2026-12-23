@@ -425,7 +425,7 @@ void FifoManager::RunGpuLoop()
           command_processor.SetCPStatusFromGPU();
 
           // check if we are able to run this buffer
-          while (!command_processor.IsInterruptWaiting() &&
+          while ((!command_processor.IsInterruptWaiting() || m_flushing.load()) &&
                  fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
                  fifo.CPReadWriteDistance.load(std::memory_order_relaxed) &&
                  !AtBreakpoint(m_system))
@@ -540,7 +540,14 @@ void FifoManager::FlushGpu(FrameSkip::CpuWait reason)
 {
   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
     return;
+
+  // Usually, the video thread stops while an interrupt waits for the game. But the game only gets
+  // it after this.
+  m_flushing.store(true);
+  if (m_system.GetCommandProcessor().IsInterruptWaiting())
+    m_gpu_mainloop.Wakeup();
   WaitForCommands(reason, false);
+  m_flushing.store(false);
 }
 
 // Waits until the video thread is done with all commands. With or_event, only until it has raised

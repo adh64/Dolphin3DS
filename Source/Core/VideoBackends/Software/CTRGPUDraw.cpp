@@ -307,7 +307,7 @@ void LogBadMatrix()
 }
 
 // Brings the GPU's state up to date for the next draw. Returns false if the draw wouldn't show.
-bool UpdateState(Primitive primitive)
+bool UpdateState(Primitive primitive, bool can_make_room = true)
 {
   using namespace DirectDraw;
   const FrameSkip::PhaseScope phase(FrameSkip::Phase::State);
@@ -344,8 +344,12 @@ bool UpdateState(Primitive primitive)
     s_program = &GetPixelProgram();
     SetCombiners(s_program->combiners);
   }
-  if (s_dirty & (DIRTY_TEV | DIRTY_TEXTURES))
-    SetProgramTextures(*s_program, &s_needs);
+  if ((s_dirty & (DIRTY_TEV | DIRTY_TEXTURES)) && !SetProgramTextures(*s_program, &s_needs) &&
+      can_make_room)
+  {
+    MakeRoomForTextures();
+    return UpdateState(primitive, false);
+  }
   s_converter.Update(s_dirty, s_needs, MakeTarget(s_area.x_offset, s_area.y_offset), primitive);
   if (!s_converter.IsVisible()) [[unlikely]]
   {

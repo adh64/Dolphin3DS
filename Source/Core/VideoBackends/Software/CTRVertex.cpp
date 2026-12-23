@@ -2140,6 +2140,11 @@ void VertexConverter::WriteNormals(u8* out, u32 stride)
   });
 }
 
+static float InverseQ(float q)
+{
+  return std::fabs(q) > 1e-6f ? 1.0f / q : 1.0f;
+}
+
 void VertexConverter::WriteCoords(int unit, u8* out, u32 stride)
 {
   const u32 count = m_block.count;
@@ -2161,9 +2166,9 @@ void VertexConverter::WriteCoords(int unit, u8* out, u32 stride)
       float v = in[i][1] * sv;
       if (Load32(&in[i][2]) != 0x3F800000)  // 1.0
       {
-        const float q = std::fabs(in[i][2]) > 1e-6f ? 1.0f / in[i][2] : 1.0f;
-        u *= q;
-        v *= q;
+        const float inverse_q = InverseQ(in[i][2]);
+        u *= inverse_q;
+        v *= inverse_q;
       }
       Store32(out, ReplaceBadFloat(Load32(&u), 0));
       Store32(out + 4, ReplaceBadFloat(Load32(&v), 0));
@@ -2395,6 +2400,7 @@ struct VertexConverter::ExpandedVertex
   float clip[4];
   u32 color;
   float coords[NUM_UNITS][2];
+  float inverse_q[NUM_UNITS];
 };
 
 void VertexConverter::ReadExpanded(const u8* src, u32 count, ExpandedVertex* out)
@@ -2421,7 +2427,14 @@ void VertexConverter::ReadExpanded(const u8* src, u32 count, ExpandedVertex* out
   }
   WriteColors(reinterpret_cast<u8*>(&out[0].color), sizeof(ExpandedVertex));
   for (int unit = 0; unit < NUM_UNITS; ++unit)
+  {
+    if (m_coord_origin[unit] == Origin::None)
+      continue;
     WriteCoords(unit, reinterpret_cast<u8*>(out[0].coords[unit]), sizeof(ExpandedVertex));
+    const float(*const coords)[3] = m_block.coords[m_needs.coord[unit]];
+    for (u32 i = 0; i < count; ++i)
+      out[i].inverse_q[unit] = InverseQ(coords[i][2]);
+  }
 }
 
 namespace
@@ -2460,7 +2473,7 @@ VertexConverter::Counts VertexConverter::ConvertLines(bool strip, u32 count, con
     {
       if (m_coord_origin[unit] == Origin::None)
         continue;
-      StoreFloat(out, v.coords[unit][0] + (far_side ? offsets[unit] : 0.0f));
+      StoreFloat(out, v.coords[unit][0] + (far_side ? offsets[unit] * v.inverse_q[unit] : 0.0f));
       StoreFloat(out + 4, v.coords[unit][1]);
       out += 8;
     }
@@ -2485,6 +2498,7 @@ VertexConverter::Counts VertexConverter::ConvertLines(bool strip, u32 count, con
         {
           cut.coords[unit][i] = v0.coords[unit][i] + (v1.coords[unit][i] - v0.coords[unit][i]) * t;
         }
+        cut.inverse_q[unit] = v0.inverse_q[unit] + (v1.inverse_q[unit] - v0.inverse_q[unit]) * t;
       }
     }
     for (ExpandedVertex& v : ends)
@@ -2579,8 +2593,9 @@ VertexConverter::Counts VertexConverter::ConvertPoints(u32 count, const u8* src,
         {
           if (m_coord_origin[unit] == Origin::None)
             continue;
-          StoreFloat(out, v.coords[unit][0] + (right ? offsets[unit][0] : 0.0f));
-          StoreFloat(out + 4, v.coords[unit][1] + (below ? offsets[unit][1] : 0.0f));
+          const float inverse_q = v.inverse_q[unit];
+          StoreFloat(out, v.coords[unit][0] + (right ? offsets[unit][0] * inverse_q : 0.0f));
+          StoreFloat(out + 4, v.coords[unit][1] + (below ? offsets[unit][1] * inverse_q : 0.0f));
           out += 8;
         }
       }
