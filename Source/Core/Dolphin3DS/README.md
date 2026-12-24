@@ -6,11 +6,18 @@ Everything that makes an app for the 3DS out of Dolphin's libraries: what Dolphi
 
 | File | What it does |
 | --- | --- |
-| `Main3DS.cpp` | Starts everything, shows the game list, and runs a game |
-| `GameList.cpp` | Finds the games and reads their names |
-| `Settings.cpp` | The folders on the SD card, the default settings and controls, and the choices in the game list |
+| `Main3DS.cpp` | Starts everything, runs a game, and measures what takes the time |
+| `Menu.cpp` | What there is to do without a game: the list of games, the settings, questions and errors |
+| `GameList.cpp` | Finds the games, and reads their names and banners |
+| `GameScreen.cpp` | The bottom screen while a game runs. It's drawn on the helper core, so that the game doesn't have to wait for it |
+| `UI/Screens.cpp` | Draws each page |
+| `UI/ScrollList.cpp` | Lists for buttons and touch |
+| `UI/Canvas.cpp` | Draws text, shapes, icons and pictures into the pixels of a screen |
+| `UI/Theme.h` | The colours |
+| `Display.cpp` | Both screens, and whose turn it is to draw on them |
+| `Messages.cpp` | Dolphin's log and message boxes, for the screens |
+| `Settings.cpp` | The folders on the SD card, the default settings and controls, and what the settings page changes |
 | `Storage.cpp` | Mounts the RomFS with Dolphin's `Sys` folder, and tidies up what older versions left behind |
-| `BottomScreen.cpp` | The panel and the messages on the bottom screen |
 | `Present.cpp` | Shows the software renderer's picture on the top screen |
 | `TraceReport.cpp` | The `Trace:` lines in the log |
 | `CpuBenchmark.cpp` | The `CPU speed` lines in the log |
@@ -21,4 +28,7 @@ Everything that makes an app for the 3DS out of Dolphin's libraries: what Dolphi
 | `Fatal.cpp` | The screen with the reason if Dolphin3DS has to stop |
 | `Host.cpp` | What Dolphin's core wants to know from its frontend |
 | `MbedtlsCTR.cpp` | Random numbers and the time for the bundled mbedtls |
-| `resources/` | The CIA's settings (`Dolphin3DS.rsf`), icon and banner, and how its RomFS is made |
+| `resources/` | The CIA's settings (`Dolphin3DS.rsf`), icon and banner, how its RomFS is made, and the letters and icons for the screens (`ui-fonts.bin`) |
+
+[`Tools/Dolphin3DS`](../../../Tools/Dolphin3DS) has a test that goes through all of these screens on a PC and
+can save pictures of them (`app`), and scripts that make `ui-fonts.bin`, `icon.png` and `banner.png`.

@@ -5,16 +5,20 @@
 
 #include <string>
 
-// Where Dolphin3DS keeps its files, and the defaults it writes on first run.
+// Where Dolphin3DS keeps its files, and its settings.
 //
 // Dolphin3DS ships as a CIA. Dolphin's support files (Data/Sys) are embedded in its RomFS and read
 // in place from romfs:/Sys/. The SD card folder holds only the user's data:
 //
-//   sdmc:/3ds/Dolphin/Games/            .iso/.gcm/.rvz/.gcz/.ciso/.wia/.wbfs/.dol/.elf files
-//   sdmc:/3ds/Dolphin/Config/           Dolphin.ini, controller settings, GameSettings/
-//   sdmc:/3ds/Dolphin/Saves/            GC/ (memory cards), Wii/ (NAND), States/ (save states)
-//   sdmc:/3ds/Dolphin/Cache/            rebuilt when needed, safe to delete
-//   sdmc:/3ds/Dolphin/Load/             mods: Riivolution/, Textures/, GraphicMods/ ...
+//   sdmc:/3ds/Dolphin/Games/   .iso/.gcm/.rvz/.gcz/.ciso/.wia/.wbfs/.dol/.elf files
+//   sdmc:/3ds/Dolphin/Config/  Dolphin.ini and the controls. The user can add GameSettings/ with
+//                              other settings for single games.
+//   sdmc:/3ds/Dolphin/Saves/   GC/ (memory cards), Wii/ (the Wii's memory)
+//   sdmc:/3ds/Dolphin/Cache/   made again when needed, safe to delete
+//
+// Dolphin has more folders than that, which it would only use for things that Dolphin3DS can't do
+// (yet). They have a place in here as well, but aren't created (see also
+// Storage::RemoveUnusedFolders()).
 namespace Dolphin3DS::Settings
 {
 std::string RootDir();
@@ -41,24 +45,46 @@ void EnableLogFile();
 // Creates the folders above. Returns false (with a message) if the Sys files can't be found.
 bool EnsureDirectories(std::string* error);
 
-// Call after UICommon::Init(). Writes 3DS-appropriate settings the first time Dolphin3DS runs
-// (interpreter CPU core, HLE audio, software renderer, NDSP audio, a 3DS GameCube pad profile).
-void ApplyFirstRunDefaults();
+// Call after UICommon::Init(). Writes settings that suit the 3DS, and the controls, when Dolphin3DS
+// runs for the first time.
+void ApplyDefaultsOnce();
+// The same again, for the user.
+void RestoreDefaults();
 
-// Switches the configured CPU core: JIT -> JIT that doesn't rely on how games use registers
-// (slower, in case a game misbehaves) -> cached interpreter -> interpreter -> JIT.
-void CycleCPUCore();
-const char* CPUCoreName();
+// The settings on the settings page. They only get written to the SD card by Save(), as that takes
+// a moment.
+void Save();
 
-// Switches the renderer: 3DS GPU -> 3DS GPU with the vertices on the CPU (slower, in case something
-// looks wrong) -> software -> 3DS GPU.
-void CycleRenderer();
-const char* RendererName();
+enum class GameCode
+{
+  Jit,
+  CompatibleJit,  // Doesn't rely on how games use registers: slower, in case a game misbehaves.
+  CachedInterpreter,
+  Interpreter,
+};
+GameCode GetGameCode();
+void SetGameCode(GameCode game_code);
 
-// Switches how the game and the video thread share the two cores: at the same time for all games,
-// and the game may start its next frame while the last one is still being drawn -> it waits for the
-// video thread at the end of each frame -> at the same time only for the games that Dolphin's own
-// game settings allow it for.
-void CycleDualCore();
-const char* DualCoreName();
+enum class Graphics
+{
+  Gpu,
+  CompatibleGpu,  // The CPU does the work for the vertices: slower, in case something looks wrong.
+  Software,
+};
+Graphics GetGraphics();
+void SetGraphics(Graphics graphics);
+
+// Whether the game and the video thread run at the same time, each on a core.
+enum class TwoCores
+{
+  Always,    // The game may start its next frame while the last one is still being drawn.
+  InStep,    // It waits for the video thread at the end of each frame.
+  IfStable,  // Only for the games that Dolphin's own game settings allow it for.
+};
+TwoCores GetTwoCores();
+void SetTwoCores(TwoCores two_cores);
+
+// Whether the bottom screen says what takes the time while a game runs.
+bool ShowsDetails();
+void SetShowsDetails(bool shows_details);
 }  // namespace Dolphin3DS::Settings

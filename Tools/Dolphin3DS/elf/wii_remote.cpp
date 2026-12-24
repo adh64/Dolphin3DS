@@ -50,7 +50,7 @@ int main(int argc, char** argv)
        {g.MakeString("sdmc:/3ds/Dolphin/")});
   step("ApplyUserLayout", g.Find("Dolphin3DS::Settings::ApplyUserLayout()"));
   step("UICommon::Init", g.Find("UICommon::Init()"));
-  step("ApplyFirstRunDefaults", g.Find("Dolphin3DS::Settings::ApplyFirstRunDefaults()"));
+  step("ApplyDefaultsOnce", g.Find("Dolphin3DS::Settings::ApplyDefaultsOnce()"));
   const u32 wsi = g.Allocate(64);
   std::memset(cpu.mem + wsi, 0, 64);
   const u32 ci = g.Symbol("g_controller_interface");

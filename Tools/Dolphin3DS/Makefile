@@ -113,7 +113,7 @@ JIT_FILES := $(patsubst $(CORE)/%.cpp,%,$(filter-out %/JitArm11Memory.cpp, \
   $(wildcard $(CORE)/Core/PowerPC/JitArm11/*.cpp)))
 $(eval $(call program,jit,$(JIT_CORE) $(JIT_FILES) $(VERTEX_LOADER) patched/Core/CoreTiming \
   patched/Core/HW/Memmap patched/Core/PowerPC/Interpreter/Interpreter_FloatingPoint \
-  patched/Core/PowerPC/MMU ./jit/harness ./jit/system, \
+  patched/Core/PowerPC/MMU ./jit/harness ./jit/system ./libraries/zlib, \
   -I$(JIT_PATCHED) $(FLAGS_32) $(ON_3DS) -D_FILE_OFFSET_BITS=64 -fno-exceptions,$(LINK_32), \
   $(filter-out %/Timer.o,$(COMMON_OBJECTS))))
 $(objects-jit): | $(JIT_HEADERS)
@@ -130,7 +130,7 @@ $(eval $(call program,vertices,$(VERTEX_LOADER) $(CODE_EMITTER) \
   $(addprefix VideoCommon/, BPMemory IndexGenerator XFMemory) ./arm/armcode ./vertices/test_vertices, \
   -I$(HERE)/arm/include $(FLAGS_32) -fno-exceptions,$(LINK_32)))
 
-LIBRARY_FLAGS := -m32 -msse2 -mfpmath=sse -O2 -g1 -w -D__3DS__ -I$(HERE)/gpu/include
+LIBRARY_FLAGS := -m32 -msse2 -mfpmath=sse -O2 -g1 -w -D__3DS__ -I$(HERE)/libraries
 LIBRARY_OBJECTS := $(patsubst %,$(OUT)/libctru-objects/%.o, gpu shaderProgram shbin) \
   $(patsubst %,$(OUT)/citro3d-objects/%.o, attribs base buffers drawArrays drawElements effect \
     framebuffer immediate renderqueue texenv texture uniforms)
@@ -152,7 +152,8 @@ $(eval $(call program,gpu,$(VERTEX_LOADER) $(CODE_EMITTER) \
   $(addprefix VideoCommon/, BPFunctions BPMemory IndexGenerator PixelShaderManager \
     TextureDecoder_Common TextureDecoder_Generic XFMemory) \
   ./arm/armcode ./gpu/pica ./gpu/test_gpu, \
-  -I$(HERE)/gpu/include -I$(HERE)/arm/include $(FLAGS_32) -fno-exceptions -I$(CITRO3D)/include \
+  -I$(HERE)/gpu/include -I$(HERE)/arm/include -I$(HERE)/libraries $(FLAGS_32) -fno-exceptions \
+    -I$(CITRO3D)/include \
     -I$(LIBCTRU)/libctru/include,$(LINK_32),$(LIBRARY_OBJECTS)))
 $(objects-gpu): | $(CITRO3D)/include/citro3d.h $(LIBCTRU)/libctru/include/3ds.h
 
@@ -264,6 +265,23 @@ $(eval $(call program,voices,./voices/log ./voices/test_voices,$$(VOICE_FLAGS),$
 $(eval $(call program,voices-arm11,./voices/log ./voices/test_voices,$$(VOICE_FLAGS),$(LINK_32), \
   $(filter $(OUT)/voices/original-% $(OUT)/voices/arm11-%,$(VOICE_OBJECTS))))
 -include $(VOICE_OBJECTS:.o=.d)
+
+# ---- The app's own screens ----
+
+UI_FONTS := $(CORE)/Dolphin3DS/resources/ui-fonts.bin
+$(eval $(call program,app, \
+  $(addprefix Dolphin3DS/, Display Fatal GameList GameScreen MemoryMode Menu Messages Present Settings \
+    Storage UI/Canvas UI/Screens UI/ScrollList) \
+  $(addprefix DiscIO/, Blob DiscExtractor DiscUtils Enums FileBlob FileSystemGCWii Filesystem \
+    SplitFileBlob Volume VolumeDisc VolumeGC VolumeWii WiiSaveBanner) \
+  $(addprefix Core/, Config/GraphicsSettings Config/MainSettings IOS/ES/Formats TimePlayed) \
+  $(addprefix Common/, ColorUtil DirectIOFile FileSearch NandPaths) \
+  $(addprefix ./app/, console discs dolphin main3ds test_app) ./libraries/zlib, \
+  -I$(HERE)/libraries $(FLAGS_32) $(ON_3DS) -fno-access-control -I$(LIBCTRU)/libctru/include \
+    -include unistd.h $(addprefix -I$(EXTERNALS)/, bzip2/bzip2 liblzma/api zstd/zstd/lib) \
+    -DDOLPHIN3DS_UI_FONTS=\"$(UI_FONTS)\",$(LINK_32),$(COMMON_OBJECTS)))
+$(objects-app): | $(LIBCTRU)/libctru/include/3ds.h
+$(OUT)/app/Dolphin3DS/UI/Canvas.o: $(UI_FONTS)
 
 # ---- Programs that run functions of the finished 3DS build ----
 

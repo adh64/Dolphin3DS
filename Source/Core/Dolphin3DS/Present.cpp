@@ -5,13 +5,13 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <mutex>
 #include <vector>
 
 #include "Common/CTR/CTRInclude.h"
 
 #include "Common/MathUtil.h"
+#include "Dolphin3DS/UI/Screens.h"
 #include "VideoBackends/Software/CTRGPU.h"
 #include "VideoBackends/Software/SWCTRPresent.h"
 
@@ -19,16 +19,16 @@ namespace Dolphin3DS::Present
 {
 namespace
 {
-constexpr int SCREEN_WIDTH = 400;
-constexpr int SCREEN_HEIGHT = 240;
+using UI::SCREEN_HEIGHT;
+constexpr int SCREEN_WIDTH = UI::TOP_WIDTH;
 // GameCube games are 4:3; letterbox into 320x240 in the middle of the top screen.
 constexpr int VIEW_WIDTH = 320;
 constexpr int VIEW_X = (SCREEN_WIDTH - VIEW_WIDTH) / 2;
 
 std::mutex s_lock;
 // Staging copy in the top screen's native layout: column-major, 240 pixels per column, bottom
-// row first, RGBA8 stored as 0xRRGGBBAA.
-std::vector<u32> s_staging(SCREEN_WIDTH* SCREEN_HEIGHT);
+// row first, RGBA8 stored as 0xRRGGBBAA. (The 3DS GPU's renderer doesn't need it.)
+std::vector<u32> s_staging;
 bool s_frame_ready = false;
 std::atomic<u32> s_frame_count{0};
 bool s_emulation_mode = false;
@@ -44,7 +44,7 @@ void OnFrame(const u8* rgba, u32 width, u32 height, u32 stride,
   const int src_h = bottom - top;
 
   std::lock_guard lk(s_lock);
-  std::fill(s_staging.begin(), s_staging.end(), 0x000000FFu);
+  s_staging.assign(SCREEN_WIDTH * SCREEN_HEIGHT, 0x000000FFu);
   for (int dx = 0; dx < VIEW_WIDTH; ++dx)
   {
     const int sx = left + dx * src_w / VIEW_WIDTH;
@@ -60,6 +60,17 @@ void OnFrame(const u8* rgba, u32 width, u32 height, u32 stride,
   s_frame_ready = true;
   s_frame_count.fetch_add(1, std::memory_order_relaxed);
 }
+
+u32* GetPixels()
+{
+  return reinterpret_cast<u32*>(gfxGetFramebuffer(GFX_TOP, GFX_LEFT, nullptr, nullptr));
+}
+
+void ShowPixels()
+{
+  GSPGPU_FlushDataCache(GetPixels(), SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(u32));
+  gfxScreenSwapBuffers(GFX_TOP, false);
+}
 }  // namespace
 
 void Initialize()
@@ -72,18 +83,24 @@ void Shutdown()
   SW::CTR::SetPresentCallback(nullptr);
 }
 
-void EnterEmulationMode()
+void EnterEmulationMode(const std::function<void(UI::Canvas&)>& draw_page)
 {
-  if (s_emulation_mode)
-    return;
+  std::vector<u16> page(SCREEN_WIDTH * SCREEN_HEIGHT);
+  UI::Canvas canvas(page.data(), SCREEN_WIDTH, SCREEN_HEIGHT);
+  draw_page(canvas);
+
   gfxSetScreenFormat(GFX_TOP, GSP_RGBA8_OES);
-  gfxSetDoubleBuffering(GFX_TOP, true);
   for (int i = 0; i < 2; ++i)
   {
-    u16 w, h;
-    std::memset(gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h), 0, size_t(w) * h * 4);
-    gfxFlushBuffers();
-    gfxSwapBuffers();
+    std::ranges::transform(page, GetPixels(), [](u16 pixel) {
+      const u32 red = pixel >> 11;
+      const u32 green = pixel >> 5 & 0x3F;
+      const u32 blue = pixel & 0x1F;
+      return (red << 3 | red >> 2) << 24 | (green << 2 | green >> 4) << 16 |
+             (blue << 3 | blue >> 2) << 8 | 0xFF;
+    });
+    ShowPixels();
+    gspWaitForVBlank();
   }
   s_emulation_mode = true;
 }
@@ -91,6 +108,8 @@ void EnterEmulationMode()
 void LeaveEmulationMode()
 {
   s_emulation_mode = false;
+  gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
+  s_staging = {};
 }
 
 bool PresentPendingFrame()
@@ -102,13 +121,10 @@ bool PresentPendingFrame()
     std::lock_guard lk(s_lock);
     if (!s_frame_ready)
       return false;
-    u16 w, h;
-    u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
-    std::memcpy(fb, s_staging.data(), s_staging.size() * sizeof(u32));
+    std::ranges::copy(s_staging, GetPixels());
     s_frame_ready = false;
   }
-  gfxFlushBuffers();
-  gfxSwapBuffers();
+  ShowPixels();
   return true;
 }
 

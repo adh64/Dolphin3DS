@@ -64,8 +64,8 @@ bool NDSPStream::Init()
 {
   if (R_FAILED(ndspInit()))
   {
-    ERROR_LOG_FMT(AUDIO, "ndspInit failed. Dump the DSP firmware to sdmc:/3ds/dspfirm.cdc with the "
-                         "DSP1 homebrew to get sound.");
+    ERROR_LOG_FMT(AUDIO, "There's no sound without the file 3ds/dspfirm.cdc. The homebrew app DSP1 "
+                         "makes it.");
     return false;
   }
 

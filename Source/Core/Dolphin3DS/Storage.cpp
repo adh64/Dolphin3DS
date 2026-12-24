@@ -3,10 +3,12 @@
 
 #include "Dolphin3DS/Storage.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <dirent.h>
 #include <sys/iosupport.h>
@@ -14,6 +16,7 @@
 #include <unistd.h>
 
 #include <3ds.h>
+#include <fmt/format.h>
 
 #include "Common/CommonPaths.h"
 #include "Dolphin3DS/Settings.h"
@@ -187,13 +190,21 @@ void MoveFolder(const std::string& from, const std::string& to,
   // libctru's sdmc rename falls back to FSUSER_RenameDirectory for folders, which moves the
   // whole tree in one step.
   if (std::rename(from.c_str(), to.c_str()) != 0)
-    status("Could not move " + from);
+    status(fmt::format("The folder {} couldn't be moved.", GetVisiblePath(from)));
 }
 
 constexpr std::string_view OLD_GAMES_README =
     "Put your GameCube and Wii disc images here (.iso .gcm .ciso .gcz .rvz .wia .wbfs .tgc .dol "
     ".elf).";
 }  // namespace
+
+std::string_view GetVisiblePath(std::string_view path)
+{
+  constexpr std::string_view SD_CARD = "sdmc:/";
+  if (path.starts_with(SD_CARD))
+    path.remove_prefix(SD_CARD.size());
+  return path;
+}
 
 bool MountBundledFiles()
 {
@@ -220,7 +231,7 @@ void MigrateOldLayout(const std::function<void(const std::string&)>& status)
   {
     // Written by the first-boot unpacker of earlier CIAs, which also unpacked these two files.
     const bool unpacked_by_cia = Exists(old_sys + "/.dolphin3ds-version");
-    status("Removing the old Sys folder\n(it's inside the app now)...");
+    status("Removing the folder Sys. It's inside of the app now.");
     DeleteTree(old_sys);
 
     if (unpacked_by_cia)
@@ -237,7 +248,7 @@ void MigrateOldLayout(const std::function<void(const std::string&)>& status)
   if (!IsDirectory(old_user))
     return;
 
-  status("Moving your data out of User/...");
+  status("Moving your data out of the folder User.");
   const std::pair<const char*, std::string> moves[] = {
       {CONFIG_DIR, Settings::ConfigDir()},
       {GAMESETTINGS_DIR, Settings::ConfigDir() + GAMESETTINGS_DIR},
@@ -258,6 +269,45 @@ void MigrateOldLayout(const std::function<void(const std::string&)>& status)
 
   // What's left is normally empty Dump/, Logs/, ... folders.
   if (!DeleteIfEmpty(old_user))
-    status("Some files are still in\n" + old_user + "\nDolphin3DS no longer uses them.");
+  {
+    status(fmt::format("There are still some files in {}, which Dolphin3DS no longer uses.",
+                       GetVisiblePath(old_user)));
+  }
+}
+
+void RemoveUnusedFolders()
+{
+  struct Unused
+  {
+    std::string_view parent;
+    std::vector<std::string_view> folders;
+  };
+  const Unused unused_folders[] = {
+      {"", {GBA_USER_DIR, LOAD_DIR, RESOURCEPACK_DIR}},
+      {CONFIG_DIR, {GAMESETTINGS_DIR, GRAPHICSMOD_CONFIG_DIR}},
+      {"Saves", {GC_USER_DIR, "States", TRI_USER_DIR, WFSROOT_DIR}},
+      {CACHE_DIR,
+       {DUMP_DIR, MAPS_DIR, SCREENSHOTS_DIR, BACKUP_DIR, ASSEMBLY_DIR, PIPES_DIR, THEMES_DIR,
+        STYLES_DIR, SHADERCACHE_DIR, COVERCACHE_DIR, REDUMPCACHE_DIR}},
+  };
+  for (const Unused& unused : unused_folders)
+  {
+    std::string parent = DOLPHIN_3DS_ROOT_DIR;
+    if (!unused.parent.empty())
+      parent.append("/").append(unused.parent);
+    std::vector<std::string> found;
+    if (DIR* const dir = opendir(parent.c_str()))
+    {
+      while (const dirent* const entry = readdir(dir))
+      {
+        const std::string_view name(entry->d_name);
+        if (std::ranges::find(unused.folders, name) != unused.folders.end())
+          found.push_back(parent + '/' + entry->d_name);
+      }
+      closedir(dir);
+    }
+    for (const std::string& path : found)
+      DeleteIfEmpty(path);
+  }
 }
 }  // namespace Dolphin3DS::Storage

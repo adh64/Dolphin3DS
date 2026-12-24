@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <functional>
+
 #include "Common/CommonTypes.h"
+#include "Dolphin3DS/UI/Canvas.h"
 
 // Gets frames from the software renderer onto the 3DS top screen (400x240, RGBA8).
 namespace Dolphin3DS::Present
@@ -11,8 +14,10 @@ namespace Dolphin3DS::Present
 void Initialize();
 void Shutdown();
 
-// Main thread: switch the top screen between the text console and emulator output.
-void EnterEmulationMode();
+// Main thread: gives the top screen to the game. Until its first frame, there's a page of
+// Dolphin3DS on it.
+void EnterEmulationMode(const std::function<void(UI::Canvas&)>& draw_page);
+// Main thread: after this, Display can draw on the top screen again.
 void LeaveEmulationMode();
 
 // Main thread: copy the newest finished frame (if any) to the top screen. Returns true if a new
