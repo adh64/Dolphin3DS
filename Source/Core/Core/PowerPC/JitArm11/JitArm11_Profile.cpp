@@ -308,6 +308,14 @@ bool JitArm11::IsFirstRun(u32 address)
   return true;
 }
 
+// For a block that has made room for others. If the program still needs it, that's soon known, and
+// otherwise it would only take the place of one that's used more.
+void JitArm11::CountRunsAgain(u32 address)
+{
+  const u32 index = GetRunsIndex(address);
+  m_runs[index].count = static_cast<u8>(GetMaxFirstRuns(index) - RUNS_TO_RETURN);
+}
+
 // Runs the program in the interpreter until it branches.
 void JitArm11::InterpretBlock()
 {

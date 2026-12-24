@@ -84,13 +84,30 @@ constexpr SystemTimers::TimeBaseTick GetFreeClusterCheckTbTicks()
 
 constexpr size_t CLUSTER_DATA_SIZE = 0x4000;
 
+constexpr Modes TMP_MODES{Mode::ReadWrite, Mode::ReadWrite, Mode::ReadWrite};
+
+// Whether /tmp is just as it would be if it had been deleted and created again.
+static bool IsTmpNew(FileSystem& fs)
+{
+  const Result<Metadata> metadata = fs.GetMetadata(PID_KERNEL, PID_KERNEL, "/tmp");
+  if (!metadata || metadata->is_file || metadata->uid != PID_KERNEL ||
+      metadata->gid != PID_KERNEL || metadata->attribute != 0 || metadata->modes != TMP_MODES)
+  {
+    return false;
+  }
+  const auto contents = fs.ReadDirectory(PID_KERNEL, PID_KERNEL, "/tmp");
+  // The newest entry comes first.
+  const auto root = fs.ReadDirectory(PID_KERNEL, PID_KERNEL, "/");
+  return contents && contents->empty() && root && !root->empty() && root->front() == "tmp";
+}
+
 FSCore::FSCore(Kernel& ios) : m_ios(ios)
 {
+  // Changes to the file system take long if it's on an SD card.
+  if (IsTmpNew(*ios.GetFS()))
+    return;
   if (ios.GetFS()->Delete(PID_KERNEL, PID_KERNEL, "/tmp") == ResultCode::Success)
-  {
-    ios.GetFS()->CreateDirectory(PID_KERNEL, PID_KERNEL, "/tmp", 0,
-                                 {Mode::ReadWrite, Mode::ReadWrite, Mode::ReadWrite});
-  }
+    ios.GetFS()->CreateDirectory(PID_KERNEL, PID_KERNEL, "/tmp", 0, TMP_MODES);
 }
 
 FSCore::~FSCore() = default;

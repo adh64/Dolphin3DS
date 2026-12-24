@@ -820,7 +820,7 @@ bool JitArm11::MakeRoom(CodeRing* ring, size_t size)
   // Erase some more than necessary, as making the changes visible takes about as long for many
   // blocks as for one.
   constexpr size_t EXTRA_ROOM = 0x10000;
-  m_making_room = true;
+  m_skip_redirects = true;
   while (ring->GetFreeSpace() < size ||
          (ring->oldest_block != ring->end && ring->GetFreeSpace() < size + EXTRA_ROOM))
   {
@@ -842,15 +842,17 @@ bool JitArm11::MakeRoom(CodeRing* ring, size_t size)
       }
       else if (header.block)
       {
-        // It has to prove once more that it's hot.
+        // It has to prove once more that it's hot, or that it's worth compiling.
         if (is_hot)
           m_hot_blocks.erase(header.block->effectiveAddress);
+        else
+          CountRunsAgain(header.block->effectiveAddress);
         m_block_cache.EraseSingleBlock(*header.block);
       }
       ring->oldest_block = header.next;
     }
   }
-  m_making_room = false;
+  m_skip_redirects = false;
   return true;
 }
 
@@ -918,8 +920,7 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
     WARN_LOG_FMT(POWERPC, "ISI exception at {:#010x}", next_pc);
     return true;
   }
-  if (!CheckCalls())
-    ClearCache();
+  CheckCalls();
   // The way around that loop is known now, and only a hot block may take it.
   if (code_block.m_leads_to_busy_wait && !IsHot(next_pc))
     MakeHot(next_pc);
@@ -974,6 +975,7 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
   m_block_ended = false;
 
   AnalyzeBlock(next_pc);
+  b->undefined_after_returns = GetUndefinedMask(m_changes & m_undefined);
   ReserveEntry();
   b->normalEntry = b->checked_entry = GetWritableCodePtr();
   InitRegCache();
@@ -1131,8 +1133,8 @@ void JitArm11::LinkExit(const JitBlock::LinkData& source, const JitBlock* dest)
 
 void JitArm11::DestroyBlockEntry(const JitBlock& block)
 {
-  // Before MakeRoom's changes are made visible, no generated code runs.
-  if (m_skip_patches || m_making_room || block.near_begin == block.near_end)
+  // (No generated code runs until MakeRoom's or EraseBlocks' changes are visible.)
+  if (m_skip_patches || m_skip_redirects || block.near_begin == block.near_end)
     return;
   // Exits still linked to this block (unlinking is flushed lazily) now go on through the
   // dispatcher. That must be visible right away: the guest code may have changed.

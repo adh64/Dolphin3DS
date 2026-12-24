@@ -32,18 +32,26 @@ CardAccess GetLastCardAccess();
 // How often the SD card has answered the main thread, and how long the main thread waited for that.
 struct CardUse
 {
-  u32 num_answers;
-  u64 time_ms;
+  u32 num_answers = 0;
+  u64 time_ms = 0;
+  // The request that took longest.
+  u64 longest_ms = 0;
+  std::string longest;
 };
-CardUse GetCardUse();
+// Since the last call.
+CardUse TakeCardUse();
 
 // Whether something couldn't be saved since the last call, as there's no space left.
 bool WasCardFull();
 
-// Mounts the CIA's RomFS as romfs:/ so that Dolphin reads romfs:/Sys/ in place.
-// Call before anything asks for File::GetSysDirectory(). Returns false if there is none.
+// Mounts the CIA's RomFS as romfs:/, where Dolphin's own files are, unless that's done already.
+// Call before anything needs them. Returns false if there is no RomFS.
 bool MountBundledFiles();
 void UnmountBundledFiles();
+
+// Asks the SD card for everything that is in a folder. After that, nothing needs to ask whether a
+// file is there. It takes about as long as trying to open two or three files.
+void LookInto(const std::string& folder);
 
 // Earlier builds unpacked Sys/ (and a .3dsx) to sdmc:/3ds/Dolphin and kept the user's data in
 // sdmc:/3ds/Dolphin/User/. This moves the user's data to the current layout and deletes the

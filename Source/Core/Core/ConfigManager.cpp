@@ -62,8 +62,12 @@ SConfig* SConfig::m_Instance;
 SConfig::SConfig()
 {
   LoadDefaults();
+#ifndef __3DS__
   // Make sure we have log manager
   LoadSettings();
+#endif
+  // (On the 3DS, reading all settings a second time would only take longer: UICommon::Init() has
+  // just loaded them.)
 }
 
 void SConfig::Init()

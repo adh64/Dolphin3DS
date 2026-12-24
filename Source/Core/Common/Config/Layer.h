@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -160,6 +161,8 @@ public:
   // Explicit load and save of layers
   void Load();
   void Save();
+  // For settings that come later than the others. What `load` sets doesn't have to be saved.
+  void LoadMore(const std::function<void(Layer*)>& load);
 
   LayerType GetLayer() const;
   const LayerMap& GetLayerMap() const;

@@ -135,7 +135,10 @@ static void RefreshConfig()
 
 void Init()
 {
+#ifndef __3DS__
+  // (There, ConfigLoaders::LoadSYSCONF() does this before the first game starts.)
   Core::RestoreWiiSettings(Core::RestoreReason::CrashRecovery);
+#endif
 
   Config::Init();
   const auto config_changed_callback = [] {
@@ -198,7 +201,9 @@ void InitControllers(const WindowSystemInfo& wsi)
   Pad::InitializeGBA();
   Keyboard::Initialize();
   Wiimote::Initialize(Wiimote::InitializeMode::DO_NOT_WAIT_FOR_WIIMOTES);
+#ifndef __3DS__
   HotkeyManagerEmu::Initialize();
+#endif
   FreeLook::Initialize();
 }
 

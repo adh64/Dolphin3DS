@@ -17,6 +17,10 @@ namespace Console
 {
 // How much memory the console has for the app.
 void SetMemory(u32 megabytes);
+// Whether the CIA has Dolphin's own files inside. It does unless this is called.
+void SetBundledFiles(bool exist);
+// Whether there's enough memory for more threads.
+void SetMemoryForThreads(bool exists);
 
 // The script runs on its own thread, but always in turn with the app: whenever the app reads the
 // buttons, it waits until the script knows what happens in the next frame.

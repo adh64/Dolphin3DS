@@ -6,6 +6,7 @@
 //   app FOLDER             makes this folder, which stands for the SD card
 //   app FOLDER PICTURES    also saves what's on the screens as .bmp files
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -16,10 +17,14 @@
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "Common/Config/Config.h"
+#include "Common/Logging/Log.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/PowerPC/DrawCode/Skipper.h"
@@ -39,6 +44,7 @@ namespace Settings = Dolphin3DS::Settings;
 using namespace Console;
 
 const std::string ROOT = "sdmc:/3ds/Dolphin/";
+const std::string LOG_FILE = ROOT + "Cache/Logs/dolphin.log";
 
 void Check(bool is_right, const std::string& what)
 {
@@ -164,8 +170,7 @@ void TestFirstStart()
 {
   Run("The first start", [] {
     Wait(2);
-    Check(List(ROOT) == std::set<std::string>{"Cache/", "Cache/Logs/", "Cache/Logs/dolphin.log",
-                                              "Config/", "Config/Dolphin.ini",
+    Check(List(ROOT) == std::set<std::string>{"Cache/", "Config/", "Config/Dolphin.ini",
                                               "Config/GCPadNew.ini", "Config/GFX.ini",
                                               "Config/WiimoteNew.ini", "Games/", "Saves/"},
           "What's on the SD card after the first start");
@@ -192,7 +197,12 @@ void TestFirstStart()
 void TestSlowStart()
 {
   Emulator::SetStartUpWork([] {
+    const std::vector<u32> nothing = GetPixels(GFX_BOTTOM);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Check(nothing == GetPixels(GFX_BOTTOM), "Nothing may flash up if the start is quick");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
     const std::vector<u32> picture = GetPixels(GFX_BOTTOM);
+    Check(picture != nothing, "The screen has to say that Dolphin3DS starts");
     svcSleepThread(500'000'000);
     SavePicture("starting");
     const std::vector<u32> next_picture = GetPixels(GFX_BOTTOM);
@@ -253,6 +263,90 @@ void TestGameList()
     fs::rename("freezes.elf", ROOT + "Games/freezes.elf");
     Press(KEY_START);
   });
+  Check(Read(LOG_FILE).contains("This made-up game doesn't start"),
+        "The log has to say why a game didn't start");
+}
+
+// A thread writes the log, so it can take a moment until something is in there.
+std::string WaitForLog(std::string_view text)
+{
+  std::string log;
+  for (int i = 0; i < 2000 && !(log = Read(LOG_FILE)).contains(text); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  return log;
+}
+
+// The file only has the last session with a game or an error.
+void TestLog()
+{
+  Write(LOG_FILE, "The last session");
+  Run("A session without a game", [] {
+    Wait(2);
+    Press(KEY_DOWN);
+    Press(KEY_X);
+    Press(KEY_B);
+    Press(KEY_START);
+  });
+  Check(Read(LOG_FILE) == "The last session", "The log of the last session has to stay");
+  Run("A session with a game", [] {
+    Wait(2);
+    Check(Read(LOG_FILE) == "The last session", "The log may only change when a game starts");
+    StartGame(0, SONIC_ADVENTURE);
+    const std::string log = WaitForLog("Getting ready for games took");
+    const size_t start = log.find("The start of Dolphin3DS took");
+    Check(!log.contains("The last session") && start < log.find("Dolphin3DS, code") &&
+              log.contains("Getting ready for games took"),
+          "The log has to have everything since the start, but nothing of the last session");
+    StopGame();
+    Press(KEY_START);
+  });
+  Run("An error before the first game", [] {
+    Wait(2);
+    ERROR_LOG_FMT(COMMON, "This is an error");
+    const std::string log = WaitForLog("This is an error");
+    Check(log.contains("The start of Dolphin3DS took") && log.contains("This is an error"),
+          "An error has to be in the log at once, with what came before");
+    Press(KEY_START);
+  });
+  Run("An error when there's no memory for the log's thread", [] {
+    Wait(2);
+    SetMemoryForThreads(false);
+    ERROR_LOG_FMT(COMMON, "This is an error");
+    SetMemoryForThreads(true);
+    ERROR_LOG_FMT(COMMON, "This is another error");
+    Check(WaitForLog("This is another error").contains("This is an error"),
+          "The first error has to be in the log as soon as there's memory");
+    Press(KEY_START);
+  });
+
+  constexpr int NUM_THREADS = 4;
+  constexpr int NUM_MESSAGES = 500;
+  Run("Many messages from several threads", [] {
+    Wait(2);
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < NUM_THREADS; ++thread)
+    {
+      threads.emplace_back([thread] {
+        for (int i = 0; i < NUM_MESSAGES; ++i)
+          ERROR_LOG_FMT(COMMON, "Message {} of thread {}!", i, thread);
+      });
+    }
+    for (std::thread& thread : threads)
+      thread.join();
+    Press(KEY_START);
+  });
+  const std::string log = Read(LOG_FILE);
+  bool has_all = true;
+  for (int thread = 0; thread < NUM_THREADS; ++thread)
+  {
+    size_t position = 0;
+    for (int i = 0; i < NUM_MESSAGES && has_all; ++i)
+    {
+      position = log.find(fmt::format("Message {} of thread {}!\n", i, thread), position);
+      has_all = position != log.npos;
+    }
+  }
+  Check(has_all, "The log has to have all messages, those of each thread in their order");
 }
 
 void TestSettings()
@@ -352,7 +446,7 @@ void TestPlaying()
     // Closed in the HOME Menu while the game is running.
     Close();
   });
-  const std::string log = Read(ROOT + "Cache/Logs/dolphin.log");
+  const std::string log = Read(LOG_FILE);
   Check(log.contains("% speed for"), "The log has to say how fast the games were");
   Check(!log.contains("Profile: -"), "The time of the last game mustn't count for the next one");
   Run("Playing with details", [] {
@@ -377,6 +471,18 @@ void TestPlaying()
 
 void TestProblems()
 {
+  SetBundledFiles(false);
+  Run("A CIA without Dolphin's own files", [] {
+    Wait(2);
+    StartGame(0, SONIC_ADVENTURE);
+    SavePicture("no-bundled-files");
+    Check(Emulator::GetNumStarts() == 0, "No game can start without Dolphin's own files");
+    Press(KEY_B);
+    Press(KEY_START);
+  });
+  SetBundledFiles(true);
+  Check(Read(LOG_FILE).contains("Dolphin's own files are missing"),
+        "The log has to say that Dolphin's own files are missing");
   Run("A game that stops by itself", [] {
     Wait(2);
     StartGame(0, STOPS);
@@ -451,6 +557,9 @@ void TestOldSdCard()
     Check(Settings::GetGameCode() == Settings::GameCode::CompatibleJit &&
               !Config::Get(Config::MAIN_FAST_DISC_SPEED),
           "The settings of the earlier build have to stay");
+    // (Unused folders go when the app ends after a game.)
+    StartGame(0, 0);
+    StopGame();
     Press(KEY_START);
   });
   const std::set<std::string> left = List(ROOT);
@@ -522,6 +631,7 @@ int main(int argc, char** argv)
   TestFirstStart();
   TestSlowStart();
   TestGameList();
+  TestLog();
   TestSettings();
   TestPlaying();
   TestProblems();

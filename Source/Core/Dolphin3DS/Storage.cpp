@@ -7,8 +7,10 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <type_traits>
@@ -24,15 +26,17 @@
 
 #include "Common/CTR/CTRInclude.h"
 #include "Common/CommonPaths.h"
+#include "Dolphin3DS/CardFolders.h"
 #include "Dolphin3DS/Settings.h"
 
 namespace Dolphin3DS::Storage
 {
 namespace
 {
-// The SD card's device, and a copy of it with the functions below.
+// The SD card's device, a copy of it with the functions below, and what the C library sees.
 const devoptab_t* s_original_card = nullptr;
 devoptab_t s_card;
+devoptab_t s_card_with_folders;
 std::atomic<bool> s_was_card_full = false;
 
 struct LastRequest
@@ -43,7 +47,9 @@ struct LastRequest
   u64 time = 0;
   bool is_waiting = false;
   const u32* stack = nullptr;
-  CardUse card_use{};
+  CardUse card_use;
+
+  std::string Describe() const { return fmt::format("{} {}", action, GetVisiblePath(path.data())); }
 };
 LastRequest s_last_request;
 
@@ -75,8 +81,15 @@ public:
       return;
     std::lock_guard lk(s_last_request.lock);
     s_last_request.is_waiting = false;
-    ++s_last_request.card_use.num_answers;
-    s_last_request.card_use.time_ms += osGetTime() - s_last_request.time;
+    CardUse& card_use = s_last_request.card_use;
+    const u64 time = osGetTime() - s_last_request.time;
+    ++card_use.num_answers;
+    card_use.time_ms += time;
+    if (time > card_use.longest_ms)
+    {
+      card_use.longest_ms = time;
+      card_use.longest = s_last_request.Describe();
+    }
   }
   Request(const Request&) = delete;
   Request(Request&&) = delete;
@@ -159,6 +172,43 @@ ssize_t WriteToCard(struct _reent* r, void* file, const char* data, size_t lengt
   if (written < 0)
     CheckForFullCard(r);
   return written;
+}
+
+int ReadFolderOnCard(struct _reent* r, DIR_ITER* state, char* name, struct stat* st)
+{
+  const auto& folder = *static_cast<const archive_dir_t*>(state->dirStruct);
+  // libctru asks for 32 files or folders at once.
+  if (folder.index + 1 < static_cast<ssize_t>(folder.size))
+    return s_original_card->dirnext_r(r, state, name, st);
+  const Request request("Reading", nullptr);
+  return s_original_card->dirnext_r(r, state, name, st);
+}
+
+// See CardFolders.h. The C library has no function that tells the sizes of all files in a folder,
+// but libctru knows them.
+int ListFolderOnCard(struct _reent* r, const std::string& path, size_t max_entries,
+                     std::vector<CardFolders::Entry>* entries)
+{
+  const auto folder = std::make_unique<archive_dir_t>();
+  DIR_ITER state{.dirStruct = folder.get()};
+  if (!s_card.diropen_r(r, &state, path.c_str()))
+    return r->_errno;
+  char name[NAME_MAX + 1];
+  struct stat st;
+  r->_errno = 0;
+  while (entries->size() <= max_entries && s_card.dirnext_r(r, &state, name, &st) == 0)
+  {
+    const std::string_view name_view(name);
+    if (name_view == "." || name_view == "..")
+      continue;
+    entries->push_back({.name = name,
+                        .is_folder = S_ISDIR(st.st_mode),
+                        .size = folder->entry_data[folder->index].fileSize});
+  }
+  // The end of the folder counts as a file that doesn't exist.
+  const int error = r->_errno == ENOENT ? 0 : r->_errno;
+  s_card.dirclose_r(r, &state);
+  return error;
 }
 
 // libctru's romfs device rejects paths with an empty component ("romfs:/Sys//GC/..."), which
@@ -350,7 +400,9 @@ std::string_view GetVisiblePath(std::string_view path)
 void WatchCard()
 {
   s_original_card = GetDeviceOpTab("sdmc:");
-  if (!s_original_card || !s_original_card->name || std::strcmp(s_original_card->name, "sdmc") != 0)
+  if (!s_original_card || !s_original_card->name ||
+      std::strcmp(s_original_card->name, "sdmc") != 0 ||
+      s_original_card->dirStateSize != sizeof(archive_dir_t))
   {
     s_original_card = nullptr;
     return;
@@ -366,28 +418,29 @@ void WatchCard()
   Watch<&devoptab_t::mkdir_r>("Creating");
   Watch<&devoptab_t::rmdir_r>("Deleting");
   Watch<&devoptab_t::diropen_r>("Opening");
-  Watch<&devoptab_t::dirnext_r>("Reading");
+  Watch<&devoptab_t::dirclose_r>("Closing");
   Watch<&devoptab_t::ftruncate_r>("Changing");
   Watch<&devoptab_t::fsync_r>("Writing to");
   s_card.write_r = WriteToCard;
-  // (This replaces the device with the same name, also for files that are open already.)
-  AddDevice(&s_card);
+  s_card.dirnext_r = ReadFolderOnCard;
+  s_card_with_folders = CardFolders::MakeDevice(&s_card, DOLPHIN_3DS_ROOT_DIR, ListFolderOnCard);
+  // This replaces the device with the same name.
+  AddDevice(&s_card_with_folders);
 }
 
 CardAccess GetLastCardAccess()
 {
   std::lock_guard lk(s_last_request.lock);
-  return {.what = fmt::format("{} {}", s_last_request.action,
-                              GetVisiblePath(s_last_request.path.data())),
+  return {.what = s_last_request.Describe(),
           .time = s_last_request.time,
           .is_waiting = s_last_request.is_waiting,
           .stack = s_last_request.stack};
 }
 
-CardUse GetCardUse()
+CardUse TakeCardUse()
 {
   std::lock_guard lk(s_last_request.lock);
-  return s_last_request.card_use;
+  return std::exchange(s_last_request.card_use, {});
 }
 
 bool WasCardFull()
@@ -397,16 +450,26 @@ bool WasCardFull()
 
 bool MountBundledFiles()
 {
+  if (s_original_romfs)
+    return true;
   if (R_FAILED(romfsInit()))
     return false;
   InstallPathCleaner();
-  return true;
+  return s_original_romfs != nullptr;
 }
 
 void UnmountBundledFiles()
 {
+  if (!s_original_romfs)
+    return;
   romfsExit();
   s_original_romfs = nullptr;
+}
+
+void LookInto(const std::string& folder)
+{
+  // The SD card's device remembers it (see CardFolders.h).
+  ListFolder(folder);
 }
 
 void MigrateOldLayout(const std::function<void(const std::string&)>& status)
@@ -415,8 +478,7 @@ void MigrateOldLayout(const std::function<void(const std::string&)>& status)
   const std::string old_sys = root + "/Sys";
   const std::string old_user = root + "/User";
 
-  // Sys/ on the SD card is only needed if the app carries no Sys of its own.
-  if (Settings::SysIsBundled() && IsDirectory(old_sys))
+  if (IsDirectory(old_sys))
   {
     // Written by the first-boot unpacker of earlier CIAs, which also unpacked these two files.
     const bool unpacked_by_cia = Exists(old_sys + "/.dolphin3ds-version");
@@ -492,5 +554,10 @@ void RemoveUnusedFolders()
         DeleteIfEmpty(parent + '/' + folder);
     }
   }
+  // The Wii's memory has folders that are meant to be empty, but GameCube games leave none in it.
+  const std::string wii_folder = DOLPHIN_3DS_ROOT_DIR "/Saves/" WII_USER_DIR;
+  const FolderContents wii_contents = ListFolder(wii_folder, 1);
+  if (wii_contents.files.empty() && wii_contents.folders.empty())
+    rmdir(wii_folder.c_str());
 }
 }  // namespace Dolphin3DS::Storage

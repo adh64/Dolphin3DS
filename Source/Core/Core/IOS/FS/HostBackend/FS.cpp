@@ -152,6 +152,9 @@ HostFileSystem::HostFileSystem(std::string root_path, std::vector<NandRedirect> 
   while (m_root_path.ends_with('/'))
     m_root_path.pop_back();
   File::CreateFullPath(m_root_path + '/');
+#ifdef __3DS__
+  m_fst_file.emplace(GetFstFilePath());
+#endif
   ResetFst();
   LoadFst();
 }
@@ -236,6 +239,10 @@ void HostFileSystem::SaveFst()
   std::vector<u8> contents = GetBytes(to_write);
   if (contents == m_saved_fst)
     return;
+#ifdef __3DS__
+  m_saved_fst = contents;
+  m_fst_file->Replace(std::move(contents));
+#else
   m_saved_fst.clear();
 
   const std::string dest_path = GetFstFilePath();
@@ -255,6 +262,7 @@ void HostFileSystem::SaveFst()
     return;
   }
   m_saved_fst = std::move(contents);
+#endif
 }
 
 HostFileSystem::FstEntry* HostFileSystem::GetFstEntryForPath(const std::string& path)
@@ -389,6 +397,10 @@ ResultCode HostFileSystem::Format(Uid uid)
   if (m_root_path.empty())
     return ResultCode::AccessDenied;
   const std::string root = BuildFilename("/").host_path;
+#ifdef __3DS__
+  // Nothing may be written in there while it's being deleted.
+  m_fst_file.emplace(GetFstFilePath());
+#endif
   if (!File::DeleteDirRecursively(root) || !File::CreateDir(root))
     return ResultCode::UnknownError;
   ResetFst();
@@ -509,6 +521,8 @@ ResultCode HostFileSystem::Rename(Uid uid, Gid gid, const std::string& old_path,
   const auto split_old_path = SplitPathAndBasename(old_path);
   const auto split_new_path = SplitPathAndBasename(new_path);
 
+  // An entry that has to be created can move others in memory, so create them first.
+  GetFstEntryForPath(split_new_path.parent);
   FstEntry* old_parent = GetFstEntryForPath(split_old_path.parent);
   FstEntry* new_parent = GetFstEntryForPath(split_new_path.parent);
   if (!old_parent || !new_parent)
@@ -579,6 +593,7 @@ ResultCode HostFileSystem::Rename(Uid uid, Gid gid, const std::string& old_path,
 
   FstEntry* new_entry = GetFstEntryForPath(new_path);
   new_entry->name = split_new_path.file_name;
+  old_parent = GetFstEntryForPath(split_old_path.parent);
 
   // Finally, remove the child from the old parent and move it to the new parent.
   const auto it =

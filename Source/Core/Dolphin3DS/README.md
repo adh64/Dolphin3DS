@@ -17,11 +17,12 @@ Everything that makes an app for the 3DS out of Dolphin's libraries: what Dolphi
 | `UI/Theme.h` | The colours |
 | `Display.cpp` | Both screens, and whose turn it is to draw on them |
 | `Messages.cpp` | Dolphin's log and message boxes, for the screens |
+| `LogFile.cpp` | Writes `dolphin.log` on another core, from the first game or error on |
 | `Settings.cpp` | The folders on the SD card, the default settings and controls, and what the settings page changes |
 | `Storage.cpp` | Mounts the RomFS with Dolphin's `Sys` folder, watches what the app asks the SD card for, and tidies up what older versions left behind |
+| `CardFolders.cpp` | Remembers what's in Dolphin's folders on the SD card, which takes long to answer |
 | `Present.cpp` | Shows the software renderer's picture on the top screen |
 | `TraceReport.cpp` | The `Trace:` lines in the log |
-| `CpuBenchmark.cpp` | The `CPU speed` lines in the log |
 | `ThreadHooks.cpp` | Which core each thread runs on, with which priority and how much stack |
 | `HeapCTR.cpp` | The heap, which grows as needed and shares the memory with everything else |
 | `HeapCensus.cpp` | Lists what holds the memory when there isn't any left |

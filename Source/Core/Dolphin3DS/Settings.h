@@ -7,8 +7,8 @@
 
 // Where Dolphin3DS keeps its files, and its settings.
 //
-// Dolphin3DS ships as a CIA. Dolphin's support files (Data/Sys) are embedded in its RomFS and read
-// in place from romfs:/Sys/. The SD card folder holds only the user's data:
+// Dolphin's own files (Data/Sys) are in the CIA's RomFS and are read from there, romfs:/Sys/. The
+// folder on the SD card only has the user's data:
 //
 //   sdmc:/3ds/Dolphin/Games/   .iso/.gcm/.rvz/.gcz/.ciso/.wia/.wbfs/.dol/.elf files
 //   sdmc:/3ds/Dolphin/Config/  Dolphin.ini and the controls. The user can add GameSettings/ with
@@ -22,9 +22,6 @@
 namespace Dolphin3DS::Settings
 {
 std::string RootDir();
-// romfs:/Sys/ normally; sdmc:/3ds/Dolphin/Sys/ if the CIA was built without RomFS.
-std::string SysDir();
-bool SysIsBundled();
 std::string UserDir();
 std::string GamesDir();
 std::string ConfigDir();
@@ -36,13 +33,7 @@ std::string LoadDir();
 // layout above.
 void ApplyUserLayout();
 
-// Starts a fresh Cache/Logs/dolphin.log. Call before UICommon::Init(), which opens it.
-void PrepareLogFile();
-// Call after UICommon::Init(): Dolphin's warnings and errors, panic alerts included, go to the log
-// file, so a crash can be reported with the messages that led up to it.
-void EnableLogFile();
-
-// Creates the folders above. Returns false (with a message) if the Sys files can't be found.
+// Creates the folders above. Returns false (with a message) if one can't be created.
 bool EnsureDirectories(std::string* error);
 
 // Call after UICommon::Init(). Writes settings that suit the 3DS, and the controls, when Dolphin3DS

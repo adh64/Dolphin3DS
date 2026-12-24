@@ -1311,6 +1311,7 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
   m_exits.clear();
   m_code_ahead.clear();
   m_changes = {};
+  m_undefined = {};
 
   u32 skip_end = 0;
   for (u32 i = 0; i < count; ++i)

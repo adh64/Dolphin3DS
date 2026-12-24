@@ -155,19 +155,38 @@ void JitArm11::EraseKeptBlocks()
   NOTICE_LOG_FMT(DYNA_REC, "JitArm11: no memory for {} blocks that aren't in use",
                  m_block_cache.GetKeptBlockCount());
   AssignSamples();
-  for (const CodeRing* const ring : {&m_usual_code, &m_hot_code})
-  {
-    for (const auto& [part_begin, part_end] : ring->GetUsedParts())
-    {
-      for (u8* begin = part_begin; begin != part_end; begin = GetHeader(begin)->next)
-      {
-        BlockHeader& header = *GetHeader(begin);
-        if (header.block && header.block->is_kept)
-          header.block = nullptr;
-      }
-    }
-  }
+  ForEachHeader([](BlockHeader* header) {
+    if (header->block && header->block->is_kept)
+      header->block = nullptr;
+  });
   m_block_cache.EraseKeptBlocks();
+}
+
+// Erases all blocks that is_wrong accepts, in use or not, and returns how many that were. Generated
+// code mustn't be running.
+u32 JitArm11::EraseBlocks(const std::function<bool(const JitBlock&)>& is_wrong)
+{
+  u32 num_erased = 0;
+  m_skip_redirects = true;
+  ForEachHeader([&](BlockHeader* header) {
+    JitBlock* const block = header->block;
+    if (!block || !is_wrong(*block))
+      return;
+    if (num_erased++ == 0)
+      AssignSamples();
+    if (block->is_kept)
+    {
+      header->block = nullptr;
+      m_block_cache.EraseKeptBlock(*block);
+    }
+    else
+    {
+      m_block_cache.EraseSingleBlock(*block);
+    }
+  });
+  m_skip_redirects = false;
+  FlushCode(nullptr, nullptr);
+  return num_erased;
 }
 
 // --- Back into use ---
@@ -248,26 +267,16 @@ const u8* JitArm11::ReviveBlock()
   analyzer.ForgetInstructions();
   const u32 address = m_ppc_state.pc;
   const bool has_to_be_hot = IsHot(address);
-  JitBlock* const block = m_block_cache.FindKeptBlock(
-      address, m_ppc_state.feature_flags, [this, has_to_be_hot](const JitBlock& kept_block) {
-        return (kept_block.is_hot || !has_to_be_hot) && CanRevive(kept_block);
-      });
-  if (!block)
-    return nullptr;
-
-  // The code after its calls may be another one than before.
-  if (m_follows_convention)
+  JitBlock* block = nullptr;
+  do
   {
-    for (const u32 call : block->calls)
-    {
-      const u32 call_address = call & ~CHECKED_DRAW_CALL;
-      if (!CheckCall(analyzer.ReadInstruction(call_address).hex, call_address))
-      {
-        ClearCache();
-        return nullptr;
-      }
-    }
-  }
+    block = m_block_cache.FindKeptBlock(
+        address, m_ppc_state.feature_flags, [this, has_to_be_hot](const JitBlock& kept_block) {
+          return (kept_block.is_hot || !has_to_be_hot) && CanRevive(kept_block);
+        });
+    if (!block)
+      return nullptr;
+  } while (!CheckCallsOf(*block));
 
   AddStep(Step::Revive, address);
   ++m_revived_blocks;

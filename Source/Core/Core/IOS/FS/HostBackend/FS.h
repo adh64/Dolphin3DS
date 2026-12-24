@@ -6,9 +6,13 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#ifdef __3DS__
+#include "Common/CTR/BackgroundFile.h"
+#endif
 #include "Common/CommonTypes.h"
 #include "Common/IOFile.h"
 #include "Core/IOS/FS/FileSystem.h"
@@ -118,6 +122,11 @@ private:
   FstEntry m_root_entry{};
   /// What's in the FST's file. Empty if that isn't known.
   std::vector<u8> m_saved_fst;
+#ifdef __3DS__
+  /// Gets m_saved_fst some time later. If the last changes get lost, the files themselves are still
+  /// there, and get default metadata.
+  std::optional<Common::CTR::BackgroundFile> m_fst_file;
+#endif
   std::string m_root_path;
   std::map<std::string, std::weak_ptr<File::IOFile>> m_open_files;
   std::array<Handle, 16> m_handles{};

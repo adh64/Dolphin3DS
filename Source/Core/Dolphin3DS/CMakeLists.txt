@@ -4,10 +4,10 @@
 add_executable(dolphin-3ds
   BusyScreen.cpp
   BusyScreen.h
+  CardFolders.cpp
+  CardFolders.h
   CodeInfo.cpp
   CodeInfo.h
-  CpuBenchmark.cpp
-  CpuBenchmark.h
   Display.cpp
   Display.h
   Fatal.cpp
@@ -17,6 +17,8 @@ add_executable(dolphin-3ds
   GameList.h
   GameScreen.cpp
   GameScreen.h
+  LogFile.cpp
+  LogFile.h
   HeapCensus.cpp
   HeapCTR.cpp
   Host.cpp
