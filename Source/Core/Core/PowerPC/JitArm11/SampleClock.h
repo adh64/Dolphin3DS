@@ -35,8 +35,8 @@ public:
   bool IsTimed() const { return m_is_timed; }
 
 private:
-  static constexpr s64 MIN_DISTANCE = 200000;
-  static constexpr s64 MAX_DISTANCE = 700000;
+  static constexpr s64 MIN_DISTANCE = 800000;
+  static constexpr s64 MAX_DISTANCE = 2800000;
   static constexpr s64 TIMED_CYCLES = 1000;
 
   u32 NextRandom()

@@ -430,7 +430,7 @@ static void DrawFlatQuad(const Case& c, const u8* before, int* result)
   SW::CTRGPU::ClearEfb(
       MathUtil::Rectangle<int>(PX & ~15, PY & ~15, (PX | 15) + 1, (PY | 15) + 1), true, true, true,
       u32(before[0]) << 24 | u32(before[3]) << 16 | u32(before[2]) << 8 | before[1], 0xFFFFFF);
-  DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+  DirectDraw::MarkAllDirty();
   SW::CTRGPU::OnTexturesMayHaveChanged();
   DrawWithGpu(c);
   SW::CTRGPU::SyncGpu();

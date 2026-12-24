@@ -14,8 +14,9 @@ constexpr u32 NOTHING_UNUSUAL = 0;
 constexpr u32 SELDOM_DOUBLES = 4;
 
 // A block goes back to one format when a time slice ends in it, and a second or more has passed.
-// To see that in a short time, both the slices and that time are shorter at first.
-constexpr u32 SHORT_PERIOD = 500;
+// To see that in a short time, both the slices and that time are shorter at first. The JIT only
+// looks at some of the slices: with a prime number, those don't always end at the same places.
+constexpr u32 SHORT_PERIOD = 487;
 constexpr u32 USUAL_PERIOD = 5000;
 constexpr u64 SHORT_RETRY_TIME = 1 << 18;
 

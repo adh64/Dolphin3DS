@@ -65,6 +65,8 @@ inline bool g_context_changed = true;
 void EnsureFrame();
 // Runs everything queued so far and waits for it.
 void SyncGpu();
+// The same for when there's no room left in g_draw_memory. Makes more of it, if there's enough.
+void MakeRoomForVertices();
 // Goes up with each wait for the GPU: whatever was queued before the last one is done.
 u32 GetSyncCount();
 // Goes up with each picture shown.
@@ -93,17 +95,24 @@ void ReserveQuads(u32 count);
 void DrawQuad(float x0, float y0, float x1, float y1, float z, float u0, float v0, float u1,
               float v1);
 
-// The vertex shader for the game's vertices.
+// What the vertex shaders do with the game's vertices.
 enum class DrawProgram
 {
   Plain,  // CTRGPUDraw.v.pica: positions and texture coordinates, the rest is up to the CPU
   Shade,  // CTRGPUShade.v.pica: lights and more kinds of texture coordinates as well
+  Skin,   // the same, and CTRGPUSkin.v.pica for vertices that have matrices of their own
 };
 void SetDrawProgram(DrawProgram program);
-// Switches to that shader, with vertex 0 at `offset` in the vertex memory.
+// Switches to the shader for this layout, with vertex 0 at `offset` in the vertex memory.
 void UseDrawPipeline(const VertexLayout& layout, u32 offset);
-// Where both have their uniforms, which are those of VertexUniforms (the first ones for Plain).
+// Where all of them have their uniforms, which are those of VertexUniforms (the first ones for
+// Plain).
 int GetUniformsRegister();
+// CTRGPUSkin.v.pica has the rows of the game's matrices where the others have `view` and what
+// follows it, and then VertexUniforms::selectors and `scales`.
+constexpr u32 NUM_MATRIX_ROWS = 64;
+constexpr int MATRICES_REGISTER = 24;
+constexpr int SELECTORS_REGISTER = MATRICES_REGISTER + NUM_MATRIX_ROWS;
 
 // ---- State (CTRGPUState.cpp) ----
 // The setters compare with what citro3d has already been told. When something is different, they
@@ -214,6 +223,9 @@ constexpr int MAX_TEXTURE_SIZE = 512;
 u32 NextPow2(u32 size);
 // Where a texel is in a texture that is `width` texels wide.
 u32 TiledIndex(u32 x, u32 memory_row, u32 width);
+// Tells whether something in emulated RAM is still the same. `data` is aligned to 4 bytes, and
+// `size` is a multiple of 16.
+u32 HashMemory(const u8* data, u32 size);
 
 // The GPU texture for the game's texture map `texmap`, or null if it can't be used. `scale` turns
 // the game's texels into texture coordinates.
@@ -228,6 +240,9 @@ void MakeRoomForTextures();
 std::optional<u32> GetOnlyTexel(u32 texmap);
 // Textures in emulated RAM may have changed.
 void OnTexturesMayHaveChanged();
+// This part of emulated RAM is different now, mostly because the video core itself has written
+// there: `rows` pieces of `row_size` bytes that are `stride` bytes apart.
+void OnTextureMemoryWritten(u32 address, u32 row_size, u32 stride, u32 rows);
 void ReleaseTextures();
 
 // ---- EFB copies (CTRGPUCopies.cpp) ----
@@ -283,14 +298,13 @@ struct ReportedDraw
   const VAT& vat;
   const PixelProgram& program;
   const DepthEffect& depth;
-  // The vertices that the GPU gets. None if the draw is out of sight.
+  // How many vertices the GPU gets. None if the draw is out of sight.
   u32 num_vertices;
-  const u8* vertices;
   const VertexLayout& layout;
-  const float (&transform)[4][4];
   const VertexShading& shading;
-  // The colours of the game's vertices.
+  // The colours of the game's vertices, and where they are in the 3DS' clip space.
   std::span<const u32> colors;
+  std::span<const float[4]> positions;
 };
 // To be called for everything in the picture while g_is_reporting is set.
 void ReportDraw(const ReportedDraw& draw);

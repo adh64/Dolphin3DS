@@ -211,7 +211,7 @@ public:
 
   // Like Clear(), but the blocks can be kept. So can those whose code gets invalidated.
   void SetAllAside();
-  // Of the blocks that are kept, the last one for this address that is_usable accepts, or nullptr.
+  // Of the blocks that are kept, one for this address that is_usable accepts, or nullptr.
   JitBlock* FindKeptBlock(u32 em_address, CPUEmuFeatureFlags feature_flags,
                           const std::function<bool(const JitBlock&)>& is_usable);
   // Uses such a block again.
@@ -279,7 +279,12 @@ private:
 
   // Map indexed by the physical address of the entry point.
   // This is used to query the block based on the current PC in a slow way.
+#ifdef __3DS__
+  // (With thousands of blocks, each step through a tree is likely to miss the CPU's cache.)
+  using BlockMap = std::unordered_multimap<u32, JitBlock>;
+#else
   using BlockMap = std::multimap<u32, JitBlock>;
+#endif
   BlockMap block_map;  // start_addr -> block
   static BlockMap::iterator FindInMap(BlockMap& map, const JitBlock& block);
 #ifdef __3DS__

@@ -99,8 +99,6 @@ struct Game
         return true;
       if (s_idle_rng() % 5 == 0)
         Work();
-      if (s_idle_rng() % 30 == 0)
-        dsp->DSP_Update(0);
       if (Now() + 25000 >= hold_until)
         g_hold_work = false;
       Advance(5000 + s_idle_rng() % 20000);
@@ -120,6 +118,39 @@ struct Game
     }
   }
   void Reset() { dsp->DSP_WriteControlRegister(1 | (dsp->DSP_ReadControlRegister() & ~1)); }
+  // The sounds' program makes room for another one, which brings it back when it's done. Then the
+  // sounds' program has to say so by itself.
+  void SwitchPrograms(u32 sounds_crc)
+  {
+    constexpr u32 NEW_PROGRAM = 0xCDD10001, RESUMED = 0xDCD10001;
+    constexpr u32 GBA_CRC = 0xDD7E72D5, GBA_REQUEST = 0xABBA0000;
+    constexpr u32 REQUEST = BASE + 0x100;
+    const auto start = [&](u32 crc) {
+      g_boot_crc = crc;
+      Mail(NEW_PROGRAM);
+      for (const u32 mail : {0u, 0u, 0u, BUFFERS, 0x1000u, 0u, 0x10u, 0u, 0u, 0u})
+        Mail(mail);
+    };
+    start(GBA_CRC);
+    if (!WaitForMail("GBA program"))
+      return;  // A Zelda program that has got something unexpected before doesn't listen any more.
+    ReadMails("GBA program", false);
+    W32(REQUEST, rng());
+    W32(REQUEST + 4, R(7));
+    W32(REQUEST + 8, R(9) - 4);
+    W32(REQUEST + 12, R(0x40000));
+    W32(REQUEST + 16, REQUEST + 0x40);
+    Mail(GBA_REQUEST);
+    Mail(REQUEST);
+    ReadMails("GBA key", true);
+    start(sounds_crc);
+    if (!WaitForMail("resumed") || ReadMail() != RESUMED)
+    {
+      std::printf("The sounds' program didn't say that it's back.\n");
+      ++g_errors;
+    }
+    ReadMails("resumed", false);
+  }
   // Before the last mail for some work: makes that take a while, and maybe too long.
   void HoldWork(int most_microseconds)
   {
@@ -562,12 +593,14 @@ static std::vector<std::string> Run(u32 seed, bool with_thread, bool in_step, in
   const int kind = R(3);
   DSPHLE dsp(Core::System::GetInstance());
   dsp.Initialize(kind == 1 || (kind == 2 && P(50)), true);
+  SetUpdatedDSP(&dsp);
   Game game{&dsp, orderly};
   dsp.DSP_WriteControlRegister(0);
   game.ReadMails("rom", true);
   const u32 which = R(kind == 2 ? 6 : 4);
+  const u32 crc = kind == 0 ? AX_CRCS[which] : kind == 1 ? WII_CRCS[which] : ZELDA[which].crc;
   const auto boot = [&] {
-    dsp.SetUCode(kind == 0 ? AX_CRCS[which] : kind == 1 ? WII_CRCS[which] : ZELDA[which].crc);
+    dsp.SetUCode(crc);
     game.ReadMails("boot", true);
     if (kind == 2)
     {
@@ -581,7 +614,11 @@ static std::vector<std::string> Run(u32 seed, bool with_thread, bool in_step, in
   {
     game.m_was_reset = false;
     if (kind == 2)
+    {
       game.RunZelda(ZELDA[which].per_frame, ZELDA[which].light, ZELDA[which].combined);
+      if (!game.m_was_reset && !ZELDA[which].light && P(10))
+        game.SwitchPrograms(crc);
+    }
     else
     {
       game.RunAX(kind == 1, kind == 1 ? WII_CRCS[which] : AX_CRCS[which]);
@@ -595,7 +632,10 @@ static std::vector<std::string> Run(u32 seed, bool with_thread, bool in_step, in
         else
         {
           game.ReadMails("sound", true);
-          game.Mail(0xCDD10003);
+          if (P(10))
+            game.SwitchPrograms(crc);
+          else
+            game.Mail(0xCDD10003);
         }
       }
     }
@@ -613,7 +653,9 @@ static std::vector<std::string> Run(u32 seed, bool with_thread, bool in_step, in
       Log("swap");
       dsp.SwapUCode(0x65d6cc6f);
       game.ReadMails("card", true);
-      dsp.SetUCode(kind == 0 ? AX_CRCS[which] : kind == 1 ? WII_CRCS[which] : ZELDA[which].crc);
+      // The old one again, which gets replaced at once.
+      dsp.SwapUCode(crc);
+      dsp.SetUCode(crc);
       game.ReadMails("back", true);
       if (kind == 2)
       {
@@ -633,6 +675,7 @@ static std::vector<std::string> Run(u32 seed, bool with_thread, bool in_step, in
       game.RunAX(kind == 1, kind == 1 ? WII_CRCS[which] : AX_CRCS[which]);
   }
   g_hold_work = false;
+  SetUpdatedDSP(nullptr);
   dsp.Shutdown();
   Log("kind %d.%u: %u mails, %u interrupts", kind, which, game.mails_read,
       orderly ? g_interrupts : 0);

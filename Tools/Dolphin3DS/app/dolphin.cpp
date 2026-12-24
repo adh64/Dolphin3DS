@@ -203,6 +203,9 @@ void HostDispatchJobs(System&)
   using DrawCode::State;
   if (!s_is_running)
     return;
+  // Until then, it's still the time of the last game.
+  if (s_frame == 0)
+    s_ticks = 0;
   ++s_frame;
   if (IsGame(Emulator::FREEZES) && s_frame > 200)
     return;
@@ -247,6 +250,13 @@ void HostDispatchJobs(System&)
 bool IsUninitialized(System&)
 {
   return !s_is_running;
+}
+
+State GetState(System&)
+{
+  if (!s_is_running)
+    return State::Uninitialized;
+  return s_frame == 0 ? State::Starting : State::Running;
 }
 
 void Stop(System&)

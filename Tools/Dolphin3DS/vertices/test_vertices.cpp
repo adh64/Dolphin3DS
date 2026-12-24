@@ -50,13 +50,15 @@ Statistics g_stats;
 BackendInfo g_backend_info;
 VideoConfig g_Config;
 VideoConfig g_ActiveConfig;
+static u32 g_logged_errors = 0;
 namespace Common
 {
 namespace Log
 {
-void GenericLogFmtImpl(LogLevel, LogType, const char*, int, fmt::string_view format,
+void GenericLogFmtImpl(LogLevel level, LogType, const char*, int, fmt::string_view format,
                        const fmt::format_args& args)
 {
+  g_logged_errors += level == LogLevel::LERROR;
   static const bool print = getenv("LOG") != nullptr;
   if (print)
     printf("%s\n", fmt::vformat(format, args).c_str());
@@ -198,6 +200,11 @@ static ComponentFormat RandomComponentToCopy()
                                                 ComponentFormat::Short, ComponentFormat::Float};
   return g_plain ? FORMATS[R(4)] : RandomComponent();
 }
+// Texture coordinates can also be u16.
+static ComponentFormat RandomCoordToCopy()
+{
+  return g_plain && Chance(25) ? ComponentFormat::UShort : RandomComponentToCopy();
+}
 
 static void MakeCase(Case& c)
 {
@@ -219,8 +226,8 @@ static void MakeCase(Case& c)
   g2.Hex = g_rng();
   g0.ByteDequant = true;
   g1.VCacheEnhance = true;
-  d.low.PosMatIdx = !g_plain && Chance(25);
-  const bool tex_matrices = !g_plain && Chance(20);
+  d.low.PosMatIdx = Chance(25);
+  const bool tex_matrices = d.low.PosMatIdx ? Chance(60) : !g_plain && Chance(20);
   for (int i = 0; i < 8; ++i)
     d.low.TexMatIdx[i] = tex_matrices && Chance(40);
   VertexComponentFormat pos = RandomMode(0);
@@ -239,10 +246,10 @@ static void MakeCase(Case& c)
   g0.Color1Comp = g_plain ? WORDS[R(4)] : static_cast<ColorFormat>(R(6));
   for (int i = 0; i < 8; ++i)
     d.high.TexCoord[i] = RandomMode(i < 3 ? 30 : 70);
-  g0.Tex0CoordFormat = RandomComponentToCopy();
-  g1.Tex1CoordFormat = RandomComponentToCopy();
-  g1.Tex2CoordFormat = RandomComponentToCopy();
-  g1.Tex3CoordFormat = RandomComponentToCopy();
+  g0.Tex0CoordFormat = RandomCoordToCopy();
+  g1.Tex1CoordFormat = RandomCoordToCopy();
+  g1.Tex2CoordFormat = RandomCoordToCopy();
+  g1.Tex3CoordFormat = RandomCoordToCopy();
   g1.Tex4CoordFormat = RandomComponent();
   g2.Tex5CoordFormat = RandomComponent();
   g2.Tex6CoordFormat = RandomComponent();
@@ -617,6 +624,26 @@ static void MakeState(Case& c)
     bpmem.texcoords[i].s.line_offset = R(2);
     bpmem.texcoords[i].s.point_offset = R(2);
   }
+  if (c.desc.low.PosMatIdx && Chance(70))
+  {
+    // Like bending models without lights in games: the normal, with the matrix of the vertex or
+    // with one for all, gives the place in a picture of what is around it.
+    for (LitChannel* ch : {&xfmem.color[0], &xfmem.color[1], &xfmem.alpha[0], &xfmem.alpha[1]})
+      ch->enablelighting = false;
+    for (u32 i = 0; i < 8; ++i)
+    {
+      TexMtxInfo& t = xfmem.texMtxInfo[i];
+      if (!c.desc.low.TexMatIdx[i] && Chance(70))
+        continue;
+      t.texgentype = TexGenType::Regular;
+      t.inputform = TexInputForm::ABC1;
+      t.projection = Chance(80) ? TexSize::STQ : TexSize::ST;
+      t.sourcerow = SourceRow::Normal;
+      xfmem.postMtxInfo[i].normalize = Chance(70);
+    }
+    xfmem.dualTexTrans.enabled = Chance(80);
+    xfmem.numTexGen.numTexGens = 1 + R(8);
+  }
   bpmem.lineptwidth.hex = 0;
   bpmem.lineptwidth.linesize = 1 + R(100);
   bpmem.lineptwidth.pointsize = 1 + R(100);
@@ -747,14 +774,14 @@ struct OutVertex
 static const u8 SHADER_FILE[] = {
 #include "VideoBackends/Software/CTRGPUShader.inc"
 };
-static pica::Program g_programs[2];  // CTRGPUDraw, CTRGPUShade
+static pica::Program g_programs[3];  // CTRGPUDraw, CTRGPUShade, CTRGPUSkin
 static float g_shader_uniforms[96][4];
 static pica::Shader g_shader;
 static u64 g_shader_vertices = 0;
 
 static void LoadShaders()
 {
-  for (int i = 0; i < 2; ++i)
+  for (int i = 0; i < 3; ++i)
   {
     if (!g_programs[i].Load(SHADER_FILE, sizeof(SHADER_FILE), 1 + i))
       printf("no shader %d\n", i), exit(1);
@@ -764,7 +791,8 @@ static void LoadShaders()
 // Gives the shader the uniforms of a draw.
 static void SetShader(const VertexConverter& conv, bool shade, bool exact)
 {
-  const pica::Program& program = g_programs[shade];
+  const bool skin = conv.GetLayout().matrix_indices;
+  const pica::Program& program = g_programs[skin ? 2 : shade];
   for (auto& u : g_shader_uniforms)
     for (float& v : u)
       v = NAN;
@@ -781,15 +809,29 @@ static void SetShader(const VertexConverter& conv, bool shade, bool exact)
   g_shader.exact = exact;
   const VertexUniforms& u = conv.GetUniforms();
   const VertexShading& s = conv.GetShading();
-  const u32 rows = shade ? offsetof(VertexUniforms, lights) / 16 +
+  const auto set = [](int first, const void* from, u32 rows) {
+    for (u32 i = 0; i < rows * 4; ++i)
+    {
+      float v;
+      std::memcpy(&v, static_cast<const u8*>(from) + i * 4, 4);
+      g_shader_uniforms[first + i / 4][i % 4] = g_shader.Round(v);
+    }
+  };
+  const u32 rows = skin  ? offsetof(VertexUniforms, ambient) / 16 :
+                   shade ? offsetof(VertexUniforms, lights) / 16 +
                                (s.num_spot_lights + s.num_specular_lights) * 5 :
                            offsetof(VertexUniforms, divisors) / 16;
-  const float* from = reinterpret_cast<const float*>(&u);
-  const int first = program.Find("transform");
-  for (u32 i = 0; i < rows; ++i)
+  set(program.Find("transform"), &u, rows);
+  if (skin)
   {
-    for (int k = 0; k < 4; ++k)
-      g_shader_uniforms[first + i][k] = g_shader.Round(from[i * 4 + k]);
+    // As in the shader's source.
+    set(24, xfmem.posMatrices, 64);
+    set(88, u.selectors, NUM_UNITS);
+    set(91, u.scales, 1);
+  }
+  else if (s.switches & (7 * NORMALIZES))
+  {
+    set(program.Find("vectors"), u.vectors, NUM_UNITS * 3);
   }
   g_shader.bools = s.switches;
   g_shader.ints[0] = (s.num_spot_lights - 1) & 0xFF | 0 << 8 | 5 << 16;
@@ -816,6 +858,14 @@ static OutVertex RunShader(const VertexConverter& conv, const u8* p)
   {
     std::memcpy(in[0], p, 12);
     p += 12;
+  }
+  if (layout.matrix_indices)
+  {
+    if (p - start != layout.MatrixIndicesOffset())
+      printf("MatrixIndicesOffset is wrong\n");
+    for (int i = 0; i < 4; ++i)
+      in[6][i] = p[i];
+    p += 4;
   }
   if (layout.color)
   {
@@ -856,6 +906,12 @@ static OutVertex RunShader(const VertexConverter& conv, const u8* p)
       std::memcpy(v, p, 4);
       in[2 + unit][0] = v[0];
       in[2 + unit][1] = v[1];
+      p += 4;
+    }
+    else if (layout.coords[unit] == CoordType::Bytes)
+    {
+      for (int i = 0; i < 4; ++i)
+        in[2 + unit][i] = p[i];
       p += 4;
     }
     else if (layout.coords[unit] == CoordType::Float)
@@ -910,6 +966,41 @@ static bool Bad(int kind, double error, double tolerance)
   return error > tolerance;
 }
 
+// How long a regular texture coordinate is before it is normalized.
+static double VectorLength(const TexMtxInfo& info, const float* m, const InputVertexData& in)
+{
+  const auto source = info.sourcerow.Value();
+  const u32 number = u32(source) - u32(SourceRow::Tex0);
+  double v[3] = {0, 0, 1};
+  if (source < SourceRow::Tex0)
+  {
+    const auto& from = source == SourceRow::Geom      ? in.position :
+                       source == SourceRow::Normal    ? in.normal[0] :
+                       source == SourceRow::BinormalT ? in.normal[1] :
+                                                        in.normal[2];
+    v[0] = from.x, v[1] = from.y, v[2] = from.z;
+  }
+  else if (number < 8)
+  {
+    v[0] = in.texCoords[number].x, v[1] = in.texCoords[number].y;
+    for (double& value : v)
+      value = std::isnan(value) ? 1 : value;
+  }
+  if (info.inputform == TexInputForm::AB11)
+    v[2] = 1;
+  double square = 0;
+  for (int r = 0; r < 3; ++r)
+  {
+    double sum = m[r * 4 + 3];
+    for (int k = 0; k < 3; ++k)
+      sum += m[r * 4 + k] * v[k];
+    if (r == 2 && info.projection == TexSize::ST)
+      sum = 1;
+    square += sum * sum;
+  }
+  return std::sqrt(square);
+}
+
 // Reference texture coordinate as the 3DS texture unit should get it. Returns its tolerance.
 static double ReferenceCoord(const Case& c, int unit, const OutputVertexData& v,
                              const InputVertexData& in, double (&uv)[2])
@@ -919,16 +1010,22 @@ static double ReferenceCoord(const Case& c, int unit, const OutputVertexData& v,
   const double q = std::fabs(t.z) > 1e-6f ? 1.0 / t.z : 1.0;
   uv[0] = double(t.x) * q * c.needs.scale[unit][0];
   uv[1] = double(t.y) * q * c.needs.scale[unit][1];
-  double magnitude = 1 + MatrixMagnitude(&xfmem.posMatrices[in.texMtx[coord] * 4], &in.position.x);
+  const float* const matrix = &xfmem.posMatrices[in.texMtx[coord] * 4];
+  double magnitude = 1 + MatrixMagnitude(matrix, &in.position.x);
   for (int i = 0; i < 8; ++i)
   {
     const float uv1[3] = {in.texCoords[i].x, in.texCoords[i].y, 1};
     if (uv1[0] == uv1[0] && uv1[1] == uv1[1])
-      magnitude =
-          std::max(magnitude, MatrixMagnitude(&xfmem.posMatrices[in.texMtx[coord] * 4], uv1));
+      magnitude = std::max(magnitude, MatrixMagnitude(matrix, uv1));
   }
   if (xfmem.dualTexTrans.enabled)
   {
+    if (xfmem.postMtxInfo[coord].normalize)
+    {
+      // The shorter the vector, the more a mistake in it counts.
+      const double length = VectorLength(xfmem.texMtxInfo[coord], matrix, in);
+      magnitude = 1 + magnitude / std::max(length, 1e-9);
+    }
     const float all[3] = {float(magnitude), float(magnitude), float(magnitude)};
     magnitude += MatrixMagnitude(&xfmem.postMatrices[xfmem.postMtxInfo[coord].index * 4], all);
   }
@@ -965,6 +1062,8 @@ static int TestDirtyBits(u64 cases, u32 seed)
   };
   static constexpr Range BP_REGISTERS[] = {{0x22, 1, 1}, {0x30, 16, 1}, {0x20, 2, 2}};
   static VertexConverter incremental;
+  // Only gets the rows of matrices that are marked as changed.
+  static std::array<float, 256> followed_matrices;
   static XFMemory other_xf;
   static BPMemory other_bp;
   u64 failed = 0, compared = 0, found = 0;
@@ -979,8 +1078,10 @@ static int TestDirtyBits(u64 cases, u32 seed)
     std::memcpy(static_cast<void*>(&other_xf), &xfmem, sizeof(xfmem));
     std::memcpy(static_cast<void*>(&other_bp), &bpmem, sizeof(bpmem));
     MakeState(c);
-    DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
-    incremental.SetShaderCanShade(id & 1);
+    DirectDraw::MarkAllDirty();
+    const bool can_shade = id % 4 != 0, can_skin = id % 4 > 1;
+    incremental.SetShaderCanShade(can_shade);
+    incremental.SetShaderCanSkin(can_skin);
     incremental.SetFormat(c.desc, c.vat);
     for (int step = 0; step < 6; ++step)
     {
@@ -1036,7 +1137,8 @@ static int TestDirtyBits(u64 cases, u32 seed)
         std::vector<u16> indices;
       } results[2];
       VertexConverter fresh;
-      fresh.SetShaderCanShade(id & 1);
+      fresh.SetShaderCanShade(can_shade);
+      fresh.SetShaderCanSkin(can_skin);
       fresh.SetFormat(c.desc, c.vat);
       for (int k = 0; k < 2; ++k)
       {
@@ -1059,6 +1161,8 @@ static int TestDirtyBits(u64 cases, u32 seed)
           std::memset(r.uniforms.view, 0, sizeof(r.uniforms.view));
           std::memset(r.uniforms.normals, 0, sizeof(r.uniforms.normals));
         }
+        if (!r.layout.matrix_indices)
+          std::memset(r.uniforms.scales, 0, sizeof(r.uniforms.scales));
         r.vertices.resize(VertexConverter::MaxVertices(c.primitive, c.count) * r.layout.Stride());
         r.indices.resize(VertexConverter::MaxIndices(c.primitive, c.count));
         r.counts =
@@ -1075,6 +1179,11 @@ static int TestDirtyBits(u64 cases, u32 seed)
       }
       const u32 dirty = DirectDraw::s_dirty;
       DirectDraw::s_dirty = 0;
+      for (u64 rows = std::exchange(DirectDraw::s_changed_matrix_rows, 0); rows; rows &= rows - 1)
+      {
+        const u32 first = std::countr_zero(rows) * 4;
+        std::copy_n(&xfmem.posMatrices[first], 4, &followed_matrices[first]);
+      }
       ++compared;
       const char* what = nullptr;
       if (c.count != 0)
@@ -1106,6 +1215,8 @@ static int TestDirtyBits(u64 cases, u32 seed)
       }
       if (what)
         ;
+      else if (std::memcmp(followed_matrices.data(), xfmem.posMatrices, sizeof(followed_matrices)))
+        what = "matrix rows";
       else if (!(results[0].layout == results[1].layout))
         what = "layout";
       else if (!(results[0].shading == results[1].shading))
@@ -1142,7 +1253,7 @@ static int TestCopies(u64 cases, u32 seed)
   static VertexConverter conv, reference;
   LoadShaders();
   u64 failed = 0, draws = 0, copied = 0, copied_vertices = 0, with_code = 0, stopped = 0,
-      compared = 0;
+      compared = 0, with_matrices = 0, with_bytes = 0;
   const int show = getenv("SHOW") ? atoi(getenv("SHOW")) : 5;
   g_arm.model = false;
   for (u64 id = 0; id < cases; ++id)
@@ -1173,12 +1284,13 @@ static int TestCopies(u64 cases, u32 seed)
       if (Chance(80))
         c.needs.alpha = c.needs.rgb = static_cast<ColorSource>(R(3));
     }
-    const bool shade = R(8) != 0;
+    const bool shade = R(8) != 0, skin = shade && R(8) != 0;
     const u8* const memory_end = g_arrays + 12 * ARRAY_SIZE;
     const u32 memory = R(40);
     for (VertexConverter* v : {&conv, &reference})
     {
       v->SetShaderCanShade(shade);
+      v->SetShaderCanSkin(skin);
       v->SetFormat(c.desc, c.vat);
       v->Update(DirectDraw::DIRTY_ALL, c.needs, c.target, c.primitive);
     }
@@ -1287,6 +1399,8 @@ static int TestCopies(u64 cases, u32 seed)
         g_arrays + 0xFFFF * g_main_cp_state.array_strides[CPArray::Position] + 16 > allowed_end)
       what = "arrays too close to the end of the memory";
     with_code += any;
+    with_matrices += any && layout.matrix_indices;
+    with_bytes += any && std::ranges::count(layout.coords, CoordType::Bytes) != 0;
     draws += num_draws;
 
     // What isn't used can be anything: also what is left of draws that the code couldn't do.
@@ -1347,10 +1461,11 @@ static int TestCopies(u64 cases, u32 seed)
       }
     }
   }
-  printf("copies: %llu cases (%llu copied something), %llu of %llu draws and %llu of %llu vertices "
-         "copied, %llu failed\n",
-         (unsigned long long)cases, (unsigned long long)with_code, (unsigned long long)copied,
-         (unsigned long long)draws, (unsigned long long)copied_vertices,
+  printf("copies: %llu cases (%llu copied something, %llu with own matrices, %llu with u16 "
+         "coordinates), %llu of %llu draws and %llu of %llu vertices copied, %llu failed\n",
+         (unsigned long long)cases, (unsigned long long)with_code,
+         (unsigned long long)with_matrices, (unsigned long long)with_bytes,
+         (unsigned long long)copied, (unsigned long long)draws, (unsigned long long)copied_vertices,
          (unsigned long long)compared, (unsigned long long)failed);
   return failed != 0;
 }
@@ -1365,7 +1480,7 @@ int main(int argc, char** argv)
   const u32 seed = argc > 2 ? strtoul(argv[2], nullptr, 0) : 1;
   g_show = argc > 3 ? atoi(argv[3]) : 10;
   u64 failed = 0, vertices_checked = 0, triangles_checked = 0, color_off_by_one = 0;
-  u64 drawn = 0, color_histogram[6] = {}, in_shader[4] = {};
+  u64 drawn = 0, color_histogram[6] = {}, in_shader[7] = {};
   static VertexConverter conv;
   LoadShaders();
   // SHADE=0: only the simple shader; EXACT=0: with the 3DS' precision.
@@ -1429,6 +1544,7 @@ int main(int argc, char** argv)
     VertexLoaderManager::binormal_cache = binormal_before;
     const bool shade = shade_setting ? atoi(shade_setting) != 0 : R(4) != 0;
     conv.SetShaderCanShade(shade);
+    conv.SetShaderCanSkin(shade && R(8) != 0);
     conv.SetFormat(c.desc, c.vat);
     conv.Update(DirectDraw::DIRTY_ALL, c.needs, c.target, c.primitive);
     SetShader(conv, shade, exact);
@@ -1495,6 +1611,9 @@ int main(int argc, char** argv)
     in_shader[1] += (conv.GetShading().switches & (7 * USES_POSITION)) != 0;
     in_shader[2] += (conv.GetShading().switches & (7 * USES_NORMAL)) != 0;
     in_shader[3] += (conv.GetShading().switches & (7 * DIVIDES)) != 0;
+    in_shader[4] += (conv.GetShading().switches & (7 * NORMALIZES)) != 0;
+    in_shader[5] += conv.GetLayout().matrix_indices;
+    in_shader[6] += std::ranges::count(conv.GetLayout().coords, CoordType::Bytes) != 0;
     if (!expand)
     {
       if (counts.vertices != loaded)
@@ -1717,6 +1836,7 @@ int main(int argc, char** argv)
           const double y = 1 - (corner.screenPosition.y - c.target.y_offset) * c.target.scale;
           const double z = DepthToClip(corner.screenPosition.z / 16777216.0f);
           bool found = false;
+          char differs[160] = "";  // how the one at the same place is different
           for (u32 k = 0; k < 4 && !found; ++k)
           {
             const OutVertex& g = got[vertex + k];
@@ -1729,6 +1849,8 @@ int main(int argc, char** argv)
             const auto color = color_wanted(corner);
             for (int q = 0; q < 4; ++q)
               same &= std::fabs(g.color[q] - int(color[q])) <= 1.01;
+            if (!same)
+              snprintf(differs, sizeof(differs), ", which has another colour");
             for (int unit = 0; unit < c.needs.num_units; ++unit)
             {
               if (c.needs.coord[unit] >= xfmem.numTexGen.numTexGens)
@@ -1741,17 +1863,22 @@ int main(int argc, char** argv)
               {
                 if (std::isnan(uv[k2]) || std::fabs(uv[k2]) > 1e7)
                   continue;
-                same &= CoordError(c, unit, k2, g.tex[unit][k2], uv[k2]) <= tolerance2 * 2;
+                if (CoordError(c, unit, k2, g.tex[unit][k2], uv[k2]) <= tolerance2 * 2)
+                  continue;
+                same = false;
+                snprintf(differs, sizeof(differs),
+                         ", which has %c = %g for unit %d, expected %g, tolerance %g", "uv"[k2],
+                         g.tex[unit][k2], unit, uv[k2], tolerance2 * 2);
               }
             }
             found = same;
           }
           if (!found)
           {
-            fail("primitive %u: no corner at %g %g %g (have %g %g | %g %g | %g %g | %g %g)", i, x,
+            fail("primitive %u: no corner at %g %g %g (have %g %g | %g %g | %g %g | %g %g%s)", i, x,
                  y, z, got[vertex].clip[0], got[vertex].clip[1], got[vertex + 1].clip[0],
                  got[vertex + 1].clip[1], got[vertex + 2].clip[0], got[vertex + 2].clip[1],
-                 got[vertex + 3].clip[0], got[vertex + 3].clip[1]);
+                 got[vertex + 3].clip[0], got[vertex + 3].clip[1], differs);
             break;
           }
         }
@@ -1766,11 +1893,12 @@ int main(int argc, char** argv)
          (unsigned long long)cases, (unsigned long long)failed,
          (unsigned long long)vertices_checked, (unsigned long long)triangles_checked,
          (unsigned long long)color_off_by_one);
-  printf("in the shader: lights %llu, coordinates from positions %llu, normals %llu, divided %llu "
-         "of %llu draws\n",
+  printf("in the shader: lights %llu, coordinates from positions %llu, normals %llu, divided %llu, "
+         "normalized %llu, own matrices %llu, u16 coordinates %llu of %llu draws\n",
          (unsigned long long)in_shader[0], (unsigned long long)in_shader[1],
          (unsigned long long)in_shader[2], (unsigned long long)in_shader[3],
-         (unsigned long long)drawn);
+         (unsigned long long)in_shader[4], (unsigned long long)in_shader[5],
+         (unsigned long long)in_shader[6], (unsigned long long)drawn);
   printf("colours off by 0: %llu, 1: %llu, 2: %llu, 3: %llu, 4: %llu, more: %llu; %.1f "
          "instructions a vertex\n",
          (unsigned long long)color_histogram[0], (unsigned long long)color_histogram[1],

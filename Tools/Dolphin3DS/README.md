@@ -38,7 +38,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | Tests | What has to be right |
 | --- | --- |
 | `jit-programs-*` | C and C++ programs from GCC and Clang with different settings, and random ones from [Csmith](https://github.com/csmith-project/csmith). They run with Dolphin's interpreter and with the real JIT, whose ARM11 code runs in a small simulator. Registers and memory have to be the same |
-| `jit-system-*` | A small operating system with threads, interrupts, timers and exceptions, written the way the GameCube's is. It checks itself |
+| `jit-system-*` | A small operating system with threads, interrupts, timers and exceptions, written the way the GameCube's is, and a player for made-up sounds that's written the way games' sound libraries are. Both check themselves |
 | `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers. Some programs have many accesses to arrays, with addresses that come from an index or from pointers that move. In others, functions with stack frames call each other, and some use global variables |
 | `jit-frames` | [Boost](../../docs/How-It-Works.md#boost) with two small games that draw the way real ones do. The functions that only draw have to be skipped, none of the others may be, and everything else in the games has to stay as it was. In the one with several scenes, Boost also has to notice the objects that it doesn't know yet. The second time that they run, it already knows them |
 | `jit-waits` | Loops in which a game waits for an interrupt, in different ways. The JIT has to skip that time, but not in loops that do something meanwhile |
@@ -52,10 +52,11 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `gpu-room` | The same with hardly any memory for textures |
 | `gpu-compare` | Pictures with vertices from the GPU, compared to those with vertices from Dolphin's code |
 | `gpu-numbers` | Infinite and huge numbers from the game never reach the 3DS GPU, which could get stuck |
-| `gpu-textures`, `gpu-depth` | Converted textures, and depth from textures |
+| `gpu-textures` | Converted textures, also when the game or copies of the screen change parts of them, or when a game puts its moving tiles together into one large texture |
+| `gpu-depth` | Depth from textures |
 | `copies` | The colours of all formats for copies of the screen |
 | `commands`, `commands-ahead` | The fast reader for the game's graphics commands does the same as Dolphin's, in the same order |
-| `ahead` | Made-up games and the video core on two real threads, with the games running ahead of the video. Some of them don't like that |
+| `ahead` | Made-up games and the video core on two real threads, with the games running ahead of the video, also past the places where they make the GPU stop. Some of them don't like that |
 | `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port |
 | `mixer` | A made-up game with sound: mixing on another core has to give the same memory, mails and interrupts as mixing right away |
 | `output` | What goes to the 3DS's speakers. Made-up sounds of all sources come and go, at times too slowly. The mixer has to make the same of them as Dolphin's, but silent sources may not take any time |
@@ -89,8 +90,11 @@ with finding the reason (all of them are environment variables, unless they are 
 
 One more test needs the log of a real game: `jit game SEED COUNT dolphin.log` calls each function that the
 log has the code of, with made-up arguments in made-up memory, and compares what the interpreter and the JIT
-make of it. `ONLY=80012345` tries only that function, `CASES=n` is how many calls there are for each seed.
-With `TIERS=1`, `FIRSTRUNS=1`, `ABI=1` and `IRQ=n`, the JIT does what it does on a 3DS.
+make of it. When a function stumbles over a made-up value, such as a number where it expects an address, the
+test finds out where that value came from, puts a better one there, and starts again. `ONLY=80012345` tries
+only that function, `CASES=n` is how many calls there are for each seed, and `UNTESTED=1` lists the functions
+that never got to their end. With `TIERS=1`, `FIRSTRUNS=1`, `ABI=1` and `IRQ=n`, the JIT does what it does on
+a 3DS.
 
 Three others aren't part of `run-tests.py`, as there's no simple right or wrong for them:
 

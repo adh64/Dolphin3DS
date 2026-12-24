@@ -205,6 +205,7 @@ public:
   static constexpr u32 INTERPRETING = 3;
   static constexpr u32 REPORTING = 4;
   static constexpr u32 REVIVING = 5;
+  static constexpr u32 LEARNING = 6;
   // Asks for a report in dolphin.log of what the CPU thread spends its time on, and of the game's
   // busiest code. There's one at the end, too.
   static void RequestProfile() { s_profile_requested.store(true, std::memory_order_relaxed); }
@@ -248,9 +249,18 @@ public:
     u32 resume_pc;               // where the program goes on
     u32 cycles_and_speculation;  // (the cycles until then) * 256 + speculation
   };
+  // What a block's entry has checked, if the FPRs' formats are different. This follows a call in
+  // the code, and is followed by the way back into the block.
+  struct FormatCheck
+  {
+    u32 block_address;
+    u32 checked_fprs;
+    u32 double_fprs;  // those of them that have to be doubles
+    u32 exact_fprs;   // those of the others that have to keep all of their bits
+  };
   // Called from generated code.
   void OnSpeculationFailed(const SpeculationExit& exit);
-  const u8* RepairFormats(u32 address);
+  bool RepairFormats(const FormatCheck& check);
   void OnSummaryOverflow();
   bool StartNextSlice();
   // Called by the hook in the function that ends a frame (see DrawCode::Skipper).
@@ -334,6 +344,10 @@ private:
   void RunBlock();
   // More entries of calls than this on the stack are left by calls that don't return.
   static constexpr u32 MAX_STACK_USE = 0x1000;
+  // How many slices StartNextSlice() may start before it's Run()'s turn again.
+  static constexpr u32 MAX_SHORT_BREAKS = 16;
+  u32 m_short_breaks_left = 0;
+  const CPU::State* m_cpu_state = nullptr;
 
   // --- Memory for blocks ---
 
@@ -390,6 +404,7 @@ private:
   // of their own, so that they're close to each other, and don't have to make room for code that
   // runs only once.
   bool IsHot(u32 address) const { return m_hot_blocks.contains(address); }
+  bool IsNextBlockHot() const;
   void CountHotCandidate(u32 address);
   void MakeHot(u32 address);
   bool HasToWatch(u32 address);
@@ -511,9 +526,11 @@ private:
 
   // --- The profile (JitArm11_Profile.cpp) ---
 
+  void CountSlice();
   void CountSliceEnd();
   void AssignSamples();
   std::string DescribeActivities();
+  void LogFormatRepairs();
   void LogBusyBlocks();
   void LogPaths();
   void LogCalls();
@@ -1472,7 +1489,7 @@ private:
   bool PrepareGQR(u32 index, u32 pc);
 
   JitArm11Context& m_context;
-  DispatchSet& GetDispatchSet(u32 address)
+  DispatchSet& GetDispatchSet(u32 address) const
   {
     return m_dispatch_table[(address >> 2) % DISPATCH_SETS];
   }
@@ -1610,11 +1627,21 @@ private:
       return ++count;
     }
   };
-  // What's known from earlier failures of a block's check, by the block's address. Seldom repairs
-  // take next to no time, and neither does it take much to compile the block a few times a second.
+  // The repairs of a block. Other blocks can take its place here: games have thousands of blocks,
+  // but only a few with many repairs.
+  struct FormatRepairs
+  {
+    u32 address = 0;
+    u32 total = 0;  // since the last report
+    RecentCount<(1U << 14)> recent;
+  };
+  static constexpr u32 FORMAT_REPAIRS_BITS = 9;
+  std::array<FormatRepairs, 1U << FORMAT_REPAIRS_BITS> m_format_repairs;
+  FormatRepairs& GetFormatRepairs(u32 address);
+  // What's known from earlier failures of a block's check, by the block's address. It doesn't take
+  // much time to compile it a few times a second.
   struct FormatNotes
   {
-    RecentCount<(1U << 14)> repairs;
     RecentCount<(1U << 26)> changes;  // how often the block was compiled again
     u32 given_up = 0;                 // the FPRs that were the reason
     u32 mixed = 0;                    // those that it's compiled for both formats of
@@ -1631,8 +1658,8 @@ private:
   std::unordered_map<u32, FormatNotes> m_format_notes;
   u32 m_often_repaired = 0;  // since the last time slice: the address of a block, or 0
   u64 m_format_retry_ticks = u64{1} << 29;  // for the first time, then longer and longer
-  u32 m_format_repairs = 0;                 // since the last report
-  u32 m_format_changes = 0;
+  u32 m_num_format_repairs = 0;             // since the last report
+  u32 m_num_format_changes = 0;
 
   // GQRs the block has checked, and the values it's compiled for.
   u32 m_gqr_checked = 0;
@@ -1696,11 +1723,12 @@ private:
   const u8* m_dispatch_indirect = nullptr;   // goes on at R0; flags: whether the slice goes on
   const u8* m_dispatch_call = nullptr;       // the same, for calls: R1 = tag of the return address
   const u8* m_dispatch_return = nullptr;     // goes on at LR (in R0): it isn't the last call's
+  const u8* m_end_idle_slice = nullptr;      // the slice is over because of an idle loop at R0
   const u8* m_exit_to_r0 = nullptr;          // pc = npc = R0, then back to C++
   const u8* m_dispatcher_exit = nullptr;     // back to C++
   const u8* m_speculation_failed = nullptr;  // called with BL in front of a SpeculationExit
   const u8* m_send_gather_pipe = nullptr;    // called with BL when a block is left; keeps R0
-  // Where a block's check goes if it fails: called with BL in front of the block's address.
+  // Where a block's check goes if it fails: called with BL in front of a FormatCheck.
   const u8* m_repair_formats = nullptr;
   u8* m_full_region = nullptr;
   size_t m_full_region_size = 0;
@@ -1816,8 +1844,8 @@ private:
   // Blocks in which timing slices ended, and how many (more than in others that share the place).
   // This many make a block hot, but old ones count less and less: all code of a game takes that
   // long sooner or later, and there's only room for the blocks that take up most of the time.
-  static constexpr u32 HOT_SLICES = 8;
-  static constexpr u32 SLICES_UNTIL_HALVED = 20'000;  // about 4 seconds
+  static constexpr u32 HOT_SLICES = 6;
+  static constexpr u32 SLICES_UNTIL_HALVED = 18'000;  // about 3 seconds
   struct HotCandidate
   {
     u32 address = 0;

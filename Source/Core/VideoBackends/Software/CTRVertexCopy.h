@@ -23,10 +23,11 @@ namespace SW::CTRGPU
 // What happens to an attribute's components on the way.
 enum class CopyType : u8
 {
-  Word,        // four bytes stay as they are
-  OpaqueWord,  // the same, but the last one becomes 255
-  S8,          // to s16
-  U8,          // to s16
+  Word,         // four bytes stay as they are
+  OpaqueWord,   // the same, but the last one becomes 255
+  WordWithOne,  // or 1
+  S8,           // to s16
+  U8,           // to s16
   S16,
   Float,  // has to be a number for the GPU (IsGpuFloat)
 };
@@ -46,8 +47,8 @@ struct CopiedAttribute
 
 struct VertexCopyFormat
 {
-  // Position, normal, colour, three texture units.
-  static constexpr size_t MAX_ATTRIBUTES = 6;
+  // Position, matrix indices, colour, normal, three texture units.
+  static constexpr size_t MAX_ATTRIBUTES = 7;
 
   u8 stride = 0;
   u8 out_stride = 0;

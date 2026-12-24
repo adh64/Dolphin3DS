@@ -176,7 +176,7 @@ static void Reset()
   VertexLoaderManager::MarkAllDirty();
   for (auto& base : VertexLoaderManager::cached_arraybases)
     base = s_system.m_memory.m_ram;
-  DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+  DirectDraw::MarkAllDirty();
   DirectDraw::s_draw = OnDraws;
   FrameSkip::s_skipping = false;
   FrameSkip::s_auto_skip = {};

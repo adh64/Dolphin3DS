@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 #include "Common/CommonTypes.h"
+class DSPEmulator;
 constexpr u32 RAM_SIZE = 0x200000;
 constexpr u32 ARAM_BYTES = 0x100000;
 extern u8 g_ram[RAM_SIZE];
@@ -20,3 +21,5 @@ s64 Now();
 size_t EventsLeft();
 void ResetTime();
 void Advance(s64 ticks);
+// This one gets its regular updates from now on, or none does.
+void SetUpdatedDSP(DSPEmulator* dsp);

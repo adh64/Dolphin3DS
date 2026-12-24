@@ -126,7 +126,7 @@ static int TestDepth(u32 cases, u32 seed, u32 show)
       bpmem.ztex2.hex = R(9);
       bpmem.ztex1.bias = g_rng() & 0xFFFFFF;
       bpmem.zcontrol.early_ztest = Chance(50);
-      DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+      DirectDraw::MarkAllDirty();
       DrawWithGpu(c);
       for (u32 reg = 0; reg < 256; ++reg)
       {
@@ -139,7 +139,7 @@ static int TestDepth(u32 cases, u32 seed, u32 show)
     }
     else
     {
-      DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+      DirectDraw::MarkAllDirty();
     }
     const MathUtil::Rectangle<int> around(PX & ~15, PY & ~15, (PX | 15) + 1, (PY | 15) + 1);
     SW::CTRGPU::ClearEfb(around, true, true, true, before_color, before_depth);

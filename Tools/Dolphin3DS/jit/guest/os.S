@@ -132,6 +132,21 @@ OSRestoreInterrupts:
     rlwinm 3,4,17,31,31
     blr
 
+    // Calls the function r3 with the stack that ends at r4, like games do for long interrupts.
+    .globl CallOnStack
+CallOnStack:
+    mflr 0
+    stw 0,4(1)
+    stwu 1,-8(4)
+    mr 1,4
+    mtlr 3
+    blrl
+    lwz 5,0(1)
+    lwz 0,4(5)
+    mr 1,5
+    mtlr 0
+    blr
+
     .globl OSSaveContext
 OSSaveContext:
     stmw 13,CTX_GPR+52(3)

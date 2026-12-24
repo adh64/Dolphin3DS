@@ -23,6 +23,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/MemoryUtil.h"
 #include "Common/MsgHandler.h"
+#include "Common/Swap.h"
 #include "Common/Timer.h"
 
 #include "Core/Config/MainSettings.h"
@@ -57,6 +58,14 @@
 namespace Fifo
 {
 static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+
+static constexpr u32 BP_COMMAND_SIZE = 5;
+static constexpr std::array<u8, BP_COMMAND_SIZE> FINISH_COMMAND{
+    static_cast<u8>(OpcodeDecoder::Opcode::GX_LOAD_BP_REG), BPMEM_SETDRAWDONE, 0x00, 0x00, 0x02};
+
+// A token this close to a breakpoint belongs to it: after the token, a game pushes all commands out
+// of the gather pipe to get an address for the breakpoint.
+static constexpr u32 MAX_TOKEN_DISTANCE = 64;
 
 namespace
 {
@@ -176,10 +185,14 @@ void FifoManager::Init()
   m_frames_ahead = 0;
   m_went_on_in_mid_frame = false;
   m_went_on_at.reset();
+  m_plain_breakpoints = 0;
+  m_tokens_known_until.reset();
+  m_looks = 0;
+  m_looks_position = 0;
   m_last_finish_time = 0;
   m_mid_frame_pause = {};
-  m_changed_mid_frames = 0;
-  m_seen_changed_mid_frames = 0;
+  m_mid_frame_mistakes = 0;
+  m_seen_mid_frame_mistakes = 0;
   m_late_reads.Clear();
   m_late_finish = PixelEngine::PixelEngineManager::NO_ADDRESS;
   m_late_from_mid_frame = false;
@@ -478,7 +491,7 @@ void FifoManager::RunGpuLoop()
           // check if we are able to run this buffer
           while ((!command_processor.IsInterruptWaiting() || m_flushing.load()) &&
                  fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
-                 fifo.CPReadWriteDistance.load(std::memory_order_relaxed) &&
+                 fifo.CPReadWriteDistance.load(std::memory_order_acquire) &&
                  !AtBreakpoint(m_system))
           {
             if (m_config_sync_gpu && m_sync_ticks.load() < m_config_sync_gpu_min_distance)
@@ -523,10 +536,9 @@ void FifoManager::RunGpuLoop()
             }
 
             fifo.CPReadPointer.store(readPtr, std::memory_order_relaxed);
-            // Before the distance changes: once the FIFO is empty, the game may look at the
-            // pointer.
-            if ((write_ptr - m_video_buffer_read_ptr) == 0)
-              fifo.SafeCPReadPointer.store(readPtr, std::memory_order_relaxed);
+            // What the game sees is a place before which all commands are done. This changes before
+            // the distance does: once the FIFO is empty, the game may look at the pointer.
+            SetSafeReadPointer(readPtr, static_cast<u32>(write_ptr - m_video_buffer_read_ptr));
             fifo.CPReadWriteDistance.fetch_sub(read_size, std::memory_order_seq_cst);
             m_system.GetPixelEngine().OnCommandsRead();
 
@@ -569,6 +581,20 @@ void FifoManager::RunGpuLoop()
       100);
 }
 
+// The last bytes before the read pointer can be the start of a command that goes on after it.
+void FifoManager::SetSafeReadPointer(u32 read_pointer, u32 bytes_left)
+{
+  auto& fifo = m_system.GetCommandProcessor().GetFifo();
+  const u32 base = fifo.CPBase.load(std::memory_order_relaxed);
+  const u32 size = fifo.CPEnd.load(std::memory_order_relaxed) + GPFifo::GATHER_PIPE_SIZE - base;
+  const u32 distance = Common::AlignUp(bytes_left, GPFifo::GATHER_PIPE_SIZE);
+  // A command can be longer than the FIFO.
+  if (distance >= size)
+    return;
+  const u32 safe_pointer = read_pointer - distance + (read_pointer - base < distance ? size : 0);
+  fifo.SafeCPReadPointer.store(safe_pointer, std::memory_order_relaxed);
+}
+
 // When the GPU thread has something to do again after some time without.
 void FifoManager::TraceBusy()
 {
@@ -584,7 +610,17 @@ void FifoManager::TraceBusy()
 void FifoManager::TraceIdle()
 {
   if (m_idle_since == 0)
+  {
     m_idle_since = Common::Timer::NowUs();
+    return;
+  }
+#ifdef __3DS__
+  // The game would have to stop for a timed event that does this. While the video thread sleeps, it
+  // takes the game longer to give it something to do.
+  constexpr u32 MAX_BUSY_WAIT_US = 2000;
+  if (Common::Timer::NowUs() - m_idle_since >= MAX_BUSY_WAIT_US)
+    GpuMaySleep();
+#endif
 }
 
 void FifoManager::FlushGpu(FrameSkip::CpuWait reason)
@@ -653,6 +689,7 @@ void FifoManager::OnIdle()
   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
     return;
 
+  m_system.GetCommandProcessor().StopReads();
   if (m_gpu_mainloop.IsDone())
   {
     // Commands may still be left: the video thread doesn't go on while the game has yet to handle
@@ -679,7 +716,9 @@ void FifoManager::OnIdle()
 // comes late, so that must not happen (OnRamWrite).
 //
 // Games also have nothing to do for a while in the middle of a frame, mostly because they wait for
-// the next field. The video thread needn't be done for that either (LetGameGoOnInMidFrame).
+// the next field. The video thread needn't be done for that either (LetGameGoOnInMidFrame). Or a
+// game has the GPU stop somewhere in the frame, for example to look at a pixel, and lets it go on
+// in the handler of the interrupt for that (LetGamePassBreakpoint).
 //
 // Returns why the game has to wait for the video thread instead, if it has to.
 std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
@@ -691,21 +730,30 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
     return CpuWait::InStep;
   }
 
-  // With breakpoints, or once the FIFO is full, a game keeps track of how far the GPU really is.
-  const auto& fifo = m_system.GetCommandProcessor().GetFifo();
+  // Once the FIFO is full, a game keeps track of how far the GPU really is.
+  auto& command_processor = m_system.GetCommandProcessor();
+  const auto& fifo = command_processor.GetFifo();
   if (!fifo.bFF_GPReadEnable.load(std::memory_order_relaxed))
     return CpuWait::ReadsOff;
-  if (fifo.bFF_BPEnable.load(std::memory_order_relaxed))
-    return CpuWait::Breakpoint;
   if (fifo.bFF_HiWatermark.load(std::memory_order_relaxed))
     return CpuWait::FullFifo;
 
-  using PixelEngine::PixelEngineManager;
+  using PixelEngine::EarlyToken;
   auto& pixel_engine = m_system.GetPixelEngine();
   const u64 now = m_system.GetCoreTiming().GetTicks();
+  if (fifo.bFF_BPEnable.load(std::memory_order_relaxed))
+    return LetGamePassBreakpoint(now);
 
-  u32 bytes_before_end = 0;
-  const std::optional<u32> finish = FindFinish(&bytes_before_end);
+  const std::optional<FinishCommand> finish = FindFinish();
+  if (m_tokens_known_until)
+  {
+    const std::optional<EarlyToken> token =
+        LetGameHearOfToken(finish ? finish->bytes_before_end : 0);
+    if (token == EarlyToken::Raised)
+      return std::nullopt;
+    if (token)
+      return CpuWait::JustPassed;
+  }
   if (!finish)
   {
     // After the FIFO was full, the game waits until it's nearly empty.
@@ -715,8 +763,8 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
       return std::nullopt;
     return CpuWait::MidFrame;
   }
-  const u32 last_finish = pixel_engine.GetEarlyFinish();
-  if (*finish == last_finish)
+  const u32 finish_address = command_processor.GetAddressBefore(finish->bytes_before_end);
+  if (finish_address == pixel_engine.GetEarlyFinish())
   {
     // The game has heard of everything that it asked for, so it is waiting for something else, like
     // the next field. But emulated time passes quickly while a game does nothing, so if this takes
@@ -727,22 +775,8 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
     return CpuWait::LongWait;
   }
 
-  if (last_finish != PixelEngineManager::NO_ADDRESS)
-  {
-#ifdef __3DS__
-    namespace CpuProfile = Common::CTR::CpuProfile;
-    const CpuProfile::Scope scope(CpuProfile::Activity::Wait,
-                                  CpuProfile::FOR_VIDEO + static_cast<u32>(CpuWait::LastFrame));
-#endif
-    FrameTrace::Add(FrameTrace::Event::WaitForGpu, static_cast<u32>(CpuWait::LastFrame));
-    const FrameSkip::CpuWaitScope wait(CpuWait::LastFrame);
-    while (!pixel_engine.WaitForEarlyFinish(std::chrono::milliseconds(20)))
-    {
-      if (m_gpu_mainloop.IsDone())
-        return CpuWait::MidFrame;
-    }
-    FrameTrace::Add(FrameTrace::Event::GoOn);
-  }
+  if (!WaitForLastFrame())
+    return CpuWait::MidFrame;
 
   // The video thread is done with the last frame, so this includes all that happened in that.
   const u32 ram_writes = m_ram_writes.load(std::memory_order_acquire);
@@ -784,12 +818,160 @@ std::optional<FrameSkip::CpuWait> FifoManager::LetGameGoAhead()
   if (frame == m_counted_frame)
     return m_in_step_reason;
 
-  if (!pixel_engine.SetFinishEarly(*finish, bytes_before_end))
+  if (!pixel_engine.SetFinishEarly(finish_address, finish->bytes_before_end))
     return CpuWait::JustPassed;
-  FrameTrace::Add(FrameTrace::Event::FinishEarly, *finish);
+  FrameTrace::Add(FrameTrace::Event::FinishEarly, finish_address);
+  // The game can't know how much of what comes after that the GPU has read by now, but if there is
+  // nothing, then the GPU must be idle.
+  const u32 position = command_processor.GetWritePosition();
+  command_processor.SetKnownPosition(
+      finish->is_last ? position : position - finish->bytes_before_end + BP_COMMAND_SIZE);
   m_ahead_since = now;
   ++m_frames_ahead;
   return std::nullopt;
+}
+
+// Returns false if the video thread has stopped before the end of the last frame.
+bool FifoManager::WaitForLastFrame()
+{
+  using PixelEngine::PixelEngineManager;
+  constexpr auto REASON = FrameSkip::CpuWait::LastFrame;
+  auto& pixel_engine = m_system.GetPixelEngine();
+  if (pixel_engine.GetEarlyFinish() == PixelEngineManager::NO_ADDRESS)
+    return true;
+#ifdef __3DS__
+  namespace CpuProfile = Common::CTR::CpuProfile;
+  const CpuProfile::Scope scope(CpuProfile::Activity::Wait,
+                                CpuProfile::FOR_VIDEO + static_cast<u32>(REASON));
+#endif
+  FrameTrace::Add(FrameTrace::Event::WaitForGpu, static_cast<u32>(REASON));
+  const FrameSkip::CpuWaitScope wait(REASON);
+  while (!pixel_engine.WaitForEarlyFinish(std::chrono::milliseconds(20)))
+  {
+    if (m_gpu_mainloop.IsDone())
+      return false;
+  }
+  FrameTrace::Add(FrameTrace::Event::GoOn);
+  return true;
+}
+
+// The game has set a breakpoint, and may have sent more after that. If it only ever sees that the
+// GPU has got there, it can see that now, and lets the GPU go on before the video thread is there.
+// Returns why it has to wait for the video thread instead, if it has to.
+std::optional<FrameSkip::CpuWait> FifoManager::LetGamePassBreakpoint(u64 now)
+{
+  using FrameSkip::CpuWait;
+  using PixelEngine::EarlyToken;
+  auto& command_processor = m_system.GetCommandProcessor();
+  const auto& fifo = command_processor.GetFifo();
+  if (command_processor.IsBreakpointEarly())
+  {
+    // It knows already, and does something else first.
+    if (LetGameGoOnInMidFrame(now))
+      return std::nullopt;
+    return CpuWait::Breakpoint;
+  }
+
+  constexpr u32 MIN_PLAIN_BREAKPOINTS = 8;
+  if (m_plain_breakpoints.load(std::memory_order_relaxed) < MIN_PLAIN_BREAKPOINTS ||
+      !fifo.bFF_BPInt.load(std::memory_order_relaxed) || !WaitForLastFrame() ||
+      !CanGoOnInMidFrame(now))
+  {
+    return CpuWait::Breakpoint;
+  }
+
+  const u32 breakpoint = fifo.CPBreakpoint.load(std::memory_order_relaxed);
+  const u32 bytes_after = command_processor.GetBytesAfter(breakpoint);
+  const u32 distance = fifo.CPReadWriteDistance.load(std::memory_order_acquire);
+  if (bytes_after >= distance)
+    return CpuWait::Breakpoint;
+  // The game hears of the token first, unless it has already.
+  u32 bytes_left = bytes_after + MAX_TOKEN_DISTANCE;
+  while (const std::optional<TokenCommand> token = FindToken(bytes_left, bytes_after))
+  {
+    if (RaiseEarly(*token) == EarlyToken::NotYet)
+      return CpuWait::JustPassed;
+    bytes_left = token->bytes_before_end - TokenCommand::SIZE;
+  }
+  if (!command_processor.SetBreakpointEarly())
+    return CpuWait::JustPassed;
+  FrameTrace::Add(FrameTrace::Event::BreakpointEarly, breakpoint);
+
+  const u32 position = command_processor.GetWritePosition() - bytes_after;
+  command_processor.SetKnownPosition(position);
+  m_tokens_known_until = position;
+  m_went_on_at.reset();
+  m_went_on_in_mid_frame.store(true, std::memory_order_release);
+  return std::nullopt;
+}
+
+// After the game has gone on past a breakpoint, it hears of all tokens before the last bytes that
+// it has sent, before anything else happens. One at a time, or it would only see the last one.
+std::optional<PixelEngine::EarlyToken> FifoManager::LetGameHearOfToken(u32 bytes_after)
+{
+  using PixelEngine::EarlyToken;
+  auto& command_processor = m_system.GetCommandProcessor();
+  const u32 position = command_processor.GetWritePosition();
+  u32 bytes_left = std::min(position - *m_tokens_known_until, command_processor.GetBytesLeft());
+  while (const std::optional<TokenCommand> token = FindToken(bytes_left, bytes_after))
+  {
+    const EarlyToken result = RaiseEarly(*token);
+    if (result == EarlyToken::NotYet)
+      return result;
+    bytes_left = token->bytes_before_end - TokenCommand::SIZE;
+    m_tokens_known_until = position - bytes_left;
+    if (result == EarlyToken::Raised)
+      return result;
+  }
+  // What comes next can be the rest of a token.
+  if (bytes_left >= bytes_after + TokenCommand::SIZE)
+    m_tokens_known_until = position - bytes_after - (TokenCommand::SIZE - 1);
+  return std::nullopt;
+}
+
+PixelEngine::EarlyToken FifoManager::RaiseEarly(const TokenCommand& command)
+{
+  auto& command_processor = m_system.GetCommandProcessor();
+  const auto result = m_system.GetPixelEngine().SetTokenEarly(
+      command.token, command_processor.GetAddressBefore(command.bytes_before_end),
+      command.bytes_before_end);
+  if (result == PixelEngine::EarlyToken::Raised)
+  {
+    FrameTrace::Add(FrameTrace::Event::TokenEarly, command.token);
+    command_processor.SetKnownPosition(command_processor.GetWritePosition() -
+                                       command.bytes_before_end + TokenCommand::SIZE);
+  }
+  return result;
+}
+
+void FifoManager::OnBreakpoint()
+{
+  const auto& pixel_engine = m_system.GetPixelEngine();
+  const u32 num_tokens = pixel_engine.GetTokensInFrame();
+  const u32 last_token = pixel_engine.GetLastToken();
+  bool is_plain = num_tokens == 0;
+  if (num_tokens == 1 && last_token != PixelEngine::PixelEngineManager::NO_ADDRESS)
+  {
+    const auto& fifo = m_system.GetCommandProcessor().GetFifo();
+    const u32 base = fifo.CPBase.load(std::memory_order_relaxed);
+    const u32 end = fifo.CPEnd.load(std::memory_order_relaxed) + GPFifo::GATHER_PIPE_SIZE;
+    const u32 breakpoint = fifo.CPBreakpoint.load(std::memory_order_relaxed);
+    const u32 bytes = breakpoint - last_token + (breakpoint < last_token ? end - base : 0);
+    is_plain = bytes <= MAX_TOKEN_DISTANCE;
+  }
+  // Only this thread changes it.
+  const u32 count = m_plain_breakpoints.load(std::memory_order_relaxed);
+  m_plain_breakpoints.store(is_plain ? count + 1 : 0, std::memory_order_relaxed);
+}
+
+void FifoManager::OnTokenOutOfOrder(u16 token)
+{
+  m_plain_breakpoints.store(0, std::memory_order_relaxed);
+  m_mid_frame_mistakes.fetch_add(1, std::memory_order_release);
+  LogNotice(
+      fmt::format("The game hears of token {:x} too late. For a while, it waits for the video "
+                  "thread in the middle of each frame.",
+                  token));
 }
 
 // The game has nothing to do somewhere in the middle of a frame. If it waits for the next field, or
@@ -801,7 +983,21 @@ bool FifoManager::LetGameGoOnInMidFrame(u64 now)
   // The game gets to know of a token or a finish next.
   if (m_system.GetPixelEngine().IsEventRaised())
     return true;
+  if (!CanGoOnInMidFrame(now))
+    return false;
 
+  const u32 position = m_system.GetCommandProcessor().GetWritePosition();
+  if (m_went_on_at != position)
+  {
+    FrameTrace::Add(FrameTrace::Event::NoWait);
+    m_went_on_at = position;
+    m_went_on_in_mid_frame.store(true, std::memory_order_release);
+  }
+  return true;
+}
+
+bool FifoManager::CanGoOnInMidFrame(u64 now)
+{
   // Emulated time passes quickly while a game does nothing, so it doesn't get much of it. And if a
   // game never asks for the end of its frames, it could get any number of them ahead.
   const u64 limit = m_system.GetSystemTimers().GetTicksPerSecond() / 20;
@@ -813,33 +1009,32 @@ bool FifoManager::LetGameGoOnInMidFrame(u64 now)
   {
     return false;
   }
-  const u32 changed_mid_frames = m_changed_mid_frames.load(std::memory_order_acquire);
-  if (changed_mid_frames != m_seen_changed_mid_frames)
+  const u32 mistakes = m_mid_frame_mistakes.load(std::memory_order_acquire);
+  if (mistakes != m_seen_mid_frame_mistakes)
   {
-    m_seen_changed_mid_frames = changed_mid_frames;
+    m_seen_mid_frame_mistakes = mistakes;
     m_mid_frame_pause.Start();
   }
-  if (!m_mid_frame_pause.IsOver() || m_wait_in_mid_frame.load(std::memory_order_relaxed))
-    return false;
-
-  const u32 write_pointer =
-      m_system.GetCommandProcessor().GetFifo().CPWritePointer.load(std::memory_order_relaxed);
-  if (m_went_on_at != write_pointer)
-  {
-    FrameTrace::Add(FrameTrace::Event::NoWait);
-    m_went_on_at = write_pointer;
-    m_went_on_in_mid_frame.store(true, std::memory_order_release);
-  }
-  return true;
+  return m_mid_frame_pause.IsOver() && !m_wait_in_mid_frame.load(std::memory_order_relaxed);
 }
 
-void FifoManager::OnTokenOrFinish(bool is_finish)
+// The video thread may be done with one more of them, the last command. It has no address if that
+// was before the last bytes that the video thread has read.
+void FifoManager::OnTokenOrFinish(bool is_finish, u32 last_command)
 {
   using PixelEngine::PixelEngineManager;
-  const auto& fifo = m_system.GetCommandProcessor().GetFifo();
+  auto& command_processor = m_system.GetCommandProcessor();
+  const u32 position = command_processor.GetWritePosition();
+  // The distance to the write pointer only changes once some more commands are done.
+  if (last_command != PixelEngineManager::NO_ADDRESS)
+  {
+    command_processor.SetKnownPosition(position - command_processor.GetBytesAfter(last_command) +
+                                       BP_COMMAND_SIZE);
+  }
+
   // If the game hasn't sent anything since it went on, it may have been waiting for just this. It
   // isn't waiting for a token from the last frame if it knows that this frame is done.
-  if (m_went_on_at == fifo.CPWritePointer.load(std::memory_order_relaxed) &&
+  if (m_went_on_at == position &&
       (is_finish || m_system.GetPixelEngine().GetEarlyFinish() == PixelEngineManager::NO_ADDRESS))
   {
     m_mid_frame_pause.Start();
@@ -852,6 +1047,7 @@ void FifoManager::OnTokenOrFinish(bool is_finish)
   {
     m_last_finish_time = m_system.GetCoreTiming().GetTicks();
     m_mid_frame_pause.OnFrame();
+    m_tokens_known_until.reset();
     m_went_on_at.reset();
     m_went_on_in_mid_frame.store(false, std::memory_order_release);
   }
@@ -875,55 +1071,84 @@ void FifoManager::Pause::OnFrame()
     ++m_frames_since;
 }
 
-// Looks for the end of a frame (GXDrawDone, GXSetDrawDone) among the last commands that the video
-// thread hasn't read yet.
-std::optional<u32> FifoManager::FindFinish(u32* bytes_before_end) const
+// Some of what the game has sent, from so many bytes before the FIFO's write pointer on. This is in
+// the FIFO itself, or in the buffer if it goes on from the FIFO's end to its start.
+const u8* FifoManager::GetLastCommands(u32 bytes_before_end, u32 size, u8* buffer) const
 {
-  // Enough for the zeros that push the command out of the gather pipe, and for some state changes.
-  constexpr u32 MAX_BYTES = 1024;
-  constexpr std::array<u8, 5> COMMAND{static_cast<u8>(OpcodeDecoder::Opcode::GX_LOAD_BP_REG),
-                                      BPMEM_SETDRAWDONE, 0x00, 0x00, 0x02};
-
-  const auto& fifo = m_system.GetCommandProcessor().GetFifo();
+  auto& command_processor = m_system.GetCommandProcessor();
+  const auto& fifo = command_processor.GetFifo();
   const u32 base = fifo.CPBase.load(std::memory_order_relaxed);
   const u32 end = fifo.CPEnd.load(std::memory_order_relaxed) + GPFifo::GATHER_PIPE_SIZE;
   const u32 write_pointer = fifo.CPWritePointer.load(std::memory_order_relaxed);
-  if (write_pointer < base || write_pointer > end)
+  if (write_pointer < base || write_pointer > end || bytes_before_end > end - base)
+    return nullptr;
+
+  const auto& memory = m_system.GetMemory();
+  const u32 address = command_processor.GetAddressBefore(bytes_before_end);
+  const u32 size_at_end = end - address;
+  if (size <= size_at_end)
+    return memory.GetPointerForRange(address, size);
+  memory.CopyFromEmu(buffer, address, size_at_end);
+  memory.CopyFromEmu(buffer + size_at_end, base, size - size_at_end);
+  return buffer;
+}
+
+// Looks for the end of a frame (GXDrawDone, GXSetDrawDone) among the last commands that the video
+// thread hasn't read yet.
+std::optional<FifoManager::FinishCommand> FifoManager::FindFinish() const
+{
+  // Enough for the zeros that push the command out of the gather pipe, and for some state changes.
+  constexpr u32 MAX_SIZE = 1024;
+  const auto& fifo = m_system.GetCommandProcessor().GetFifo();
+  const u32 size = std::min(fifo.CPReadWriteDistance.load(std::memory_order_acquire), MAX_SIZE);
+  if (size < BP_COMMAND_SIZE)
     return std::nullopt;
-  const u32 size =
-      std::min({fifo.CPReadWriteDistance.load(std::memory_order_acquire), end - base, MAX_BYTES});
-  if (size < COMMAND.size())
+  std::array<u8, MAX_SIZE> buffer;
+  const u8* const commands = GetLastCommands(size, size, buffer.data());
+  if (!commands)
     return std::nullopt;
 
-  // The commands can go on from the FIFO's end to its start.
-  const u32 size_at_start = std::min(size, write_pointer - base);
-  const u32 size_at_end = size - size_at_start;
-  const auto& memory = m_system.GetMemory();
-  std::array<u8, MAX_BYTES> both_parts;
-  const u8* commands = both_parts.data();
-  if (size_at_end == 0)
+  for (u32 offset = size - BP_COMMAND_SIZE + 1; offset-- != 0;)
   {
-    commands = memory.GetPointerForRange(write_pointer - size, size);
+    if (commands[offset] == FINISH_COMMAND[0] &&
+        std::memcmp(commands + offset, FINISH_COMMAND.data(), BP_COMMAND_SIZE) == 0)
+    {
+      const bool is_last = std::all_of(commands + offset + BP_COMMAND_SIZE, commands + size,
+                                       [](u8 value) { return value == 0; });
+      return FinishCommand{size - offset, is_last};
+    }
+  }
+  return std::nullopt;
+}
+
+// Looks for the first token with an interrupt between two places in the FIFO, given by the number
+// of bytes from there to the write pointer.
+std::optional<FifoManager::TokenCommand> FifoManager::FindToken(u32 bytes_before_end,
+                                                                u32 bytes_after) const
+{
+  constexpr u8 LOAD_BP_REG = static_cast<u8>(OpcodeDecoder::Opcode::GX_LOAD_BP_REG);
+  constexpr u32 MAX_SIZE = 1024;
+  std::array<u8, MAX_SIZE> buffer;
+  while (bytes_before_end >= bytes_after + TokenCommand::SIZE)
+  {
+    const u32 size = std::min(bytes_before_end - bytes_after, MAX_SIZE);
+    const u8* const commands = GetLastCommands(bytes_before_end, size, buffer.data());
     if (!commands)
       return std::nullopt;
-  }
-  else
-  {
-    memory.CopyFromEmu(both_parts.data(), end - size_at_end, size_at_end);
-    if (size_at_start != 0)
-      memory.CopyFromEmu(both_parts.data() + size_at_end, base, size_at_start);
-  }
-
-  for (u32 offset = size - static_cast<u32>(COMMAND.size()) + 1; offset-- != 0;)
-  {
-    if (commands[offset] == COMMAND[0] &&
-        std::memcmp(commands + offset, COMMAND.data(), COMMAND.size()) == 0)
+    const u8* const last = commands + size - TokenCommand::SIZE;
+    for (const u8* command = commands; command <= last; ++command)
     {
-      *bytes_before_end = size - offset;
-      if (*bytes_before_end <= size_at_start)
-        return write_pointer - *bytes_before_end;
-      return end - (*bytes_before_end - size_at_start);
+      // Once for the interrupt, and once for the register.
+      if (command[0] == LOAD_BP_REG && command[1] == BPMEM_PE_TOKEN_INT_ID &&
+          command[5] == LOAD_BP_REG && command[6] == BPMEM_PE_TOKEN_ID &&
+          std::memcmp(command + 2, command + 7, 3) == 0)
+      {
+        return TokenCommand{bytes_before_end - static_cast<u32>(command - commands),
+                            Common::swap16(command + 3)};
+      }
     }
+    // The next part begins with what could be the start of a token.
+    bytes_before_end -= size - (TokenCommand::SIZE - 1);
   }
   return std::nullopt;
 }
@@ -961,6 +1186,11 @@ void FifoManager::OnRamWrite()
   m_ram_writes.fetch_add(1, std::memory_order_release);
 }
 
+void FifoManager::OnOwnWrite(const u8* data, u32 size)
+{
+  m_late_reads.Update(data, size);
+}
+
 void FifoManager::OnRamRead(const u8* data, u32 size, LateReadCheck::Kind kind)
 {
   if (!IsGameAhead())
@@ -986,7 +1216,7 @@ void FifoManager::OnFrameDone()
 {
   if (const LateReadCheck::Read* const read = m_late_reads.FindChanged())
   {
-    (m_late_from_mid_frame ? m_changed_mid_frames : m_changed_frames)
+    (m_late_from_mid_frame ? m_mid_frame_mistakes : m_changed_frames)
         .fetch_add(1, std::memory_order_release);
     LogNotice(fmt::format(
         "The game changed {} (at {:08x}, {} bytes) that had only just been read. For a while, it "
@@ -1019,7 +1249,7 @@ bool AtBreakpoint(Core::System& system)
 {
   auto& command_processor = system.GetCommandProcessor();
   const auto& fifo = command_processor.GetFifo();
-  return fifo.bFF_BPEnable.load(std::memory_order_relaxed) &&
+  return fifo.bFF_BPEnable.load(std::memory_order_acquire) &&
          (fifo.CPReadPointer.load(std::memory_order_relaxed) ==
           fifo.CPBreakpoint.load(std::memory_order_relaxed));
 }
@@ -1194,7 +1424,34 @@ void FifoManager::SyncGPUCallback(Core::System& system, u64 ticks, s64 cyclesLat
     system.GetCoreTiming().ScheduleEvent(next, fifo.m_event_sync_gpu, next);
 }
 
-void FifoManager::SyncGPUForRegisterAccess()
+// The game looks at how far the GPU is. That's no reason to wait for the video thread: it sees the
+// place that it knows of (CommandProcessorManager::SetKnownPosition), or how far the video thread
+// is.
+void FifoManager::OnRegisterRead()
+{
+  const u32 position = m_system.GetCommandProcessor().GetWritePosition();
+  if (m_went_on_at == position)
+  {
+    // But when the game went on in the middle of the frame, it may have been waiting for this.
+    CatchUp();
+    return;
+  }
+
+  // If it looks again and again, nothing else happens until the GPU gets somewhere.
+  constexpr u32 MAX_LOOKS = 64;
+  if (m_looks_position != position)
+  {
+    m_looks_position = position;
+    m_looks = 0;
+  }
+  if (++m_looks == MAX_LOOKS)
+  {
+    m_looks = 0;
+    FlushGpu(FrameSkip::CpuWait::Register);
+  }
+}
+
+void FifoManager::SyncGPUForRegisterAccess(RegisterAccess access)
 {
   SyncGPU(SyncGPUReason::Other);
 
@@ -1202,8 +1459,10 @@ void FifoManager::SyncGPUForRegisterAccess()
     RunGpuOnCpu(GPU_TIME_SLOT_SIZE);
   else if (m_config_sync_gpu)
     WaitForGpuThread(GPU_TIME_SLOT_SIZE);
-  else
+  else if (access == RegisterAccess::Write)
     CatchUp();
+  else
+    OnRegisterRead();
 }
 
 // Initialize GPU - CPU thread syncing, this gives us a deterministic way to start the GPU thread.

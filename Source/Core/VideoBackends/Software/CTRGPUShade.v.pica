@@ -5,6 +5,7 @@
 .fvec transform[4]		; position -> clip space
 .fvec coords[6]			; u and v of each texture unit
 .fvec divisors[3]		; what these are divided by
+.fvec offsets[3]		; x, y, z: added to u, v and the divisor
 .fvec material[2]		; factor of the vertex colour, and what is added to that
 .fvec ambient[2]		; the same for the light that reaches everything
 .fvec view[3]			; position -> view space
@@ -19,6 +20,10 @@
 ;   4  colour
 .fvec lights[40]
 
+; For units with `normalizes`: the three rows that make a vector, which is then made a unit long. The
+; rows in `coords` and `divisors` are for that vector.
+.fvec vectors[9]
+
 ; How many there are of both kinds (less one), where the first one is, and how far apart they are.
 .ivec spot_lights
 .ivec specular_lights
@@ -26,8 +31,8 @@
 .bool is_lit
 .bool has_spot_lights
 .bool has_specular_lights
-; What a texture unit's coordinates are made from, if it isn't the vertex' own ones, and whether they
-; are divided.
+; What a texture unit's coordinates are made from, if it isn't the vertex' own ones, whether they are
+; divided, and whether they go through a vector with a length of one.
 .bool uses_position0
 .bool uses_position1
 .bool uses_position2
@@ -37,8 +42,11 @@
 .bool divides0
 .bool divides1
 .bool divides2
+.bool normalizes0
+.bool normalizes1
+.bool normalizes2
 
-; z: the largest factor for texture coordinates that are divided.
+; z: the largest factor for texture coordinates that are divided, and for vectors.
 .constf consts(0.0, 1.0, 1073741824.0, 0.0)
 
 .out outpos position
@@ -150,20 +158,30 @@
 	.end
 	mov outclr, result
 
-	; (u, v, 0, 1)
-	mov source, consts.xxxy
-	mov source.xy, intc0.xy
+	; (u, v, 0, 1), or four bytes of two numbers. All of it is (0, 0, 0, 1) if there is nothing.
+	mov source, intc0
 	ifu uses_position0
 		mov source.xyz, inpos.xyz
 	.end
 	ifu uses_normal0
 		mov source.xyz, innrm.xyz
 	.end
+	ifu normalizes0
+		dp4 coord.x, vectors[0], source
+		dp4 coord.y, vectors[1], source
+		dp4 coord.z, vectors[2], source
+		dp3 coord.w, coord, coord
+		rsq coord.w, coord.w
+		min coord.w, consts.z, coord.w
+		mul source.xyz, coord.xyz, coord.www
+	.end
 	mov coord, consts.xxxx
 	dp4 coord.x, coords[0], source
 	dp4 coord.y, coords[1], source
+	add coord.xy, offsets[0].xy, coord.xy
 	ifu divides0
 		dp4 source.w, divisors[0], source
+		add source.w, offsets[0].z, source.w
 		rcp source.w, source.w
 		min source.w, consts.z, source.w
 		max source.w, -consts.z, source.w
@@ -171,20 +189,30 @@
 	.end
 	mov outtc0, coord
 
-	; (u, v, 0, 1)
-	mov source, consts.xxxy
-	mov source.xy, intc1.xy
+	; The same for unit 1.
+	mov source, intc1
 	ifu uses_position1
 		mov source.xyz, inpos.xyz
 	.end
 	ifu uses_normal1
 		mov source.xyz, innrm.xyz
 	.end
+	ifu normalizes1
+		dp4 coord.x, vectors[3], source
+		dp4 coord.y, vectors[4], source
+		dp4 coord.z, vectors[5], source
+		dp3 coord.w, coord, coord
+		rsq coord.w, coord.w
+		min coord.w, consts.z, coord.w
+		mul source.xyz, coord.xyz, coord.www
+	.end
 	mov coord, consts.xxxx
 	dp4 coord.x, coords[2], source
 	dp4 coord.y, coords[3], source
+	add coord.xy, offsets[1].xy, coord.xy
 	ifu divides1
 		dp4 source.w, divisors[1], source
+		add source.w, offsets[1].z, source.w
 		rcp source.w, source.w
 		min source.w, consts.z, source.w
 		max source.w, -consts.z, source.w
@@ -192,20 +220,30 @@
 	.end
 	mov outtc1, coord
 
-	; (u, v, 0, 1)
-	mov source, consts.xxxy
-	mov source.xy, intc2.xy
+	; The same for unit 2.
+	mov source, intc2
 	ifu uses_position2
 		mov source.xyz, inpos.xyz
 	.end
 	ifu uses_normal2
 		mov source.xyz, innrm.xyz
 	.end
+	ifu normalizes2
+		dp4 coord.x, vectors[6], source
+		dp4 coord.y, vectors[7], source
+		dp4 coord.z, vectors[8], source
+		dp3 coord.w, coord, coord
+		rsq coord.w, coord.w
+		min coord.w, consts.z, coord.w
+		mul source.xyz, coord.xyz, coord.www
+	.end
 	mov coord, consts.xxxx
 	dp4 coord.x, coords[4], source
 	dp4 coord.y, coords[5], source
+	add coord.xy, offsets[2].xy, coord.xy
 	ifu divides2
 		dp4 source.w, divisors[2], source
+		add source.w, offsets[2].z, source.w
 		rcp source.w, source.w
 		min source.w, consts.z, source.w
 		max source.w, -consts.z, source.w

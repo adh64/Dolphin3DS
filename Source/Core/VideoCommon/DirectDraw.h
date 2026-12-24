@@ -92,6 +92,10 @@ inline DrawFunction s_draw = nullptr;
 // to TextureCacheBase, which writes it to emulated RAM.
 using CopyFunction = bool (*)(const FramebufferCopyResolvedData& copy);
 inline CopyFunction s_copy_efb = nullptr;
+// Set at the same time. It's for after such a copy to emulated RAM, and decides whether the game
+// has to wait for the video thread because of that (FifoManager::OnRamWrite).
+using CopiedFunction = void (*)(const FramebufferCopyResolvedData& copy);
+inline CopiedFunction s_on_copied_to_ram = nullptr;
 
 // The command that writes to the BP register that BPStructs.cpp is taking care of. Null if it's in
 // a display list, or if RunCommands() isn't what reads it.
@@ -99,6 +103,16 @@ inline const u8* s_bp_command = nullptr;
 
 // StateDirty bits that the backend hasn't handled yet.
 inline u32 s_dirty = DIRTY_ALL;
+// The rows of xfmem.posMatrices (four numbers each) that have changed since the backend has looked
+// at them, for one that needs to know which: a bit for each of them.
+inline u64 s_changed_matrix_rows = ~u64(0);
+
+// For when anything may have changed.
+inline void MarkAllDirty()
+{
+  s_dirty = DIRTY_ALL;
+  s_changed_matrix_rows = ~u64(0);
+}
 
 // Runs the game's commands for a backend that takes the draws. Returns how many bytes were used:
 // what is left is the start of a command that goes on after the end of the data. Adds the time that
@@ -183,11 +197,17 @@ inline void OnXFRegisterWrite(u32 address)
   s_dirty |= detail::XF_TABLE[address - XFMEM_REGISTERS_START];
 }
 
-// `address` is in XF memory; `size` in words. Games load a matrix or a light at a time.
+// `address` is in XF memory; `size` in words, 16 at the most. Games load a matrix or a light at a
+// time.
 inline void OnXFMemoryWrite(u32 address, u32 size)
 {
   if (address < XFMEM_POSMATRICES_END)
+  {
     s_dirty |= DIRTY_POSITION_MATRICES;
+    const u32 first_row = address / 4;
+    const u32 num_rows = (address + size + 3) / 4 - first_row;
+    s_changed_matrix_rows |= u64((1u << num_rows) - 1) << first_row;
+  }
   const u32 end = address + size;
   if (end > XFMEM_NORMALMATRICES && address < XFMEM_NORMALMATRICES_END)
     s_dirty |= DIRTY_NORMAL_MATRICES;

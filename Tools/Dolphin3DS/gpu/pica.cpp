@@ -23,7 +23,7 @@ namespace pica
 bool g_exact = false, g_record = true, g_draw = true, g_run_late = true;
 std::vector<Triangle> g_triangles;
 std::vector<PixelState> g_states;
-u32 g_draws, g_lists, g_command_words, g_errors, g_list_id;
+u32 g_draws, g_bending_draws, g_lists, g_command_words, g_errors, g_list_id;
 std::vector<u32> g_screen(240 * 400);
 void (*g_filter_state)(PixelState& state) = nullptr;
 u32 g_hang_at_draw = 0, g_resets = 0, g_restarts = 0;
@@ -730,6 +730,8 @@ static void Draw(bool indexed)
     return;
   }
   ++g_draws;
+  if ((s_regs[GPUREG_ATTRIBBUFFERS_FORMAT_HIGH] >> 28) == 6)
+    ++g_bending_draws;
   const u32 mode = (s_regs[GPUREG_PRIMITIVE_CONFIG] >> 8) & 3;
   if (mode != (indexed ? 3u : 0u))
     Error("primitive mode %u for %s", mode, indexed ? "elements" : "arrays");
@@ -1033,17 +1035,30 @@ void LimitLinearMemory(u32 room)
   }
 }
 
+void ReadByGpu(const void* data, u32 size)
+{
+  FromPhys(osConvertVirtToPhys(data), size);
+}
+
 void ResetStats()
 {
   g_triangles.clear();
   g_states.clear();
-  g_draws = g_lists = g_command_words = g_errors = 0;
+  g_draws = g_bending_draws = g_lists = g_command_words = g_errors = 0;
 }
 }  // namespace pica
 
 extern "C" {
 u32 __ctru_linear_heap = pica::LINEAR;
 u32 __ctru_linear_heap_size = pica::LINEAR_SIZE;
+
+u32 linearSpaceFree()
+{
+  u32 free = pica::s_linear.size;
+  for (const auto& [offset, length] : pica::s_linear.used)
+    free -= std::min(length, free);
+  return free;
+}
 
 void* linearAlloc(size_t size)
 {

@@ -11,6 +11,7 @@ typedef int32_t s32;
 typedef uint16_t u16;
 typedef int16_t s16;
 typedef uint8_t u8;
+typedef int8_t s8;
 typedef int BOOL;
 
 typedef struct Context
@@ -87,6 +88,7 @@ enum
 int OSDisableInterrupts(void);
 int OSEnableInterrupts(void);
 int OSRestoreInterrupts(int);
+void CallOnStack(void (*function)(void), void* stack_end);
 int OSSaveContext(Context*);
 void OSLoadContext(Context*) __attribute__((noreturn));
 void DecrementerEntry(int, Context*);

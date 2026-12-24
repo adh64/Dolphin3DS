@@ -100,9 +100,9 @@ void SpeculationFailedHelper(JitArm11* jit, const JitArm11::SpeculationExit* exi
   jit->OnSpeculationFailed(*exit);
 }
 
-const u8* RepairFormatsHelper(JitArm11* jit, u32 address)
+u32 RepairFormatsHelper(JitArm11* jit, const JitArm11::FormatCheck* check)
 {
-  return jit->RepairFormats(address);
+  return jit->RepairFormats(*check) ? 1 : 0;
 }
 
 // Interpreter functions that only compute: they neither look at the time nor end the timing slice.
@@ -234,6 +234,7 @@ bool JitArm11::Init()
   m_context.core_timing = &m_system.GetCoreTiming();
   m_context.gpfifo = &m_system.GetGPFifo();
   m_context.system = &m_system;
+  m_cpu_state = m_system.GetCPU().GetStatePtr();
   m_context.globals = {};
   m_context.mark = {};
   m_context.slice_end = nullptr;
@@ -266,8 +267,9 @@ bool JitArm11::Init()
   m_checked_calls = {};
   m_access_targets.clear();
   m_format_notes.clear();
-  m_format_repairs = 0;
-  m_format_changes = 0;
+  m_format_repairs.fill({});
+  m_num_format_repairs = 0;
+  m_num_format_changes = 0;
   m_gqr_failures.clear();
   m_samples.clear();
   m_sample_ticks = 0;
@@ -431,30 +433,34 @@ void JitArm11::GenerateAsmRoutines()
   VPOP(8, 8);
   POP(RESTORED_REGS);
 
-  // The end of a timing slice. Mostly, nothing has to happen before the next one.
+  // An idle loop has used up the timing slice. Goes on at R0. Called with BL.
+  constexpr Reg SLICE_END_REG = R2;
+  m_end_idle_slice = GetCodePtr();
+  MOV(SLICE_END_REG, Operand2::Imm(0));
+  const FixupBranch idle = B();
+
+  // The end of a timing slice. Mostly, the code can go on with the next one.
   SetJumpTarget(slice_over);
-  constexpr Reg ADDRESS_REG = R6;
-  MOV(ADDRESS_REG, Op(R0));
-  LDR(R0, PPC_REG, CTX_OFF(jit));
+  MOV(SLICE_END_REG, Op(LR));
+  SetJumpTarget(idle);
+  LDR(R3, PPC_REG, CTX_OFF(jit));
   SETEND(false);
-  LDR(R1, PPC_REG, CTX_OFF(return_stack));
-  STR(LR, PPC_REG, CTX_OFF(slice_end));
-  STR(ADDRESS_REG, PPC_REG, PPCSTATE_OFF(pc));
+  STR(LR, PPC_REG, CTX_OFF(exit));
+  STR(SLICE_END_REG, PPC_REG, CTX_OFF(slice_end));
+  STR(R0, PPC_REG, PPCSTATE_OFF(pc));
+  STR(R0, PPC_REG, PPCSTATE_OFF(npc));
   STR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+  LDR(R1, PPC_REG, CTX_OFF(return_stack));
   SUB(R1, R1, Op(SP));
   CMP(R1, Operand2::Imm(MAX_STACK_USE));
-  const FixupBranch leave = B(CC_HI);
+  B(m_dispatcher_exit, CC_HI);
+  MOV(R0, Op(R3));
   QuickCall(reinterpret_cast<const void*>(&StartNextSliceHelper));
   LDR(DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
   CMP(R0, Operand2::Imm(0));
-  MOV(R0, Op(ADDRESS_REG));
+  B(m_dispatcher_exit, CC_EQ);
   SETEND(true);
-  B(m_dispatch_r0, CC_NE);
-  SETEND(false);
-  SetJumpTarget(leave);
-  LDR(LR, PPC_REG, CTX_OFF(slice_end));
-  MOV(R0, Op(ADDRESS_REG));
-  B(store_pc);
+  B(m_dispatcher);
 
   GenerateCallDispatcher();
 
@@ -487,18 +493,18 @@ void JitArm11::GenerateAsmRoutines()
   B(m_dispatch_r0);
 
   // The FPRs don't have the formats that the block is compiled for. Called with BL, after which
-  // there's its address, with nothing in the registers yet.
+  // there is a FormatCheck, with nothing in the registers yet.
   m_repair_formats = GetCodePtr();
-  constexpr Reg BLOCK_REG = R6;
+  constexpr Reg CHECK_REG = R6;
   LDR(R0, PPC_REG, CTX_OFF(jit));
   SETEND(false);
-  LDR(BLOCK_REG, LR, 0);
-  MOV(R1, Op(BLOCK_REG));
+  MOV(CHECK_REG, Op(LR));
+  MOV(R1, Op(CHECK_REG));
   QuickCall(reinterpret_cast<const void*>(&RepairFormatsHelper));
-  SETEND(true);
   CMP(R0, Operand2::Imm(0));
-  BX(R0, CC_NE);
-  MOV(R0, Op(BLOCK_REG));
+  LDR(R0, CHECK_REG, offsetof(FormatCheck, block_address));
+  SETEND(true);
+  ADD(PC, CHECK_REG, Operand2::Imm(sizeof(FormatCheck)), CC_NE);
   B(m_exit_to_r0);
 
   JitArm11Memory::FlushCode(m_enter_code, GetCodePtr());
@@ -507,7 +513,7 @@ void JitArm11::GenerateAsmRoutines()
   constexpr u32 STATE = (1U << PPC_REG) | (1U << DOWNCOUNT_REG);
   constexpr u32 ADDRESS = 1U << R0;
   constexpr u32 RETURN_TAG = 1U << R1;
-  m_scheduler.SetWaysOut(std::array<Scheduler::WayOut, 9>{{
+  m_scheduler.SetWaysOut(std::array<Scheduler::WayOut, 10>{{
       {m_dispatcher, STATE},
       {m_dispatch_r0, STATE | ADDRESS},
       {m_dispatch_npc, STATE},
@@ -516,6 +522,7 @@ void JitArm11::GenerateAsmRoutines()
       {m_dispatch_return, STATE | ADDRESS},
       {m_exit_to_r0, STATE | ADDRESS},
       {m_dispatcher_exit, STATE},
+      {m_end_idle_slice, STATE | ADDRESS},
       {m_speculation_failed, STATE},
   }});
 }
@@ -539,26 +546,45 @@ void JitArm11::PrepareToRun()
     UpdateAssumptions();
 }
 
-// At the end of a timing slice, between two blocks: whether the code can go on with the next one
-// right away. Whatever else there is to do can wait until Run() gets to it, which is after the next
-// event.
+// At the end of a timing slice, between two blocks: does what Run() does then, or at least what
+// can't wait, and starts the next slice. That's quicker, because the CPU's caches need less for it
+// than for a round of Run(), and the calls on the stack still count afterwards. Returns whether the
+// code can go on. (Events may have changed where.)
 bool JitArm11::StartNextSlice()
 {
-  if (m_clear_requested || !m_system.GetCoreTiming().TryStartNextSlice())
+  auto& core_timing = m_system.GetCoreTiming();
+  const SampleClock& sample_clock = core_timing.GetSampleClock();
+  if (m_short_breaks_left == 0 || m_clear_requested || sample_clock.IsTimed() ||
+      m_skipper.NeedsUpdate())
+  {
     return false;
-  if (m_system.GetCoreTiming().GetSampleClock().IsTimed())
-    m_timed_since = CpuProfile::GetTicks();
+  }
+  --m_short_breaks_left;
   ++m_short_breaks;
-  AddStep(Step::Run, std::exchange(m_run_start, m_ppc_state.pc));
-  m_context.slice_end = nullptr;
+  AddStep(Step::Run, m_run_start);
+  CountSlice();
+  if (std::exchange(m_context.slice_end, nullptr) && !IsNextBlockHot())
+    CountHotCandidate(m_ppc_state.pc);
+
+  if (!core_timing.TryStartNextSlice())
+  {
+    const CpuProfile::Scope events(CpuProfile::Activity::Events);
+    core_timing.Advance();
+  }
+  m_run_start = m_ppc_state.pc;
+  if (sample_clock.IsTimed())
+    m_timed_since = CpuProfile::GetTicks();
+  return !m_clear_requested && !m_assumptions_changed && *m_cpu_state == CPU::State::Running;
+}
+
+// Whether the dispatch table leads to a hot block at pc.
+bool JitArm11::IsNextBlockHot() const
+{
   const u32 address = m_ppc_state.pc;
   const u32 tag = address ^ static_cast<u32>(m_ppc_state.feature_flags);
-  const auto is_hot = [this, tag](const DispatchEntry& entry) {
+  return std::ranges::any_of(GetDispatchSet(address).entries, [&](const DispatchEntry& entry) {
     return entry.tag == tag && m_hot_code.Contains(entry.entry);
-  };
-  if (std::ranges::none_of(GetDispatchSet(address).entries, is_hot))
-    CountHotCandidate(address);
-  return true;
+  });
 }
 
 void JitArm11::Run()
@@ -567,11 +593,11 @@ void JitArm11::Run()
   if (std::exchange(m_has_to_load_code, false))
     LoadCode();
   auto& core_timing = m_system.GetCoreTiming();
-  const CPU::State* const state_ptr = m_system.GetCPU().GetStatePtr();
   const CpuProfile::Scope outside(CpuProfile::Activity::Compile);
   const AbortCatcher catcher(*this);
-  while (*state_ptr == CPU::State::Running)
+  while (*m_cpu_state == CPU::State::Running)
   {
+    m_short_breaks_left = MAX_SHORT_BREAKS;
     // Start a new timing slice. Exceptions may change the PC.
     {
       const CpuProfile::Scope events(CpuProfile::Activity::Events);
@@ -581,7 +607,7 @@ void JitArm11::Run()
     RunCode(nullptr);
     // Generated code came back before the end of the slice: the next block isn't in the dispatch
     // table, or something PrepareToRun looks at has changed.
-    while (m_ppc_state.downcount > 0 && *state_ptr == CPU::State::Running)
+    while (m_ppc_state.downcount > 0 && *m_cpu_state == CPU::State::Running)
     {
       PrepareToRun();
       RunBlock();
@@ -639,6 +665,7 @@ void JitArm11::RunBlock()
 void JitArm11::SingleStep()
 {
   const AbortCatcher catcher(*this);
+  m_short_breaks_left = 0;
   m_system.GetCoreTiming().Advance();
   PrepareToRun();
   RunBlock();
@@ -1210,7 +1237,7 @@ void JitArm11::EmitIdleExit(const RegState& regs, u32 destination, u32 cycles)
   EmitSubtractCycles(cycles);
   LDR(R0, PPC_REG, CTX_OFF(core_timing));
   EmitTimedCall(reinterpret_cast<const void*>(&IdleHelper));
-  EmitJumpWithAddress(destination, m_exit_to_r0);
+  EmitJumpWithAddress(destination, m_end_idle_slice);
 }
 
 void JitArm11::EmitIndirectExit(const RegState& regs, u32 cycles)

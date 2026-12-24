@@ -34,8 +34,9 @@ void EndBatch();
 void ClearEfb(const MathUtil::Rectangle<int>& rc, bool color, bool alpha, bool z, u32 color_argb,
               u32 z24);
 // Makes an EFB copy that stays in VRAM and is used when the game draws with it. Returns false if
-// the copy has to go to emulated RAM instead.
+// the copy has to go to emulated RAM instead. OnCopiedToRam() is for when that is done.
 bool CopyEfb(const FramebufferCopyResolvedData& copy);
+void OnCopiedToRam(const FramebufferCopyResolvedData& copy);
 // Copies the GPU's EFB into the software EFB so an EFB copy or peek sees the drawn pixels.
 void ReadbackEfb(const MathUtil::Rectangle<int>& rc, bool depth);
 // Shows the EFB on the top screen (instead of copying it to an XFB in RAM).

@@ -220,7 +220,7 @@ public:
         "seconds, in %:{}\n  Video {:.1f}%: "
         "commands {:.1f}% state {:.1f}% vertices {:.1f}% textures {:.1f}% copies {:.1f}% 3DS GPU "
         "{:.1f}%\n  Each frame: {:.0f} draws in {:.0f} batches, {:.1f}k triangles, {:.1f} "
-        "textures\n"
+        "textures ({:.0f} tiles)\n"
         "  {:.0f}k commands/s, FIFO {} KiB, {:.0f} KiB/s in {:.0f} pieces/s\n"
         "  The CPU waited {:.1f}% of the time:{}\n  Sound:{}\n  Video core events {}",
         interval.Speed(), interval.Seconds(), interval.PerSecond(&Counters::frames_drawn),
@@ -231,7 +231,7 @@ public:
         interval.VideoShare(Phase::Copies), interval.VideoShare(Phase::GpuWait),
         interval.PerFrame(&Counters::draws), interval.PerFrame(&Counters::batches),
         interval.PerFrame(&Counters::vertices) / 3000.0, interval.PerFrame(&Counters::textures),
-        interval.PerSecond(&Counters::commands) / 1000.0,
+        interval.PerFrame(&Counters::tiles), interval.PerSecond(&Counters::commands) / 1000.0,
         (fifo.CPEnd.load(std::memory_order_relaxed) -
          fifo.CPBase.load(std::memory_order_relaxed)) >>
             10,
@@ -273,6 +273,7 @@ private:
     u32 batches;
     u32 vertices;
     u32 textures;
+    u32 tiles;
     u32 fifo_bytes;
     u32 fifo_pieces;
     u32 commands;
@@ -313,6 +314,7 @@ private:
             .batches = get(FrameSkip::s_batches),
             .vertices = get(FrameSkip::s_vertices),
             .textures = get(FrameSkip::s_textures_converted),
+            .tiles = get(FrameSkip::s_tiles_converted),
             .fifo_bytes = get(FrameSkip::s_fifo_bytes),
             .fifo_pieces = get(FrameSkip::s_fifo_pieces),
             .commands = get(FrameSkip::s_commands),
@@ -665,9 +667,11 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   static_assert(FrameSkip::NUM_PHASES <= CpuProfile::MAX_VIDEO_PHASES);
   CpuProfile::Start(&FrameSkip::s_phase);
   const auto get_progress = [&system]() -> LoadReport::Progress {
+    // Until the game starts, its clock still has the time of the last one.
+    const u64 ticks =
+        Core::GetState(system) == Core::State::Starting ? 0 : system.GetCoreTiming().GetTicks();
     return {.seconds = double(osGetTime()) / 1000.0,
-            .game_seconds = double(system.GetCoreTiming().GetTicks()) /
-                            double(system.GetSystemTimers().GetTicksPerSecond()),
+            .game_seconds = double(ticks) / double(system.GetSystemTimers().GetTicksPerSecond()),
             .frames = Dolphin3DS::Present::GetFrameCount()};
   };
   u64 next_profile = osGetTime() + FIRST_PROFILE_MS;

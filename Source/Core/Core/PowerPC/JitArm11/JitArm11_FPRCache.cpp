@@ -623,6 +623,10 @@ void JitArm11::EmitEntry(JitBlock* b)
   {
     BL(m_repair_formats);
     Write32(js.blockStart);
+    Write32(b->checked_fprs);
+    Write32(b->double_fprs);
+    Write32(b->checked_fprs & (b->exact_operands | ~b->single_operands));
+    B(b->checked_entry);
     words += 2 + CountImmediates(b->double_fprs) + CountImmediates(b->checked_fprs);
   }
   if (HasWriteFailed())
@@ -647,50 +651,63 @@ void JitArm11::EmitEntry(JitBlock* b)
   SetCodePtr(code_ptr, code_end);
 }
 
-// The check of the block at this address failed. Returns where to go on, or nullptr if the block
-// has to be compiled again.
-const u8* JitArm11::RepairFormats(u32 address)
+// The check at a block's entry failed. Returns whether the block can go on now. If not, it has to
+// be compiled again. This happens thousands of times a second, so it only looks for what's known
+// about the block when it can't.
+bool JitArm11::RepairFormats(const FormatCheck& check)
 {
-  JitBlock* const block =
-      m_block_cache.GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
-  if (!block)
-    return nullptr;
-  FormatNotes& notes = GetFormatNotes(address);
-
   auto& ps = m_ppc_state.ps;
+  const u32 wrong = (ps.doubles ^ check.double_fprs) & check.checked_fprs;
   const u64 now = m_system.GetCoreTiming().GetTicks();
-  const u32 wrong = (ps.doubles ^ block->double_fprs) & block->checked_fprs;
+  FormatRepairs& repairs = GetFormatRepairs(check.block_address);
+  const JitBlock* block = nullptr;
   u32 given_up = 0;
-  if (notes.repairs.Add(now) > MAX_REPAIRS)
+  if (repairs.recent.Add(now) > MAX_REPAIRS)
   {
+    block = m_block_cache.GetBlockFromStartAddress(check.block_address, m_ppc_state.feature_flags);
+    if (!block)
+      return false;
     // One repair takes less time than all rounds of a loop with doubles.
     given_up = block->loops ? wrong & ~block->single_operands : wrong;
-    m_often_repaired = address;
+    m_often_repaired = check.block_address;
   }
-  ++m_format_repairs;
-  const u32 exact = block->exact_operands | ~block->single_operands;
+  ++repairs.total;
+  ++m_num_format_repairs;
   for (u32 rest = wrong & ~given_up; rest != 0; rest &= rest - 1)
   {
     const u32 fpr = static_cast<u32>(std::countr_zero(rest));
     const u32 bit = 1U << fpr;
-    if ((block->double_fprs & bit) != 0)
+    if ((check.double_fprs & bit) != 0)
       ps.MakePS0Double(fpr);
-    else if (!MakeSingle(&ps, fpr, exact))
+    else if (!MakeSingle(&ps, fpr, check.exact_fprs))
       given_up |= bit;
   }
   if (given_up == 0)
-    return block->normalEntry;
+    return true;
 
-  ++m_format_changes;
+  ++m_num_format_changes;
+  FormatNotes& notes = GetFormatNotes(check.block_address);
   notes.given_up |= given_up;
   if (notes.changes.Add(now) > MAX_CHANGES)
   {
     notes.mixed |= given_up;
     notes.retry_time = GetFormatRetryTime(notes.retries);
   }
-  notes.repairs = {};
-  m_block_cache.EraseSingleBlock(*block);
-  return nullptr;
+  repairs.recent = {};
+  if (!block)
+    block = m_block_cache.GetBlockFromStartAddress(check.block_address, m_ppc_state.feature_flags);
+  if (block)
+    m_block_cache.EraseSingleBlock(*block);
+  return false;
+}
+
+JitArm11::FormatRepairs& JitArm11::GetFormatRepairs(u32 address)
+{
+  const u32 index = (address >> 2) ^ (address >> (2 + FORMAT_REPAIRS_BITS));
+  FormatRepairs& repairs = m_format_repairs[index % m_format_repairs.size()];
+  if (repairs.address != address)
+    repairs = {.address = address};
+  return repairs;
 }
 
 JitArm11::FormatNotes& JitArm11::GetFormatNotes(u32 address)

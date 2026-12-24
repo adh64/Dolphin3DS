@@ -36,6 +36,8 @@ extern bool g_run_late;  // run command lists when they are waited for, not when
 extern std::vector<Triangle> g_triangles;
 extern std::vector<PixelState> g_states;
 extern u32 g_draws, g_lists, g_command_words, g_errors;
+// Draws whose vertices have a seventh attribute, the indices of their matrices.
+extern u32 g_bending_draws;
 extern u32 g_list_id;  // like g_lists, but never set back
 // Changes the state that is recorded for a draw.
 extern void (*g_filter_state)(PixelState& state);
@@ -54,4 +56,6 @@ void ResetStats();
 // Leaves only `room` bytes of linear memory for what gets allocated from now on (0: all there is).
 void LimitLinearMemory(u32 room);
 u32* Vram(u32 offset);
+// Reports an error if the CPU hasn't flushed what is there.
+void ReadByGpu(const void* data, u32 size);
 }  // namespace pica

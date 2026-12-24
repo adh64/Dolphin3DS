@@ -58,6 +58,9 @@ struct EventType
 {
   TimedCallback callback;
   const std::string* name;
+#ifdef __3DS__
+  u32 count = 0;  // since DescribeEventCounts() was called the last time
+#endif
 };
 
 struct Event
@@ -150,6 +153,10 @@ public:
   void LogPendingEvents() const;
 
   std::string GetScheduledEventsSummary() const;
+#ifdef __3DS__
+  // How often each event has happened since the last call of this, the most frequent ones first.
+  std::string DescribeEventCounts();
+#endif
 
   void AdjustEventQueueTimes(u32 new_ppc_clock, u32 old_ppc_clock);
 

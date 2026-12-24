@@ -420,10 +420,14 @@ void CopyGenerator::EmitAttribute(const CopiedAttribute& attribute, size_t numbe
   {
   case CopyType::Word:
   case CopyType::OpaqueWord:
+  case CopyType::WordWithOne:
   {
     const Reg value = EmitLoadWord(attribute, number);
-    if (attribute.type == CopyType::OpaqueWord)
-      ORR(value, value, Operand2::Imm(0xFF000000));
+    if (attribute.type == CopyType::WordWithOne)
+      BIC(value, value, Operand2::Imm(0xFF000000));
+    if (attribute.type != CopyType::Word)
+      ORR(value, value,
+          Operand2::Imm(attribute.type == CopyType::OpaqueWord ? 0xFF000000 : 1 << 24));
     EmitStore(value, attribute.out_offset);
     Free(value);
     break;

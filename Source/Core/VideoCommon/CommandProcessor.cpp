@@ -3,9 +3,11 @@
 
 #include "VideoCommon/CommandProcessor.h"
 
+#include <algorithm>
 #include <atomic>
 #include <fmt/format.h>
 
+#include "Common/Align.h"
 #include "Common/Assert.h"
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
@@ -103,6 +105,13 @@ static inline void WriteHigh(std::atomic<u32>& reg, u16 highbits)
             std::memory_order_relaxed);
 }
 
+// The size of the game's FIFO. Its end is the address of its last burst.
+static u32 GetFifoSize(const SCPFifoStruct& fifo)
+{
+  return fifo.CPEnd.load(std::memory_order_relaxed) - fifo.CPBase.load(std::memory_order_relaxed) +
+         GPFifo::GATHER_PIPE_SIZE;
+}
+
 CommandProcessorManager::CommandProcessorManager(Core::System& system) : m_system{system}
 {
 }
@@ -123,6 +132,11 @@ void CommandProcessorManager::Init()
 
   m_interrupt_set.Clear();
   m_interrupt_waiting.Clear();
+
+  m_bytes_sent = 0;
+  m_known_position.reset();
+  m_is_stop_pending = false;
+  m_is_breakpoint_early = false;
 
   m_event_type_update_interrupts =
       m_system.GetCoreTiming().RegisterEvent("CPInterrupt", UpdateInterrupts_Wrapper);
@@ -155,15 +169,24 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
       {FIFO_WRITE_POINTER_LO, MMIO::Utils::LowPart(&m_fifo.CPWritePointer), WMASK_LO_ALIGN_32BIT},
       {FIFO_WRITE_POINTER_HI, MMIO::Utils::HighPart(&m_fifo.CPWritePointer), WMASK_HI_RESTRICT},
       // FIFO_READ_POINTER has different code for single/dual core.
-      {FIFO_BP_LO, MMIO::Utils::LowPart(&m_fifo.CPBreakpoint), WMASK_LO_ALIGN_32BIT},
-      {FIFO_BP_HI, MMIO::Utils::HighPart(&m_fifo.CPBreakpoint), WMASK_HI_RESTRICT},
   };
 
   for (auto& mapped_var : directly_mapped_vars)
   {
     mmio->Register(base | mapped_var.addr, MMIO::DirectRead<u16>(mapped_var.ptr),
-                   MMIO::DirectWrite<u16>(mapped_var.ptr, mapped_var.wmask));
+                   MMIO::ComplexWrite<u16>([this, mapped_var](Core::System&, u32, u16 val) {
+                     StopReads();
+                     *mapped_var.ptr = val & mapped_var.wmask;
+                   }));
   }
+
+  // The video thread doesn't look at the breakpoint before it's switched on.
+  mmio->Register(
+      base | FIFO_BP_LO, MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.CPBreakpoint)),
+      MMIO::DirectWrite<u16>(MMIO::Utils::LowPart(&m_fifo.CPBreakpoint), WMASK_LO_ALIGN_32BIT));
+  mmio->Register(
+      base | FIFO_BP_HI, MMIO::DirectRead<u16>(MMIO::Utils::HighPart(&m_fifo.CPBreakpoint)),
+      MMIO::DirectWrite<u16>(MMIO::Utils::HighPart(&m_fifo.CPBreakpoint), WMASK_HI_RESTRICT));
 
   // Timing and metrics MMIOs are stubbed with fixed values.
   struct
@@ -195,7 +218,8 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
 
   mmio->Register(base | STATUS_REGISTER, MMIO::ComplexRead<u16>([](Core::System& system_, u32) {
                    auto& cp = system_.GetCommandProcessor();
-                   system_.GetFifo().SyncGPUForRegisterAccess();
+                   cp.StopReads();
+                   system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Read);
                    cp.SetCpStatusRegister();
                    return cp.m_cp_status_reg.Hex;
                  }),
@@ -234,20 +258,9 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
   if (is_on_thread)
   {
     fifo_rw_distance_lo_r = MMIO::ComplexRead<u16>([](Core::System& system_, u32) {
-      const auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-      if (fifo_.CPWritePointer.load(std::memory_order_relaxed) >=
-          fifo_.SafeCPReadPointer.load(std::memory_order_relaxed))
-      {
-        return static_cast<u16>(fifo_.CPWritePointer.load(std::memory_order_relaxed) -
-                                fifo_.SafeCPReadPointer.load(std::memory_order_relaxed));
-      }
-      else
-      {
-        return static_cast<u16>(fifo_.CPEnd.load(std::memory_order_relaxed) -
-                                fifo_.SafeCPReadPointer.load(std::memory_order_relaxed) +
-                                fifo_.CPWritePointer.load(std::memory_order_relaxed) -
-                                fifo_.CPBase.load(std::memory_order_relaxed) + 32);
-      }
+      auto& cp = system_.GetCommandProcessor();
+      cp.StopReads();
+      return static_cast<u16>(cp.GetShownDistance());
     });
   }
   else
@@ -256,67 +269,76 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
         MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadWriteDistance));
   }
   mmio->Register(base | FIFO_RW_DISTANCE_LO, fifo_rw_distance_lo_r,
-                 MMIO::DirectWrite<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadWriteDistance),
-                                        WMASK_LO_ALIGN_32BIT));
+                 MMIO::ComplexWrite<u16>([](Core::System& system_, u32, u16 val) {
+                   auto& cp = system_.GetCommandProcessor();
+                   cp.StopReads();
+                   *MMIO::Utils::LowPart(&cp.m_fifo.CPReadWriteDistance) =
+                       val & WMASK_LO_ALIGN_32BIT;
+                 }));
 
   MMIO::ReadHandlingMethod<u16>* fifo_rw_distance_hi_r;
   if (is_on_thread)
   {
     fifo_rw_distance_hi_r = MMIO::ComplexRead<u16>([](Core::System& system_, u32) {
-      const auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-      system_.GetFifo().SyncGPUForRegisterAccess();
-      if (fifo_.CPWritePointer.load(std::memory_order_relaxed) >=
-          fifo_.SafeCPReadPointer.load(std::memory_order_relaxed))
-      {
-        return (fifo_.CPWritePointer.load(std::memory_order_relaxed) -
-                fifo_.SafeCPReadPointer.load(std::memory_order_relaxed)) >>
-               16;
-      }
-      else
-      {
-        return (fifo_.CPEnd.load(std::memory_order_relaxed) -
-                fifo_.SafeCPReadPointer.load(std::memory_order_relaxed) +
-                fifo_.CPWritePointer.load(std::memory_order_relaxed) -
-                fifo_.CPBase.load(std::memory_order_relaxed) + 32) >>
-               16;
-      }
+      auto& cp = system_.GetCommandProcessor();
+      cp.StopReads();
+      system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Read);
+      return cp.GetShownDistance() >> 16;
     });
   }
   else
   {
     fifo_rw_distance_hi_r = MMIO::ComplexRead<u16>([](Core::System& system_, u32) {
       const auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-      system_.GetFifo().SyncGPUForRegisterAccess();
+      system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Read);
       return fifo_.CPReadWriteDistance.load(std::memory_order_relaxed) >> 16;
     });
   }
   mmio->Register(base | FIFO_RW_DISTANCE_HI, fifo_rw_distance_hi_r,
                  MMIO::ComplexWrite<u16>([WMASK_HI_RESTRICT](Core::System& system_, u32, u16 val) {
-                   auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-                   system_.GetFifo().SyncGPUForRegisterAccess();
-                   WriteHigh(fifo_.CPReadWriteDistance, val & WMASK_HI_RESTRICT);
+                   auto& cp = system_.GetCommandProcessor();
+                   cp.StopReads();
+                   system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Write);
+                   WriteHigh(cp.m_fifo.CPReadWriteDistance, val & WMASK_HI_RESTRICT);
                    system_.GetFifo().RunGpu();
                  }));
 
-  mmio->Register(
-      base | FIFO_READ_POINTER_LO,
-      is_on_thread ? MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.SafeCPReadPointer)) :
-                     MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadPointer)),
-      MMIO::DirectWrite<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadPointer), WMASK_LO_ALIGN_32BIT));
+  MMIO::ReadHandlingMethod<u16>* fifo_read_lo_r;
+  if (is_on_thread)
+  {
+    fifo_read_lo_r = MMIO::ComplexRead<u16>([](Core::System& system_, u32) {
+      auto& cp = system_.GetCommandProcessor();
+      cp.StopReads();
+      return static_cast<u16>(cp.GetShownReadPointer());
+    });
+  }
+  else
+  {
+    fifo_read_lo_r = MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadPointer));
+  }
+  mmio->Register(base | FIFO_READ_POINTER_LO, fifo_read_lo_r,
+                 MMIO::ComplexWrite<u16>([](Core::System& system_, u32, u16 val) {
+                   auto& cp = system_.GetCommandProcessor();
+                   cp.StopReads();
+                   *MMIO::Utils::LowPart(&cp.m_fifo.CPReadPointer) = val & WMASK_LO_ALIGN_32BIT;
+                 }));
 
   MMIO::ReadHandlingMethod<u16>* fifo_read_hi_r;
   MMIO::WriteHandlingMethod<u16>* fifo_read_hi_w;
   if (is_on_thread)
   {
     fifo_read_hi_r = MMIO::ComplexRead<u16>([](Core::System& system_, u32) {
-      auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-      system_.GetFifo().SyncGPUForRegisterAccess();
-      return fifo_.SafeCPReadPointer.load(std::memory_order_relaxed) >> 16;
+      auto& cp = system_.GetCommandProcessor();
+      cp.StopReads();
+      system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Read);
+      return cp.GetShownReadPointer() >> 16;
     });
     fifo_read_hi_w =
         MMIO::ComplexWrite<u16>([WMASK_HI_RESTRICT](Core::System& system_, u32, u16 val) {
-          auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-          system_.GetFifo().SyncGPUForRegisterAccess();
+          auto& cp = system_.GetCommandProcessor();
+          cp.StopReads();
+          auto& fifo_ = cp.GetFifo();
+          system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Write);
           WriteHigh(fifo_.CPReadPointer, val & WMASK_HI_RESTRICT);
           fifo_.SafeCPReadPointer.store(fifo_.CPReadPointer.load(std::memory_order_relaxed),
                                         std::memory_order_relaxed);
@@ -326,13 +348,13 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
   {
     fifo_read_hi_r = MMIO::ComplexRead<u16>([](Core::System& system_, u32) {
       const auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-      system_.GetFifo().SyncGPUForRegisterAccess();
+      system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Read);
       return fifo_.CPReadPointer.load(std::memory_order_relaxed) >> 16;
     });
     fifo_read_hi_w =
         MMIO::ComplexWrite<u16>([WMASK_HI_RESTRICT](Core::System& system_, u32, u16 val) {
           auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-          system_.GetFifo().SyncGPUForRegisterAccess();
+          system_.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Write);
           WriteHigh(fifo_.CPReadPointer, val & WMASK_HI_RESTRICT);
         });
   }
@@ -370,6 +392,7 @@ bool CommandProcessorManager::HasRoomInFifo(u32 size) const
 
 void CommandProcessorManager::GatherPipeBursted(u32 size)
 {
+  StopReads();
   SetCPStatusFromCPU();
 
   auto& processor_interface = m_system.GetProcessorInterface();
@@ -408,6 +431,7 @@ void CommandProcessorManager::GatherPipeBursted(u32 size)
   if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != 0)
     m_system.GetCoreTiming().ForceExceptionCheck(0);
 
+  m_bytes_sent += size;
   m_fifo.CPReadWriteDistance.fetch_add(size, std::memory_order_seq_cst);
 
   m_system.GetFifo().RunGpu();
@@ -466,11 +490,49 @@ bool CommandProcessorManager::IsInterruptWaiting() const
   return m_interrupt_waiting.IsSet();
 }
 
+u32 CommandProcessorManager::GetBytesAfter(u32 address) const
+{
+  const u32 write_pointer = m_fifo.CPWritePointer.load(std::memory_order_relaxed);
+  return write_pointer - address + (write_pointer < address ? GetFifoSize(m_fifo) : 0);
+}
+
+u32 CommandProcessorManager::GetAddressBefore(u32 num_bytes) const
+{
+  const u32 write_pointer = m_fifo.CPWritePointer.load(std::memory_order_relaxed);
+  const u32 base = m_fifo.CPBase.load(std::memory_order_relaxed);
+  return write_pointer - num_bytes + (write_pointer - base < num_bytes ? GetFifoSize(m_fifo) : 0);
+}
+
+void CommandProcessorManager::SetKnownPosition(u32 position)
+{
+  // The GPU reads whole bursts.
+  position = Common::AlignUp(position, GPFifo::GATHER_PIPE_SIZE);
+  // It never goes back. The number of bytes starts at 0 again after a while.
+  if (!m_known_position || static_cast<s32>(position - *m_known_position) > 0)
+    m_known_position = position;
+}
+
+bool CommandProcessorManager::SetBreakpointEarly()
+{
+  if (m_interrupt_waiting.IsSet() || m_interrupt_set.IsSet())
+    return false;
+  // In this order: the video thread takes the second one back unless it knows of the first one.
+  m_is_breakpoint_early.store(true);
+  m_fifo.bFF_Breakpoint.store(1);
+  SetCPStatusFromCPU();
+  return true;
+}
+
 void CommandProcessorManager::SetCPStatusFromGPU()
 {
   // breakpoint
-  const bool breakpoint = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed);
-  if (m_fifo.bFF_BPEnable.load(std::memory_order_relaxed) != 0)
+  const bool breakpoint = m_fifo.bFF_Breakpoint.load();
+  if (m_is_breakpoint_early.load())
+  {
+    // The game knows that the GPU has stopped there, and that stays like this until the game lets
+    // the GPU go on.
+  }
+  else if (m_fifo.bFF_BPEnable.load(std::memory_order_acquire) != 0)
   {
     if (m_fifo.CPBreakpoint.load(std::memory_order_relaxed) ==
         m_fifo.CPReadPointer.load(std::memory_order_relaxed))
@@ -479,7 +541,9 @@ void CommandProcessorManager::SetCPStatusFromGPU()
       {
         DEBUG_LOG_FMT(COMMANDPROCESSOR, "Hit breakpoint at {}",
                       m_fifo.CPReadPointer.load(std::memory_order_relaxed));
-        m_fifo.bFF_Breakpoint.store(1, std::memory_order_relaxed);
+        m_system.GetFifo().OnBreakpoint();
+        // After the events of the tokens on the way here.
+        m_fifo.bFF_Breakpoint.store(1, std::memory_order_release);
       }
     }
     else
@@ -538,6 +602,14 @@ void CommandProcessorManager::SetCPStatusFromGPU()
   }
 }
 
+// Whether the GPU has stopped at the breakpoint, as far as the game knows. The video thread's flag
+// can still be for an older breakpoint.
+bool CommandProcessorManager::IsStoppedAtBreakpoint() const
+{
+  return IsBreakpointEarly() ||
+         (m_fifo.bFF_Breakpoint.load(std::memory_order_acquire) && Fifo::AtBreakpoint(m_system));
+}
+
 void CommandProcessorManager::SetCPStatusFromCPU()
 {
   // overflow & underflow check
@@ -548,8 +620,10 @@ void CommandProcessorManager::SetCPStatusFromCPU()
       (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark),
       std::memory_order_relaxed);
 
-  bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
-               m_fifo.bFF_BPInt.load(std::memory_order_relaxed);
+  // The video thread raises the interrupt for a breakpoint itself, or the game could get it before
+  // those for the tokens on the way there.
+  bool bpInt = m_fifo.bFF_BPInt.load(std::memory_order_relaxed) &&
+               (IsBreakpointEarly() || (m_interrupt_set.IsSet() && IsStoppedAtBreakpoint()));
   bool ovfInt = m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) &&
                 m_fifo.bFF_HiWatermarkInt.load(std::memory_order_relaxed);
   bool undfInt = m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed) &&
@@ -566,6 +640,7 @@ void CommandProcessorManager::SetCPStatusFromCPU()
       {
         m_interrupt_set.Set(interrupt);
         DEBUG_LOG_FMT(COMMANDPROCESSOR, "Interrupt set");
+        FrameTrace::Add(FrameTrace::Event::FifoInterrupt, interrupt);
         m_system.GetProcessorInterface().SetInterrupt(INT_CAUSE_CP, interrupt);
       }
     }
@@ -576,15 +651,47 @@ void CommandProcessorManager::SetCPStatusFromCPU()
   }
 }
 
+u32 CommandProcessorManager::GetBytesLeft() const
+{
+  // The start of a command that isn't complete still counts. But the game can use this part of the
+  // FIFO for something else already, and then it's less than what the video thread has to read.
+  const u32 distance = m_fifo.CPReadWriteDistance.load(std::memory_order_acquire);
+  return std::max(distance,
+                  GetBytesAfter(m_fifo.SafeCPReadPointer.load(std::memory_order_relaxed)));
+}
+
+// How many bytes the FIFO has left, for all that the game can know.
+u32 CommandProcessorManager::GetShownDistance()
+{
+  const u32 distance = GetBytesLeft();
+  if (m_known_position)
+  {
+    const u32 known_distance = m_bytes_sent - *m_known_position;
+    if (distance > known_distance)
+      return known_distance;
+    m_known_position.reset();
+  }
+  return distance;
+}
+
+u32 CommandProcessorManager::GetShownReadPointer()
+{
+  const u32 distance = GetShownDistance();
+  const u32 safe_pointer = m_fifo.SafeCPReadPointer.load(std::memory_order_relaxed);
+  return GetBytesAfter(safe_pointer) == distance ? safe_pointer : GetAddressBefore(distance);
+}
+
 void CommandProcessorManager::SetCpStatusRegister()
 {
   // Here always there is one fifo attached to the GPU
-  m_cp_status_reg.Breakpoint = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed);
-  m_cp_status_reg.ReadIdle = !m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) ||
-                             (m_fifo.CPReadPointer.load(std::memory_order_relaxed) ==
-                              m_fifo.CPWritePointer.load(std::memory_order_relaxed));
-  m_cp_status_reg.CommandIdle = !m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) ||
-                                Fifo::AtBreakpoint(m_system) ||
+  // The game gets to know of the tokens on the way there first.
+  m_cp_status_reg.Breakpoint =
+      IsStoppedAtBreakpoint() && !m_system.GetPixelEngine().IsEventRaised();
+  const bool is_empty = !m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) ||
+                        m_known_position == m_bytes_sent;
+  m_cp_status_reg.ReadIdle = is_empty || (m_fifo.CPReadPointer.load(std::memory_order_relaxed) ==
+                                          m_fifo.CPWritePointer.load(std::memory_order_relaxed));
+  m_cp_status_reg.CommandIdle = is_empty || Fifo::AtBreakpoint(m_system) || IsBreakpointEarly() ||
                                 !m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed);
   m_cp_status_reg.UnderflowLoWatermark = m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed);
   m_cp_status_reg.OverflowHiWatermark = m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed);
@@ -598,26 +705,67 @@ void CommandProcessorManager::SetCpStatusRegister()
                 m_cp_status_reg.UnderflowLoWatermark ? "ON" : "OFF");
 }
 
-void CommandProcessorManager::SetCpControlRegister()
+void CommandProcessorManager::StopReads()
 {
+  if (!m_is_stop_pending)
+    return;
+  m_is_stop_pending = false;
+
   // Just before disabling reads, give the GPU a chance to catch up.
-  const bool stops_reading =
-      m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable;
-  if (stops_reading)
-    m_system.GetFifo().SyncGPUForRegisterAccess();
-  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
-  if (stops_reading)
-  {
-    // The game may change the FIFO's registers now.
-    m_system.GetFifo().WaitUntilReadsStop();
-    // What the FIFO still has may never be read, and something else can be there next time.
-    m_system.GetPixelEngine().ForgetEarlyFinish();
-  }
+  m_system.GetFifo().SyncGPUForRegisterAccess(Fifo::RegisterAccess::Write);
+  m_fifo.bFF_GPReadEnable.store(0, std::memory_order_relaxed);
+  // The game may change the FIFO's registers now.
+  m_system.GetFifo().WaitUntilReadsStop();
+  // What the FIFO still has may never be read, and something else can be there next time.
+  m_system.GetPixelEngine().ForgetEarlyFinish();
+  m_known_position.reset();
+  m_is_breakpoint_early = false;
+  SetFifoFlags();
+}
+
+void CommandProcessorManager::SetFifoFlags()
+{
   m_fifo.bFF_BPInt.store(m_cp_ctrl_reg.BPInt, std::memory_order_relaxed);
-  m_fifo.bFF_BPEnable.store(m_cp_ctrl_reg.BPEnable, std::memory_order_relaxed);
+  // From now on, the video thread looks at the breakpoint's address.
+  m_fifo.bFF_BPEnable.store(m_cp_ctrl_reg.BPEnable, std::memory_order_release);
   m_fifo.bFF_HiWatermarkInt.store(m_cp_ctrl_reg.FifoOverflowIntEnable, std::memory_order_relaxed);
   m_fifo.bFF_LoWatermarkInt.store(m_cp_ctrl_reg.FifoUnderflowIntEnable, std::memory_order_relaxed);
   m_fifo.bFF_GPLinkEnable.store(m_cp_ctrl_reg.GPLinkEnable, std::memory_order_relaxed);
+  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
+}
+
+void CommandProcessorManager::SetCpControlRegister()
+{
+  const bool is_dual_core = IsOnThread(m_system) && !m_system.GetFifo().UseDeterministicGPUThread();
+  m_is_stop_pending =
+      m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable;
+  if (m_is_stop_pending)
+  {
+    // To set a breakpoint, a game switches this off for a moment. The video thread can be in the
+    // middle of some commands, and the game would have to wait for them. So the video thread only
+    // gets to know if anything else happens before the game switches it on again.
+    const bool can_be_for_breakpoint =
+        is_dual_core && !m_fifo.bFF_BPEnable.load(std::memory_order_relaxed) &&
+        m_cp_ctrl_reg.GPLinkEnable == m_fifo.bFF_GPLinkEnable.load(std::memory_order_relaxed) &&
+        m_cp_ctrl_reg.FifoOverflowIntEnable ==
+            m_fifo.bFF_HiWatermarkInt.load(std::memory_order_relaxed) &&
+        m_cp_ctrl_reg.FifoUnderflowIntEnable ==
+            m_fifo.bFF_LoWatermarkInt.load(std::memory_order_relaxed);
+    if (!can_be_for_breakpoint)
+      StopReads();
+  }
+  else
+  {
+    SetFifoFlags();
+    if (!m_cp_ctrl_reg.BPEnable)
+    {
+      m_is_breakpoint_early = false;
+      m_fifo.bFF_Breakpoint.store(0, std::memory_order_relaxed);
+    }
+    // The game is in the handler of this interrupt, and gets there again until it's off.
+    if (is_dual_core && m_interrupt_set.IsSet())
+      SetCPStatusFromCPU();
+  }
   FrameTrace::Add(FrameTrace::Event::FifoControl, m_cp_ctrl_reg.Hex,
                   m_fifo.CPBreakpoint.load(std::memory_order_relaxed));
 
@@ -641,6 +789,7 @@ void CommandProcessorManager::ResetFifo()
   // Link fifos, disable interrupts, disable reads.
   m_cp_ctrl_reg.Hex = 0x0010;
   SetCpControlRegister();
+  StopReads();
   m_perf_select = 0;
   m_unk_0a_reg = 0;
   m_fifo.CPLoWatermark = 0;

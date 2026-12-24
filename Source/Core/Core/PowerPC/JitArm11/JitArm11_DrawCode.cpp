@@ -14,6 +14,7 @@
 
 #include <algorithm>
 
+#include "Common/CTR/CpuProfile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
 #include "Core/PowerPC/DrawCode/Skipper.h"
@@ -26,6 +27,7 @@
 using namespace Arm11Gen;
 using namespace JitArm11Offsets;
 using DrawCode::CallKind;
+namespace CpuProfile = Common::CTR::CpuProfile;
 
 namespace
 {
@@ -270,6 +272,7 @@ void JitArm11::DoubtCallers(u32 return_address, u32 function)
 
 void JitArm11::UpdateSkipper()
 {
+  const CpuProfile::Scope learning(CpuProfile::Activity::Compile, LEARNING);
   // Whatever it does, all functions run until the end of the frame.
   if (!m_skipper.Update())
     return;

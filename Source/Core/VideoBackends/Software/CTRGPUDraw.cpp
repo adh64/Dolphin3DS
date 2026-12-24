@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -58,36 +59,54 @@ DepthEffect s_depth;
 const PixelProgram* s_program = nullptr;
 VertexNeeds s_needs;
 
-// The rows of VertexUniforms that change together. After these, each light is a group of its own.
+// Parts of VertexUniforms that change together, as bits.
+enum UniformGroups : u32
+{
+  UNIFORMS_TRANSFORM = 1u << 0,
+  UNIFORMS_COORDS = 1u << 1,    // with the divisors and the offsets
+  UNIFORMS_MATERIAL = 1u << 2,  // with the ambient light
+  UNIFORMS_VIEW = 1u << 3,      // with the normals' matrix
+  UNIFORMS_VECTORS = 1u << 4,
+  UNIFORMS_SELECTORS = 1u << 5,  // with the scales
+  // Each light is a group of its own.
+  UNIFORMS_FIRST_LIGHT = 1u << 6,
+};
+constexpr u32 NUM_GROUPS = 6 + MAX_SHADER_LIGHTS;
+constexpr u32 PLAIN_UNIFORMS = UNIFORMS_TRANSFORM | UNIFORMS_COORDS;
+constexpr u32 SHADE_UNIFORMS = PLAIN_UNIFORMS | UNIFORMS_MATERIAL;
+constexpr u32 SKIN_UNIFORMS = SHADE_UNIFORMS | UNIFORMS_SELECTORS;
+
+using UniformRow = float[4];
 struct UniformGroup
 {
-  u32 first;
+  u32 first;  // rows
   u32 count;
+  // The rows of the game's matrices that CTRGPUSkin.v.pica has in the same registers.
+  u64 matrix_rows;
 };
-using UniformRow = float[4];
-constexpr u32 NUM_GROUPS = 4 + MAX_SHADER_LIGHTS;
 constexpr std::array<UniformGroup, NUM_GROUPS> UNIFORM_GROUPS = [] {
   std::array<UniformGroup, NUM_GROUPS> groups{};
-  constexpr size_t STARTS[] = {
-      offsetof(VertexUniforms, transform), offsetof(VertexUniforms, coords),  // with the divisors
-      offsetof(VertexUniforms, material),  // with the ambient light
-      offsetof(VertexUniforms, view),      // with the normals' matrix
-      offsetof(VertexUniforms, lights),
+  const auto set = [&groups](u32 bit, size_t begin, size_t end) {
+    UniformGroup& group = groups[std::countr_zero(bit)];
+    group.first = u32(begin / sizeof(UniformRow));
+    group.count = u32((end - begin) / sizeof(UniformRow));
+    constexpr size_t VIEW = offsetof(VertexUniforms, view);
+    if (begin >= VIEW && begin < offsetof(VertexUniforms, selectors))
+      group.matrix_rows = ((u64(1) << group.count) - 1) << (begin - VIEW) / sizeof(UniformRow);
   };
-  for (u32 i = 0; i < NUM_GROUPS; ++i)
+  set(UNIFORMS_TRANSFORM, offsetof(VertexUniforms, transform), offsetof(VertexUniforms, coords));
+  set(UNIFORMS_COORDS, offsetof(VertexUniforms, coords), offsetof(VertexUniforms, material));
+  set(UNIFORMS_MATERIAL, offsetof(VertexUniforms, material), offsetof(VertexUniforms, view));
+  set(UNIFORMS_VIEW, offsetof(VertexUniforms, view), offsetof(VertexUniforms, lights));
+  set(UNIFORMS_VECTORS, offsetof(VertexUniforms, vectors), offsetof(VertexUniforms, selectors));
+  set(UNIFORMS_SELECTORS, offsetof(VertexUniforms, selectors), sizeof(VertexUniforms));
+  for (u32 i = 0; i < MAX_SHADER_LIGHTS; ++i)
   {
-    const u32 light = i < 4 ? 0 : i - 4;
-    const size_t start = i < 4 ? STARTS[i] : STARTS[4] + light * sizeof(VertexUniforms::Light);
-    const size_t end = i < 4 ? STARTS[i + 1] : start + sizeof(VertexUniforms::Light);
-    groups[i] = {u32(start / sizeof(UniformRow)), u32((end - start) / sizeof(UniformRow))};
+    const size_t begin = offsetof(VertexUniforms, lights) + i * sizeof(VertexUniforms::Light);
+    set(UNIFORMS_FIRST_LIGHT << i, begin, begin + sizeof(VertexUniforms::Light));
   }
   return groups;
 }();
-// Bits for the groups.
-constexpr u32 PLAIN_UNIFORMS = 0b0011;
-constexpr u32 SHADE_UNIFORMS = 0b0111;
-constexpr u32 LIT_UNIFORMS = 0b1111;
-constexpr u32 FIRST_LIGHT = 0b10000;
 
 // What the GPU has, or will have with the next draw.
 VertexUniforms s_uniforms;
@@ -96,6 +115,10 @@ u32 s_changed_uniforms = 0;  // since the last draw
 VertexShading s_shading;
 bool s_shading_known = false;
 bool s_shading_changed = false;
+// The same for the rows of the game's matrices.
+UniformRow s_matrix_rows[NUM_MATRIX_ROWS];
+u64 s_known_matrix_rows = 0;
+u64 s_changed_matrix_rows = 0;
 
 // The vertex shader does the lighting.
 bool s_gpu_shades = false;
@@ -183,6 +206,13 @@ void WriteDraw(const u16* indices, u32 count)
   writer.Write(GPUREG_PRIMITIVE_CONFIG, 0, 8);
 }
 
+int GetRegister(const UniformGroup& group)
+{
+  if (group.first == offsetof(VertexUniforms, selectors) / sizeof(UniformRow))
+    return SELECTORS_REGISTER;
+  return GetUniformsRegister() + int(group.first);
+}
+
 UniformRow* GetRows(VertexUniforms* uniforms, const UniformGroup& group)
 {
   return reinterpret_cast<UniformRow*>(uniforms) + group.first;
@@ -199,8 +229,15 @@ void WriteChangedUniforms()
   for (; s_changed_uniforms != 0; s_changed_uniforms &= s_changed_uniforms - 1)
   {
     const UniformGroup& group = UNIFORM_GROUPS[std::countr_zero(s_changed_uniforms)];
-    writer.WriteUniforms(GetUniformsRegister() + int(group.first), GetRows(s_uniforms, group),
-                         group.count);
+    writer.WriteUniforms(GetRegister(group), GetRows(s_uniforms, group), group.count);
+  }
+  while (s_changed_matrix_rows != 0)
+  {
+    // All that follow each other at once.
+    const u32 first = std::countr_zero(s_changed_matrix_rows);
+    const u32 count = std::countr_one(s_changed_matrix_rows >> first);
+    writer.WriteUniforms(MATRICES_REGISTER + int(first), &s_matrix_rows[first], count);
+    s_changed_matrix_rows &= s_changed_matrix_rows + (u64(1) << first);
   }
   if (!s_shading_changed)
     return;
@@ -240,14 +277,20 @@ void ApplyDepthEffect(float (&transform)[4][4])
 void SetUniforms(const VertexUniforms& next, const VertexShading& shading)
 {
   u32 needed = PLAIN_UNIFORMS;
-  if (s_gpu_shades)
+  if (s_layout.matrix_indices)
+  {
+    needed = SKIN_UNIFORMS;
+  }
+  else if (s_gpu_shades)
   {
     needed = SHADE_UNIFORMS;
     if (shading.switches & IS_LIT)
     {
       const u32 num_lights = shading.num_spot_lights + shading.num_specular_lights;
-      needed = LIT_UNIFORMS | FIRST_LIGHT * ((1u << num_lights) - 1);
+      needed |= UNIFORMS_VIEW | UNIFORMS_FIRST_LIGHT * ((1u << num_lights) - 1);
     }
+    if (shading.switches & (7 * NORMALIZES))
+      needed |= UNIFORMS_VECTORS;
   }
   u32 changed = needed & ~s_known_uniforms;
   for (u32 known = needed & s_known_uniforms; known != 0; known &= known - 1)
@@ -272,11 +315,56 @@ void SetUniforms(const VertexUniforms& next, const VertexShading& shading)
     const UniformGroup& group = UNIFORM_GROUPS[std::countr_zero(changed)];
     std::memcpy(GetRows(&s_uniforms, group), GetRows(next, group),
                 group.count * sizeof(UniformRow));
+    s_known_matrix_rows &= ~group.matrix_rows;
+    s_changed_matrix_rows &= ~group.matrix_rows;
   }
   if (shading_changed)
   {
     s_shading = shading;
     s_shading_known = s_shading_changed = true;
+  }
+}
+
+// Has the GPU take over rows of the game's matrices, for CTRGPUSkin.v.pica. `rows` has a bit for
+// each one that may be different from what the GPU has.
+void SetMatrixRows(const float* matrices, u64 rows)
+{
+  // Larger numbers could end in something that isn't finite in the shader, and that can make the
+  // GPU hang. Games leave all kinds of things in matrices that they don't use.
+  constexpr u32 LIMIT = std::bit_cast<u32>(0x1p30f) << 1;
+  u64 changed = 0;
+  for (rows |= ~s_known_matrix_rows; rows != 0; rows &= rows - 1)
+  {
+    const u32 row = std::countr_zero(rows);
+    std::array<u32, 4> next;
+    std::memcpy(next.data(), &matrices[row * 4], sizeof(next));
+    for (u32& bits : next)
+    {
+      if ((bits << 1) >= LIMIT)
+        bits = 0;
+    }
+    if ((s_known_matrix_rows >> row & 1) != 0 &&
+        std::memcmp(s_matrix_rows[row], next.data(), sizeof(next)) == 0)
+    {
+      continue;
+    }
+    if (changed == 0)
+      FlushPendingDraws();
+    std::memcpy(s_matrix_rows[row], next.data(), sizeof(next));
+    changed |= u64(1) << row;
+  }
+  if (changed == 0)
+    return;
+
+  s_known_matrix_rows |= changed;
+  s_changed_matrix_rows |= changed;
+  // What the other shaders had there is gone.
+  for (u32 i = 0; i < NUM_GROUPS; ++i)
+  {
+    if ((UNIFORM_GROUPS[i].matrix_rows & changed) == 0)
+      continue;
+    s_known_uniforms &= ~(1u << i);
+    s_changed_uniforms &= ~(1u << i);
   }
 }
 
@@ -368,6 +456,8 @@ bool UpdateState(Primitive primitive, bool can_make_room = true)
     ApplyDepthEffect(uniforms.transform);
     SetUniforms(uniforms, s_converter.GetShading());
   }
+  if (s_layout.matrix_indices)
+    SetMatrixRows(xfmem.posMatrices, std::exchange(DirectDraw::s_changed_matrix_rows, 0));
   s_dirty = 0;
   return true;
 }
@@ -408,7 +498,7 @@ u32 Draw(Primitive primitive, u32 count, const u8* src)
       g_draw_memory.index_pos + max_indices > g_draw_memory.index_size)
   {
     // Let the GPU draw what there is, and start over.
-    SyncGpu();
+    MakeRoomForVertices();
     if (!PrepareDraw(primitive) ||
         g_draw_memory.vertex_pos + max_vertices * s_stride > g_draw_memory.vertex_size ||
         g_draw_memory.index_pos + max_indices > g_draw_memory.index_size)
@@ -482,19 +572,20 @@ void DrawCommand(const TVtxDesc& desc, const VAT& vat, const u8* command)
   const u32 num_vertices = Draw(DirectDraw::GetPrimitive(command), count, src);
   if (!g_is_reporting || !s_program) [[likely]]
     return;
-  std::vector<u32> colors(num_vertices != 0 ? count : 0);
-  s_converter.GetColors(src, u32(colors.size()), colors.data());
-  ReportDraw(
-      {.desc = desc,
-       .vat = vat,
-       .program = *s_program,
-       .depth = s_depth,
-       .num_vertices = num_vertices,
-       .vertices = g_draw_memory.vertices + g_draw_memory.vertex_pos - num_vertices * s_stride,
-       .layout = s_layout,
-       .transform = s_uniforms.transform,
-       .shading = s_converter.GetShading(),
-       .colors = colors});
+  const u32 num_described = num_vertices != 0 ? count : 0;
+  std::vector<u32> colors(num_described);
+  s_converter.GetColors(src, num_described, colors.data());
+  const auto positions = std::make_unique<float[][4]>(num_described);
+  s_converter.GetClipPositions(src, num_described, positions.get());
+  ReportDraw({.desc = desc,
+              .vat = vat,
+              .program = *s_program,
+              .depth = s_depth,
+              .num_vertices = num_vertices,
+              .layout = s_layout,
+              .shading = s_converter.GetShading(),
+              .colors = colors,
+              .positions = std::span(positions.get(), num_described)});
 }
 
 // The end of the memory that has the game's arrays: all of emulated RAM is in one block.
@@ -528,14 +619,19 @@ struct TestShape
   void (*set_up)(VertexUniforms* uniforms, VertexShading* shading) = nullptr;
   float normal_z = 1;
 };
+// Models that bend have a matrix for each corner of the shape.
+constexpr u8 CORNER_MATRICES[4] = {0, 3, 27, 57};
+constexpr u8 NORMAL_MATRIX = 30;
+constexpr u8 OTHER_NORMAL_MATRIX = 48;
+constexpr u8 WRONG_MATRIX = 12;
 
 constexpr u32 TEST_CLEAR_COLOR = 0x203040;
-constexpr VertexLayout SHORT_LAYOUT{PositionType::Short, true};
-constexpr VertexLayout FLOAT_LAYOUT{PositionType::Float, true};
+constexpr VertexLayout SHORT_LAYOUT{.position = PositionType::Short, .color = true};
+constexpr VertexLayout FLOAT_LAYOUT{.position = PositionType::Float, .color = true};
 constexpr VertexLayout SHORT_COORDS{
-    PositionType::Short, true, NormalType::None, {CoordType::Short}};
+    .position = PositionType::Short, .color = true, .coords = {CoordType::Short}};
 constexpr VertexLayout FLOAT_COORDS{
-    PositionType::Float, true, NormalType::None, {CoordType::Float, CoordType::Short}};
+    .position = PositionType::Float, .color = true, .coords = {CoordType::Float, CoordType::Short}};
 
 // For both vertex shaders.
 constexpr TestShape PLAIN_SHAPES[] = {
@@ -697,15 +793,44 @@ void SetTestLights(VertexUniforms* uniforms, VertexShading* shading,
     uniforms->view[i][i] = uniforms->normals[i][i] = 1.0f;
 }
 
-constexpr VertexLayout NO_COLOR{PositionType::Short};
-constexpr VertexLayout BYTE_NORMALS{PositionType::Short, true, NormalType::Byte};
-constexpr VertexLayout SHORT_NORMALS{PositionType::Float, false, NormalType::Short};
-constexpr VertexLayout FLOAT_NORMALS{
-    PositionType::Short, true, NormalType::Float, {CoordType::Short}};
-constexpr VertexLayout THIRD_COORDS{PositionType::Float,
-                                    true,
-                                    NormalType::Byte,
-                                    {CoordType::None, CoordType::Float, CoordType::Short}};
+constexpr VertexLayout NO_COLOR{.position = PositionType::Short};
+constexpr VertexLayout BYTE_NORMALS{
+    .position = PositionType::Short, .color = true, .normal = NormalType::Byte};
+constexpr VertexLayout SHORT_NORMALS{.position = PositionType::Float, .normal = NormalType::Short};
+constexpr VertexLayout FLOAT_NORMALS{.position = PositionType::Short,
+                                     .color = true,
+                                     .normal = NormalType::Float,
+                                     .coords = {CoordType::Short}};
+constexpr VertexLayout THIRD_COORDS{
+    .position = PositionType::Float,
+    .color = true,
+    .normal = NormalType::Byte,
+    .coords = {CoordType::None, CoordType::Float, CoordType::Short}};
+constexpr VertexLayout BYTE_COORDS{
+    .position = PositionType::Short, .color = true, .coords = {CoordType::Bytes}};
+
+// What makes u and v out of a vertex' four numbers, and what is added to them. The numbers below
+// are such that a shape gets another colour if one of them is missing or in another one's place.
+void SetTestCoords(VertexUniforms* uniforms, int unit, const std::array<float, 4>& u,
+                   const std::array<float, 4>& v, const std::array<float, 2>& offsets)
+{
+  std::ranges::copy(u, uniforms->coords[unit][0]);
+  std::ranges::copy(v, uniforms->coords[unit][1]);
+  std::ranges::copy(offsets, uniforms->offsets[unit]);
+}
+
+// For those that DrawTestShape() writes as bytes.
+void SetTestByteCoords(VertexUniforms* uniforms)
+{
+  SetTestCoords(uniforms, 0, {-2.3f / 128, -2.3f / 128, 0, 0}, {0, 0, 1.0f / 128, 1.0f / 128},
+                {0.7f, 1.2f});
+}
+
+// For (30.15, 0, 40.2), after it has been made (0.6, 0, 0.8).
+void SetTestNormalizedCoords(VertexUniforms* uniforms, int unit)
+{
+  SetTestCoords(uniforms, unit, {1, 0, 0, 0}, {0, 0, 0.25f, 0}, {0.2f, 0.5f});
+}
 
 // For CTRGPUShade.v.pica.
 constexpr TestShape SHADE_SHAPES[] = {
@@ -892,9 +1017,127 @@ constexpr TestShape SHADE_SHAPES[] = {
          uniforms->coords[2][row][row] *= 1.5f;
        uniforms->divisors[2][3] = 1.5f;
      }},
+    {"normalized vector",
+     12,
+     THIRD_COORDS,
+     GPU_TEXTURE1,
+     GPU_CULL_NONE,
+     0.5f,
+     1.0f,
+     {255, 255, 255, 255},
+     0x4080C0,
+     [](VertexUniforms* uniforms, VertexShading* shading) {
+       shading->switches = (USES_NORMAL | NORMALIZES) << 1;
+       uniforms->vectors[1][0][2] = 0.402f;
+       uniforms->vectors[1][2][3] = 40.2f;
+       SetTestNormalizedCoords(uniforms, 1);
+     }},
+    {"coordinates in bytes",
+     13,
+     BYTE_COORDS,
+     GPU_TEXTURE0,
+     GPU_CULL_NONE,
+     0.5f,
+     1.0f,
+     {255, 255, 255, 255},
+     0x4080C0,
+     [](VertexUniforms* uniforms, VertexShading*) { SetTestByteCoords(uniforms); }},
 };
 
-void DrawTestShape(const TestShape& shape)
+// For CTRGPUSkin.v.pica.
+constexpr TestShape SKIN_SHAPES[] = {
+    {"own matrices",
+     0,
+     {.position = PositionType::Short, .matrix_indices = true, .color = true},
+     GPU_PRIMARY_COLOR,
+     GPU_CULL_NONE,
+     0.5f,
+     1.0f,
+     {200, 100, 50, 255},
+     0xC86432},
+    {"own matrices for float positions",
+     1,
+     {.position = PositionType::Float, .matrix_indices = true},
+     GPU_PRIMARY_COLOR,
+     GPU_CULL_NONE,
+     0.5f,
+     1.0f,
+     {},
+     0x643219,
+     [](VertexUniforms* uniforms, VertexShading*) {
+       constexpr float COLOR[4] = {100 / 255.0f, 50 / 255.0f, 25 / 255.0f, 1.0f};
+       std::ranges::copy(COLOR, uniforms->material[1]);
+     }},
+    {"coordinates in bytes with own matrices",
+     2,
+     {.position = PositionType::Short, .matrix_indices = true, .coords = {CoordType::Bytes}},
+     GPU_TEXTURE0,
+     GPU_CULL_NONE,
+     0.5f,
+     1.0f,
+     {},
+     0x4080C0,
+     [](VertexUniforms* uniforms, VertexShading*) { SetTestByteCoords(uniforms); }},
+    // The third of the vertex' four indices is for its normal.
+    {"normal with an own matrix",
+     3,
+     {.position = PositionType::Short, .matrix_indices = true, .normal = NormalType::Short},
+     GPU_TEXTURE1,
+     GPU_CULL_NONE,
+     0.5f,
+     1.0f,
+     {},
+     0x4080C0,
+     [](VertexUniforms* uniforms, VertexShading* shading) {
+       shading->switches = USES_NORMAL << 1;
+       uniforms->selectors[1][2] = 1.0f;
+       uniforms->selectors[1][3] = 0.0f;
+       SetTestCoords(uniforms, 1, {-1, 0, 0.5f, 0}, {0.5f, -1, 0.5f, 0}, {0.2f, 0.75f});
+     }},
+    // Here, it's the same matrix for all of them.
+    {"normalized normal",
+     4,
+     {.position = PositionType::Float,
+      .matrix_indices = true,
+      .color = true,
+      .normal = NormalType::Byte,
+      .coords = {CoordType::None, CoordType::Short}},
+     GPU_TEXTURE2,
+     GPU_CULL_NONE,
+     0.5f,
+     1.0f,
+     {255, 255, 255, 255},
+     0x4080C0,
+     [](VertexUniforms* uniforms, VertexShading* shading) {
+       shading->switches = (USES_NORMAL | NORMALIZES) << 2;
+       uniforms->selectors[2][3] = OTHER_NORMAL_MATRIX;
+       SetTestNormalizedCoords(uniforms, 2);
+     }},
+};
+
+// What SKIN_SHAPES have in the place of the game's matrices.
+std::array<float, NUM_MATRIX_ROWS * 4> MakeTestMatrices()
+{
+  std::array<float, NUM_MATRIX_ROWS * 4> matrices{};
+  const auto set = [&matrices](u32 matrix, const std::array<float, 12>& rows) {
+    std::ranges::copy(rows, matrices.begin() + matrix * 4);
+  };
+  // DrawTestShape() has all four corners at (40, 40) and has the shader multiply that by a quarter.
+  // z becomes 1.
+  set(CORNER_MATRICES[0], {1, 0, 0, -10, 0, 1, 0, -10, 0, 0, 1, 1});
+  set(CORNER_MATRICES[1], {1, 0, 0, 0, 0, 1, 0, -10, 0, 0, 1, 1});
+  set(CORNER_MATRICES[2], {0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1});
+  set(CORNER_MATRICES[3], {0, 1, 0, -10, 1, 0, 0, 0, 0, 0, 1, 1});
+  // The normal is (0, 0, 75). This makes (0.1, 0.4, 1) of it,
+  set(NORMAL_MATRIX, {0, 0, 0.004f, -0.2f, 0, 0, 0.008f, -0.2f, 0, 0, 0.004f, 0.7f});
+  // this (30.15, 0, 40.2),
+  set(OTHER_NORMAL_MATRIX, {0, 0, 0.402f, 0, 0, 0, 0, 0, 0, 0, 0, 40.2f});
+  // and this something with which no shape gets the right colour.
+  set(WRONG_MATRIX, {0, 0, 0, 0.1f, 0, 0, 0, 0.1f, 0, 0, 0, 1});
+  return matrices;
+}
+
+void DrawTestShape(const TestShape& shape, const float* matrices)
 {
   FragmentOps ops;
   ops.depth_test = true;
@@ -920,10 +1163,21 @@ void DrawTestShape(const TestShape& shape)
   for (auto& matrix : uniforms.coords)
     matrix[0][0] = matrix[1][1] = 1.0f / 64;
   std::ranges::fill(uniforms.material[0], 1.0f / 255);
+  if (shape.layout.matrix_indices)
+  {
+    // The place of the cell comes from the matrices' z.
+    std::swap(m[0][2], m[0][3]);
+    for (auto& selector : uniforms.selectors)
+      selector[3] = WRONG_MATRIX;
+    uniforms.scales[0] = 0.25f;
+    uniforms.scales[1] = 1.0f;
+  }
   VertexShading shading;
   if (shape.set_up)
     shape.set_up(&uniforms, &shading);
   SetUniforms(uniforms, shading);
+  if (shape.layout.matrix_indices)
+    SetMatrixRows(matrices, 0);
   FlushPendingDraws();
 
   constexpr int CORNERS[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
@@ -933,12 +1187,18 @@ void DrawTestShape(const TestShape& shape)
     out += sizeof(values);
   };
   const int normal = int(75 * shape.normal_z);
-  for (const auto& corner : CORNERS)
+  for (u32 i = 0; i < 4; ++i)
   {
+    const auto& corner = CORNERS[i];
+    const bool matrix_indices = shape.layout.matrix_indices;
+    const int x = matrix_indices ? 40 : corner[0] * 10;
+    const int y = matrix_indices ? 40 : corner[1] * 10;
     if (shape.layout.position == PositionType::Short)
-      write(std::array<s16, 4>{s16(corner[0] * 10), s16(corner[1] * 10), 0, 1});
+      write(std::array<s16, 4>{s16(x), s16(y), 0, 1});
     else
-      write(std::array<float, 3>{corner[0] * 10.0f, corner[1] * 10.0f, 0.0f});
+      write(std::array<float, 3>{float(x), float(y), 0.0f});
+    if (matrix_indices)
+      write(std::array<u8, 4>{CORNER_MATRICES[i], WRONG_MATRIX, NORMAL_MATRIX, 1});
     if (shape.layout.color)
       write(shape.color);
     if (shape.layout.normal == NormalType::Byte)
@@ -952,6 +1212,8 @@ void DrawTestShape(const TestShape& shape)
       const int u = 40 + corner[0] * 20, v = 40 + corner[1] * 20;
       if (coord == CoordType::Short)
         write(std::array<s16, 2>{s16(u), s16(v)});
+      else if (coord == CoordType::Bytes)
+        write(std::array<u8, 4>{u8(u - 20), 20, u8(v - 20), 20});
       else if (coord == CoordType::Float)
         write(std::array<float, 2>{float(u), float(v)});
     }
@@ -981,8 +1243,9 @@ bool AreShapesRight(const C3D_Tex& texture, std::span<const TestShape> shapes)
   constexpr float BOTTOM = 1.0f - CELL_SIZE * 2.0f / TARGET_SIZE;
   // Farther than anything else.
   DrawQuad(-1.0f, 1.0f, right, BOTTOM, 0.0f, 0, 0, 0, 0);
+  const auto matrices = MakeTestMatrices();
   for (const TestShape& shape : shapes)
-    DrawTestShape(shape);
+    DrawTestShape(shape, matrices.data());
   SyncGpu();
 
   bool ok = true;
@@ -1025,10 +1288,18 @@ bool RunTest(DrawProgram program)
   FlushMemory(texture.data, texture.size);
 
   SetDrawProgram(program);
-  s_gpu_shades = program == DrawProgram::Shade;
-  bool ok = AreShapesRight(texture, PLAIN_SHAPES);
-  if (program == DrawProgram::Shade)
-    ok &= AreShapesRight(texture, SHADE_SHAPES);
+  s_gpu_shades = program != DrawProgram::Plain;
+  bool ok = true;
+  if (program == DrawProgram::Skin)
+  {
+    ok &= AreShapesRight(texture, SKIN_SHAPES);
+  }
+  else
+  {
+    ok &= AreShapesRight(texture, PLAIN_SHAPES);
+    if (program == DrawProgram::Shade)
+      ok &= AreShapesRight(texture, SHADE_SHAPES);
+  }
   RetireTexture(texture);
   ForgetTextures();
   ForgetDrawState();
@@ -1038,8 +1309,9 @@ bool RunTest(DrawProgram program)
 // This file is there while a test runs. If the GPU hangs, so does the program, and it stays.
 std::string GetTestFile(DrawProgram program)
 {
-  return File::GetUserPath(D_CONFIG_IDX) +
-         (program == DrawProgram::Shade ? "Dolphin3DS.gpu-lights" : "Dolphin3DS.gpu-test");
+  static constexpr const char* NAMES[] = {"Dolphin3DS.gpu-test", "Dolphin3DS.gpu-lights",
+                                          "Dolphin3DS.gpu-models"};
+  return File::GetUserPath(D_CONFIG_IDX) + NAMES[int(program)];
 }
 
 bool TestProgram(DrawProgram program, std::string_view purpose)
@@ -1066,17 +1338,23 @@ bool TestDraws()
 {
   if (!TestProgram(DrawProgram::Plain, "vertices"))
     return false;
-  const bool shades = TestProgram(DrawProgram::Shade, "lights");
-  SetDrawProgram(shades ? DrawProgram::Shade : DrawProgram::Plain);
-  s_gpu_shades = shades;
-  s_converter.SetShaderCanShade(shades);
+  DrawProgram program = DrawProgram::Plain;
+  if (TestProgram(DrawProgram::Shade, "lights"))
+  {
+    program =
+        TestProgram(DrawProgram::Skin, "models that bend") ? DrawProgram::Skin : DrawProgram::Shade;
+  }
+  SetDrawProgram(program);
+  s_gpu_shades = program != DrawProgram::Plain;
+  s_converter.SetShaderCanShade(s_gpu_shades);
+  s_converter.SetShaderCanSkin(program == DrawProgram::Skin);
   s_converter.SetMemoryEnd(GetMemoryEnd());
   return true;
 }
 
 void AllowGpuVertexTest()
 {
-  for (const DrawProgram program : {DrawProgram::Plain, DrawProgram::Shade})
+  for (const DrawProgram program : {DrawProgram::Plain, DrawProgram::Shade, DrawProgram::Skin})
     File::Delete(GetTestFile(program), File::IfAbsentBehavior::NoConsoleWarning);
 }
 
@@ -1117,7 +1395,7 @@ void FlushPendingDraws()
   const u32 count = std::exchange(s_num_indices, 0);
   if (count == 0)
     return;
-  if (s_changed_uniforms != 0 || s_shading_changed)
+  if (s_changed_uniforms != 0 || s_changed_matrix_rows != 0 || s_shading_changed)
     WriteChangedUniforms();
   const u16* const indices = g_draw_memory.indices + s_first_index;
   if (g_context_changed)
@@ -1136,6 +1414,7 @@ void ForgetDrawState()
   s_area_dirty = true;
   s_base_known = false;
   s_known_uniforms = 0;
+  s_known_matrix_rows = 0;
   s_shading_known = false;
 }
 

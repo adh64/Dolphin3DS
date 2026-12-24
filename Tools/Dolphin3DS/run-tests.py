@@ -165,7 +165,11 @@ def tests(programs, guests, elf, scale, seed):
     yield "gpu-room", [program("gpu", "room", count(25), s) for s in seeds]
     yield "gpu-compare", [program("gpu", "compare", count(50), s) for s in seeds]
     yield "gpu-numbers", [program("gpu", "numbers", count(500), seeds[0])]
-    yield "gpu-textures", [program("gpu", "textures", count(5000), seeds[0])]
+    yield "gpu-textures", [
+        program("gpu", "textures", count(5000), seeds[0]),
+        program("gpu", "changes", count(150), seeds[0]),
+        program("gpu", "atlas", count(150), seeds[0]),
+    ]
     yield "gpu-depth", [program("gpu", "depth", count(5000), seeds[0])]
     yield "copies", [
         program("copies", count(5000), check=lambda text: "\n0 formats differ" in text)

@@ -134,7 +134,10 @@ void FifoManager::FlushGpu(FrameSkip::CpuWait)
   ++g_flushes;
   ConsumeAll();
 }
-void FifoManager::SyncGPUForRegisterAccess()
+void FifoManager::SyncGPUForRegisterAccess(RegisterAccess)
+{
+}
+void FifoManager::OnBreakpoint()
 {
 }
 void FifoManager::WaitUntilReadsStop()

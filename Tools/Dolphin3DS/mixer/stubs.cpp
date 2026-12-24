@@ -29,6 +29,7 @@
 #include "Common/CTR/Cores.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/DSPEmulator.h"
 #include "Core/DolphinAnalytics.h"
 #include "Core/System.h"
 #include "test.h"
@@ -174,6 +175,8 @@ static std::vector<std::unique_ptr<std::string>> s_names;
 static s64 s_now = 0;
 static u64 s_order = 0;
 static CoreTiming::EventType s_interrupt_event;
+static CoreTiming::EventType s_dsp_event;
+static DSPEmulator* s_updated_dsp = nullptr;
 
 s64 Now()
 {
@@ -191,6 +194,22 @@ void ResetTime()
   s_now = 0;
   s_order = 0;
   s_interrupt_event.callback = [](Core::System&, u64, s64) { ++g_interrupts; };
+  s_updated_dsp = nullptr;
+  s_dsp_event.callback = [](Core::System&, u64, s64) {
+    s_updated_dsp->DSP_Update(0);
+    s_queue.push_back({s_now + s_updated_dsp->DSP_UpdateRate(), s_order++, &s_dsp_event, 0});
+  };
+}
+static void ScheduleDSP(s64 time)
+{
+  std::erase_if(s_queue, [](const QueuedEvent& e) { return e.type == &s_dsp_event; });
+  if (s_updated_dsp)
+    s_queue.push_back({time, s_order++, &s_dsp_event, 0});
+}
+void SetUpdatedDSP(DSPEmulator* dsp)
+{
+  s_updated_dsp = dsp;
+  ScheduleDSP(s_now);
 }
 void Advance(s64 ticks)
 {
@@ -231,6 +250,10 @@ void CoreTimingManager::RemoveEvent(EventType* type)
 void CoreTimingManager::ForceExceptionCheck(s64)
 {
 }
+u64 CoreTimingManager::GetTicks() const
+{
+  return s_now;
+}
 }  // namespace CoreTiming
 void DSP::DSPManager::GenerateDSPInterruptFromDSPEmu(DSPInterruptType, int cycles)
 {
@@ -246,6 +269,10 @@ u32 SystemTimersManager::GetTicksPerSecond() const
 u64 SystemTimersManager::GetFakeTimeBase() const
 {
   return s_now / 12;
+}
+void SystemTimersManager::RescheduleDSP(u64 ticks)
+{
+  ScheduleDSP(ticks);
 }
 }  // namespace SystemTimers
 
@@ -311,7 +338,6 @@ u64 GetSize(const std::string& path)
 }  // namespace File
 
 #include "Core/DSP/DSPCodeUtil.h"
-#include "Core/DSPEmulator.h"
 DSPEmulator::~DSPEmulator() = default;
 namespace DSP
 {

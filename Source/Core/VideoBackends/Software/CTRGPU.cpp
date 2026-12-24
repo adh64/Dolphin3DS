@@ -25,7 +25,7 @@ namespace SW::CTRGPU
 {
 namespace
 {
-// Three vertex shaders: CTRGPU.v.pica takes vertices that are already in clip space, the others the
+// Four vertex shaders: CTRGPU.v.pica takes vertices that are already in clip space, the others the
 // game's (see DrawProgram). Assembled together with picasso, so that they share the GPU's program
 // memory, and uniforms with the same name have the same place.
 alignas(4) u8 s_shader_bin[] = {
@@ -36,11 +36,15 @@ enum ProgramIndex : u32
   PROGRAM_SIMPLE,
   PROGRAM_PLAIN,
   PROGRAM_SHADE,
+  PROGRAM_SKIN,
   NUM_PROGRAMS,
 };
 
-constexpr size_t CMDBUF_SIZE = 0x80000;
+// citro3d makes two command lists of this. A model that bends can take 300 words for a few
+// triangles.
+constexpr size_t CMDBUF_SIZE = 0x100000;
 constexpr u32 VERTEX_BYTES = 0x180000;
+constexpr u32 MAX_VERTEX_BYTES = 0x380000;
 constexpr u32 INDEX_COUNT = 0x40000;
 
 constexpr u32 DISPLAY_TRANSFER_FLAGS =
@@ -71,6 +75,7 @@ enum Attribute
   ATTRIBUTE_COLOR,
   ATTRIBUTE_COORD0,
   ATTRIBUTE_NORMAL = ATTRIBUTE_COORD0 + NUM_UNITS,
+  ATTRIBUTE_MATRIX_INDICES,  // only for PROGRAM_SKIN
   NUM_ATTRIBUTES,
 };
 
@@ -85,6 +90,7 @@ DVLB_s* s_dvlb = nullptr;
 std::array<shaderProgram_s, NUM_PROGRAMS> s_programs{};
 u32 s_num_programs = 0;  // that have been set up
 DrawProgram s_draw_program = DrawProgram::Plain;
+ProgramIndex s_bound_program = PROGRAM_SIMPLE;  // for the game's vertices
 int s_projection_register = -1;
 int s_uniforms_register = -1;
 C3D_Mtx s_identity, s_screen_projection;
@@ -181,19 +187,47 @@ bool InitPrograms()
   s_projection_register = find(PROGRAM_SIMPLE, "projection");
   s_uniforms_register = find(PROGRAM_SHADE, "transform");
   // The shaders have to agree with VertexUniforms.
+  const auto get_register = [&](size_t offset) {
+    return s_uniforms_register + int(offset / sizeof(float[4]));
+  };
   const auto is_at = [&](ProgramIndex program, const char* name, size_t offset) {
-    return find(program, name) == s_uniforms_register + int(offset / sizeof(float[4]));
+    return find(program, name) == get_register(offset);
   };
   return s_projection_register >= 0 && s_uniforms_register >= 0 &&
          is_at(PROGRAM_PLAIN, "transform", offsetof(VertexUniforms, transform)) &&
          is_at(PROGRAM_PLAIN, "coords", offsetof(VertexUniforms, coords)) &&
          is_at(PROGRAM_SHADE, "coords", offsetof(VertexUniforms, coords)) &&
          is_at(PROGRAM_SHADE, "divisors", offsetof(VertexUniforms, divisors)) &&
+         is_at(PROGRAM_SHADE, "offsets", offsetof(VertexUniforms, offsets)) &&
          is_at(PROGRAM_SHADE, "material", offsetof(VertexUniforms, material)) &&
          is_at(PROGRAM_SHADE, "ambient", offsetof(VertexUniforms, ambient)) &&
          is_at(PROGRAM_SHADE, "view", offsetof(VertexUniforms, view)) &&
          is_at(PROGRAM_SHADE, "normals", offsetof(VertexUniforms, normals)) &&
-         is_at(PROGRAM_SHADE, "lights", offsetof(VertexUniforms, lights));
+         is_at(PROGRAM_SHADE, "lights", offsetof(VertexUniforms, lights)) &&
+         is_at(PROGRAM_SHADE, "vectors", offsetof(VertexUniforms, vectors)) &&
+         is_at(PROGRAM_SKIN, "transform", offsetof(VertexUniforms, transform)) &&
+         is_at(PROGRAM_SKIN, "coords", offsetof(VertexUniforms, coords)) &&
+         is_at(PROGRAM_SKIN, "divisors", offsetof(VertexUniforms, divisors)) &&
+         is_at(PROGRAM_SKIN, "offsets", offsetof(VertexUniforms, offsets)) &&
+         is_at(PROGRAM_SKIN, "material", offsetof(VertexUniforms, material)) &&
+         get_register(offsetof(VertexUniforms, view)) == MATRICES_REGISTER;
+}
+
+bool AllocateDrawMemory(u32 vertex_size)
+{
+  u8* const memory = static_cast<u8*>(linearAlloc(vertex_size + INDEX_COUNT * sizeof(u16)));
+  if (!memory)
+    return false;
+  if (g_draw_memory.vertices)
+    linearFree(g_draw_memory.vertices);
+  g_draw_memory = DrawMemory{
+      .vertices = memory,
+      .vertex_size = vertex_size,
+      .indices = reinterpret_cast<u16*>(memory + vertex_size),
+      .index_size = INDEX_COUNT,
+      .base_paddr = osConvertVirtToPhys(memory),
+  };
+  return true;
 }
 
 bool Init()
@@ -239,19 +273,11 @@ bool Init()
   s_depth_texture.data = s_efb_target->frameBuf.depthBuf;
   C3D_TexSetFilter(&s_depth_texture, GPU_NEAREST, GPU_NEAREST);
 
-  u8* const memory = static_cast<u8*>(linearAlloc(VERTEX_BYTES + INDEX_COUNT * sizeof(u16)));
-  if (!memory)
+  if (!AllocateDrawMemory(VERTEX_BYTES))
   {
     LogInit("vertex memory");
     return false;
   }
-  g_draw_memory = DrawMemory{
-      .vertices = memory,
-      .vertex_size = VERTEX_BYTES,
-      .indices = reinterpret_cast<u16*>(memory + VERTEX_BYTES),
-      .index_size = INDEX_COUNT,
-      .base_paddr = osConvertVirtToPhys(memory),
-  };
 
   if (!C3D_TexInit(&s_white, 8, 8, GPU_RGBA8))
   {
@@ -444,6 +470,23 @@ void SyncGpu()
   EnsureFrame();
 }
 
+void MakeRoomForVertices()
+{
+  SyncGpu();
+  if (s_is_dead)
+    return;
+  // Textures need some of what is left, too.
+  constexpr u32 STEP = 0x80000;
+  constexpr u32 MIN_LEFT = 0x400000;
+  const u32 size = g_draw_memory.vertex_size + STEP;
+  if (size > MAX_VERTEX_BYTES || linearSpaceFree() < size + INDEX_COUNT * sizeof(u16) + MIN_LEFT ||
+      !AllocateDrawMemory(size))
+  {
+    return;
+  }
+  NOTICE_LOG_FMT(VIDEO, "A picture has more vertices than usual: {} KiB for them now", size >> 10);
+}
+
 u32 GetSyncCount()
 {
   return s_sync;
@@ -536,11 +579,14 @@ void DrawQuad(float x0, float y0, float x1, float y1, float z, float u0, float v
 void UseDrawPipeline(const VertexLayout& layout, u32 offset)
 {
   BeforeChange();
-  if (s_pipeline != Pipeline::Draw)
+  const ProgramIndex program = layout.matrix_indices                ? PROGRAM_SKIN :
+                               s_draw_program == DrawProgram::Plain ? PROGRAM_PLAIN :
+                                                                      PROGRAM_SHADE;
+  if (s_pipeline != Pipeline::Draw || program != s_bound_program)
   {
     s_pipeline = Pipeline::Draw;
-    C3D_BindProgram(
-        &s_programs[s_draw_program == DrawProgram::Shade ? PROGRAM_SHADE : PROGRAM_PLAIN]);
+    s_bound_program = program;
+    C3D_BindProgram(&s_programs[program]);
   }
 
   // The attributes that a vertex has, in the order in which it has them, as one hexadecimal digit
@@ -552,6 +598,8 @@ void UseDrawPipeline(const VertexLayout& layout, u32 offset)
     ++num_attributes;
   };
   add_to_vertex(ATTRIBUTE_POSITION);
+  if (layout.matrix_indices)
+    add_to_vertex(ATTRIBUTE_MATRIX_INDICES);
   if (layout.color)
     add_to_vertex(ATTRIBUTE_COLOR);
   if (layout.normal != NormalType::None)
@@ -585,6 +633,8 @@ void UseDrawPipeline(const VertexLayout& layout, u32 offset)
       add_fixed(attribute);
     else if (layout.coords[unit] == CoordType::Short)
       AttrInfo_AddLoader(attributes, attribute, GPU_SHORT, 2);
+    else if (layout.coords[unit] == CoordType::Bytes)
+      AttrInfo_AddLoader(attributes, attribute, GPU_UNSIGNED_BYTE, 4);
     else
       AttrInfo_AddLoader(attributes, attribute, GPU_FLOAT, 2);
   }
@@ -603,6 +653,8 @@ void UseDrawPipeline(const VertexLayout& layout, u32 offset)
     AttrInfo_AddLoader(attributes, ATTRIBUTE_NORMAL, GPU_FLOAT, 3);
     break;
   }
+  if (layout.matrix_indices)
+    AttrInfo_AddLoader(attributes, ATTRIBUTE_MATRIX_INDICES, GPU_UNSIGNED_BYTE, 4);
 
   C3D_BufInfo* const buffers = C3D_GetBufInfo();
   BufInfo_Init(buffers);

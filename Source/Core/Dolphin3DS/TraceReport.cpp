@@ -42,6 +42,10 @@ std::string Describe(const Entry& entry)
     return "doesn't wait";
   case Event::FinishEarly:
     return fmt::format("finish {:x} early", value);
+  case Event::TokenEarly:
+    return fmt::format("token {:x} early", value);
+  case Event::BreakpointEarly:
+    return fmt::format("breakpoint {:x} early", value);
   case Event::Finish:
     return "finish interrupt";
   case Event::Token:
