@@ -86,7 +86,12 @@
 #include "Core/PowerPC/JitArm11/Arm11Emitter.h"
 #include "Core/PowerPC/JitArm11/Arm11Scheduler.h"
 #include "Core/PowerPC/JitArm11/CallTree.h"
+#include "Core/PowerPC/JitArm11/GameCubeReverb.h"
 #include "Core/PowerPC/JitArm11/JitArm11Context.h"
+#include "Core/PowerPC/JitArm11/LoopJobs.h"
+#include "Core/PowerPC/JitArm11/LoopStages.h"
+#include "Core/PowerPC/JitArm11/TableSearch.h"
+#include "Core/PowerPC/JitArm11/WiiReverb.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/MMU.h"
@@ -1190,6 +1195,15 @@ private:
   bool CanLoopBackFPRs(const LiveSet& live);
   void EmitLoopBackFPRs(const LiveSet& live);
 
+  // --- Loops that have code of their own (JitArm11_KnownLoops.cpp) ---
+
+  std::optional<u32> GetLinkedBase(UGeckoInstruction before, UGeckoInstruction inst) const;
+  std::optional<u32> GetLoopChecksum(u32 address, u32 num_instructions) const;
+  bool LoadsConstant(u32 address, double value) const;
+  std::optional<u32> FindKnownLoop(u32 address, UGeckoInstruction first) const;
+  void CompileKnownLoop();
+  static const LoopJobs::Job* PrepareKnownLoop(JitArm11* jit, u32 index);
+
   // --- Block exits (JitArm11.cpp) ---
 
   // Block linking. A linkable exit is a NOP until its destination block exists, then
@@ -1694,6 +1708,14 @@ private:
   u64 m_format_retry_ticks = u64{1} << 29;  // for the first time, then longer and longer
   u32 m_num_format_repairs = 0;             // since the last report
   u32 m_num_format_changes = 0;
+
+  LoopJobs::Runner m_loop_runner;
+  WiiReverb m_wii_reverb;
+  GameCubeReverb m_gamecube_reverb;
+  TableSearch m_table_search;
+  // Since the last report: how often C++ got to look at one, and how many rounds that saved.
+  u32 m_num_known_loops = 0;
+  u32 m_num_own_rounds = 0;
 
   // GQRs the block has checked, and the values it's compiled for.
   u32 m_gqr_checked = 0;

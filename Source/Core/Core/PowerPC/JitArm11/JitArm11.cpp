@@ -272,6 +272,8 @@ bool JitArm11::Init()
   m_format_repairs.fill({});
   m_num_format_repairs = 0;
   m_num_format_changes = 0;
+  m_num_known_loops = 0;
+  m_num_own_rounds = 0;
   m_gqr_failures.clear();
   m_samples.clear();
   m_sample_ticks = 0;
@@ -333,6 +335,10 @@ bool JitArm11::Init()
   analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
   analyzer.SetJoinThreshold(24);
   analyzer.SetLoops(!m_is_compatible);
+  analyzer.SetOwnLoops(m_is_compatible ? PPCAnalyst::PPCAnalyzer::IsOwnLoop{} :
+                                         [this](u32 address, UGeckoInstruction first) {
+                                           return FindKnownLoop(address, first).has_value();
+                                         });
   analyzer.SetRegisterUse(false);
 
   if (!m_block_cache.Init())
@@ -508,6 +514,14 @@ void JitArm11::GenerateAsmRoutines()
   SETEND(true);
   ADD(PC, CHECK_REG, Operand2::Imm(sizeof(FormatCheck)), CC_NE);
   B(m_exit_to_r0);
+
+  if (!m_is_compatible)
+  {
+    m_loop_runner.GenerateCode(this);
+    m_wii_reverb.GenerateCode(this, m_loop_runner);
+    m_gamecube_reverb.GenerateCode(this, m_loop_runner);
+    m_table_search.SetUp(m_loop_runner);
+  }
 
   JitArm11Memory::FlushCode(m_enter_code, GetCodePtr());
 
@@ -984,9 +998,14 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
   b->normalEntry = b->checked_entry = GetWritableCodePtr();
   InitRegCache();
   if (CompileCacheLoop())
+  {
     m_block_ended = true;
+  }
   else
+  {
+    CompileKnownLoop();
     EmitLoopEntry();
+  }
 
   auto& cpu = m_system.GetCPU();
   auto& breakpoints = m_system.GetPowerPC().GetBreakPoints();

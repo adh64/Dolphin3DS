@@ -1394,6 +1394,8 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
   {
     if (m_join_threshold != 0 && i >= std::max<size_t>(skip_end, 1))
     {
+      if (StartsOwnLoop(address))
+        break;
       if (std::ranges::contains(loop.addresses, address))
       {
         // Once around.
@@ -1753,6 +1755,14 @@ void UpdateReturns(ReturnTracker* returns, const PPCAnalyzer::PathRules& rules,
 }
 }  // namespace
 
+bool PPCAnalyzer::StartsOwnLoop(u32 address) const
+{
+  if (!m_is_own_loop)
+    return false;
+  const auto result = m_reader.Read(address);
+  return result.valid && m_is_own_loop(address, result.hex);
+}
+
 // Goes along the path without making a block of it. max_depth: how many calls inside of each other
 // may be followed.
 PPCAnalyzer::UsualPath PPCAnalyzer::FindUsualPath(u32 start, u32 max_instructions,
@@ -1772,6 +1782,8 @@ PPCAnalyzer::UsualPath PPCAnalyzer::FindUsualPath(u32 start, u32 max_instruction
         path.end = UsualPath::End::Loops;
       return path;
     }
+    if (address != start && StartsOwnLoop(address))
+      return path;
     addresses.push_back(address);
     ++path.instructions;
 
@@ -1920,6 +1932,8 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
     const u8 call = calls[returns.GetDepth()];
     if (count != 0 && count >= skip_end)
     {
+      if (StartsOwnLoop(address))
+        break;
       if (address == block->m_address && call == 0)
       {
         if (round_start == 0)

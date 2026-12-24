@@ -55,6 +55,9 @@ FRAMES_SETTINGS = [
 # Also for the programs whose numbers are unusual at first.
 WAITS_SETTINGS = [{"ABI": "1"}, {"TIERS": "1"}, {"TIERS": "1", "FIRSTRUNS": "1"}]
 
+# The loops that the JIT has its own code for.
+LOOPS_SETTINGS = [{}, {"ABI": "1"}]
+
 
 # What may be wrong with the SD card when the app starts.
 SD_CARDS = [
@@ -147,6 +150,13 @@ def tests(programs, guests, elf, scale, seed):
     yield "jit-formats", [
         program("jit", "formats", path, settings=settings)
         for path, settings in zip(formats, WAITS_SETTINGS)
+    ]
+
+    loops = sorted(guests.glob("loops/*.elf"))
+    yield "jit-loops", [
+        program("jit", "loops", str(seed + 1000 * i), count(250), path, settings=settings)
+        for path in loops
+        for i, settings in enumerate(LOOPS_SETTINGS)
     ]
 
     yield "jit-time", [program("jit", "time", count(20000), seeds[0])]

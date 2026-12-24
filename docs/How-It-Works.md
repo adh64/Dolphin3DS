@@ -10,9 +10,8 @@ emulator, the emulated RAM and everything else. Most of what's described here is
 
 **Contents:** [The bottom screen](#the-bottom-screen) • [The log](#the-log) • [What the port
 changes](#what-the-port-changes) • [Memory](#memory) • [The JIT and other speed
-settings](#the-jit-and-other-speed-settings) • [Boost](#boost) • [The 3DS GPU
-renderer](#the-3ds-gpu-renderer) •
-[Ideas for making it faster](#ideas-for-making-it-faster)
+settings](#the-jit-and-other-speed-settings) • [Known loops](#known-loops) • [Boost](#boost) • [The 3DS
+GPU renderer](#the-3ds-gpu-renderer) • [Ideas for making it faster](#ideas-for-making-it-faster)
 
 ## The bottom screen
 
@@ -406,6 +405,37 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   and runs the TEV once per 2×2 pixel block, not once per pixel. Edges and depth stay exact;
   surfaces get the detail of a 320×240 picture, which is about what the 400×240 screen shows.
   About three to four times less work per pixel.
+
+## Known loops
+
+Some loops take long on the ARM11 however well the JIT compiles them. The reverb in games' sound libraries
+is one of them: each sample goes through a long chain of filters and delay lines, where each computation
+needs the result of the last one. The console's CPU has that after three or four cycles, but the ARM11
+only after eight. So it does hardly anything but wait, and a reverb can take a fifth of a game's time.
+
+The JIT has code of its own for such loops (`Source/Core/Core/PowerPC/JitArm11/`):
+
+| Loop | Seen in | What's different |
+| --- | --- | --- |
+| The best reverb of the Wii's sound library (`WiiReverb.cpp`) | New Super Mario Bros. Wii | All samples go through one filter before the next filter begins. So there are always other samples to work on until a result is there |
+| The best reverb of the GameCube's sound library, and the loop behind it that mixes left and right (`GameCubeReverb.cpp`) | Sonic Adventure 2 Battle | The same |
+| A search for a number in a long table (`TableSearch.cpp`) | Super Mario Galaxy 2 | It compares four entries at a time, and asks for the memory of the next ones early |
+
+* **Finding them:** when the JIT compiles a block that starts with the first instruction of one of these
+  loops, it looks at a checksum of the whole function, without the addresses in it that differ from game to
+  game, and at the numbers that the function loads. If anything else is different, it's not the loop.
+  Blocks that come from somewhere else end where such a loop begins.
+* **The same result:** the game must not notice anything, so its registers, its memory and its clock are
+  the same as after the original loop, to the last bit. If anything is unusual, for example if two delay
+  lines share memory, the usual code goes on. It also does the rest of a timing slice.
+* **How a reverb works:** when the game gets to the start of a round, C++ code works out how many samples
+  can be done now, and makes a list of jobs: which filter, from where to where, and with which numbers. It
+  splits a filter's work where a delay line ends. Then code that the JIT makes at its start
+  (`*Stages.cpp`) goes through the list.
+* **A new one** needs an entry in `KnownLoops.cpp`, a function that makes its list of jobs, and a test
+  program in `Tools/Dolphin3DS/jit/guest`. `JIT, compatible` does without all of them.
+* **In the log,** each report says how often the game came to such a loop, and how many of its rounds this
+  code did.
 
 ## Boost
 

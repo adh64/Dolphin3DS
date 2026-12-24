@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "Common/BitSet.h"
@@ -317,6 +319,11 @@ public:
   void SetShortSkips(CanRunConditionally function) { m_can_run_conditionally = function; }
   // Whether a whole loop may become one block.
   void SetLoops(bool enabled) { m_finds_loops = enabled; }
+  // For JITs that have code of their own for some loops: says whether a round of one of them starts
+  // with this instruction. No block goes on in there from elsewhere. (Only for use with a join
+  // threshold.)
+  using IsOwnLoop = std::function<bool(u32 address, UGeckoInstruction first)>;
+  void SetOwnLoops(IsOwnLoop function) { m_is_own_loop = std::move(function); }
   // For JITs that find out by themselves which registers and flags the instructions use, and don't
   // need to know anything about them but where they lead: that saves a good part of the time.
   void SetRegisterUse(bool enabled) { m_finds_register_use = enabled; }
@@ -419,6 +426,7 @@ private:
   };
   ShortSkip FindShortSkip(UGeckoInstruction inst, u32 address, u32 block_start) const;
   bool CanBeInLoop(u32 start) const;
+  bool StartsOwnLoop(u32 address) const;
   LoopPath FindLoopPath(u32 start) const;
 
   // Options
@@ -431,6 +439,7 @@ private:
   u32 m_join_threshold = 0;
   CanRunConditionally m_can_run_conditionally = nullptr;
   bool m_finds_loops = true;
+  IsOwnLoop m_is_own_loop;
   bool m_finds_register_use = true;
 
   mutable InstructionReader m_reader;

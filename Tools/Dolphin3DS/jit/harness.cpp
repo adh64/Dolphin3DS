@@ -64,6 +64,7 @@
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
 #include "Core/PowerPC/JitArm11/JitArm11Memory.h"
+#include "Core/PowerPC/JitArm11/KnownLoops.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -488,6 +489,16 @@ struct HarnessAccess
     }
   }
   static void RetryFormatsAfter(JitArm11& j, u64 ticks) { j.m_format_retry_ticks = ticks; }
+  // What the code for these loops works with.
+  static auto GetLoopData(JitArm11& j)
+  {
+    return std::tie(j.m_wii_reverb, j.m_gamecube_reverb, j.m_table_search);
+  }
+  static u32 GetNumOwnRounds(JitArm11& j) { return j.m_num_own_rounds; }
+  static u32 GetLoopChecksum(JitArm11& j, u32 address, u32 num_instructions)
+  {
+    return j.GetLoopChecksum(address, num_instructions).value();
+  }
   static bool IsInHotRing(JitArm11& j, const JitBlock& b)
   {
     return b.near_begin >= j.m_hot_code.begin && b.near_begin < j.m_hot_code.end;
@@ -1243,6 +1254,11 @@ static void InitSystem()
   g_ev_poll = system.GetCoreTiming().RegisterEvent("poll", PollEvent);
   g_ev_irq = system.GetCoreTiming().RegisterEvent("irq", IrqEvent);
   g_sim.readable.push_back(range(g_jit, sizeof(*g_jit), "JitArm11"));
+  std::apply(
+      [&](auto&... reverb) {
+        (g_sim.writable.push_back(range(&reverb, sizeof(reverb), "reverb")), ...);
+      },
+      HarnessAccess::GetLoopData(*g_jit));
   // (A bit for each cache line of the memory that code can be in.)
   g_sim.readable.push_back(range(static_cast<JitBase*>(g_jit)->GetBlockCache()->GetBlockBitSet(),
                                  (0x02000000 + 0x04000000 + 0x02000000 + 0x40000) / 32 / 8 + 256,
@@ -1749,6 +1765,7 @@ int FuzzMain(int argc, char** argv);
 static int GameMain(int argc, char** argv);
 static int CompileMain(int argc, char** argv);
 static int FormatsMain(int argc, char** argv);
+static int LoopsMain(int argc, char** argv);
 // A call of C++, with the state at the time.
 static void TraceCall(uint32_t target)
 {
@@ -2018,11 +2035,11 @@ int main(int argc, char** argv)
   g_abi = getenv("ABI") ? atoi(getenv("ABI")) != 0 : !is_fuzz;
   g_abi_compare = g_abi && !is_fuzz;
   // Usually the time base stands still, as the JIT doesn't count the cycles of single instructions.
-  const bool is_time = argc > 1 && !strcmp(argv[1], "time");
+  const bool is_time = argc > 1 && (!strcmp(argv[1], "time") || !strcmp(argv[1], "loops"));
   if (!is_time)
     SystemTimers::TIMER_RATIO = 0x40000000;
   InitSystem();
-  if (is_time)
+  if (argc > 1 && !strcmp(argv[1], "time"))
   {
     const int rc = TimeMain(argc - 1, argv + 1);
     fflush(stdout);
@@ -2064,6 +2081,12 @@ int main(int argc, char** argv)
     fflush(stdout);
     _exit(rc);
   }
+  if (argc > 4 && !strcmp(argv[1], "loops"))
+  {
+    const int rc = LoopsMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
   if (argc > 2 && !strcmp(argv[1], "hot"))
   {
     const int rc = HotMain(argc - 1, argv + 1);
@@ -2087,3 +2110,4 @@ int main(int argc, char** argv)
 #include "formats.inc"
 #include "fuzz.inc"
 #include "game.inc"
+#include "loops.inc"

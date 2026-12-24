@@ -107,9 +107,9 @@ JIT_CORE := $(addprefix Core/, CPUThreadConfigCallback Config/MainSettings \
     FrameRecorder_Plain GameKnowledge RecordDump Skipper) \
   $(addprefix Core/PowerPC/Interpreter/Interpreter, _Branch _Integer _LoadStore \
     _LoadStorePaired _Paired _SystemRegisters _Tables) Core/PowerPC/Interpreter/Interpreter
-# (JitArm11Memory.cpp is the part for the 3DS's memory. harness.cpp has its own. And system.cpp has a
-# clock that goes with the game.)
-JIT_FILES := $(patsubst $(CORE)/%.cpp,%,$(filter-out %/JitArm11Memory.cpp, \
+# (JitArm11Memory.cpp is the part for the 3DS's memory. harness.cpp has its own, and its own list of
+# known loops. And system.cpp has a clock that goes with the game.)
+JIT_FILES := $(patsubst $(CORE)/%.cpp,%,$(filter-out %/JitArm11Memory.cpp %/KnownLoops.cpp, \
   $(wildcard $(CORE)/Core/PowerPC/JitArm11/*.cpp)))
 $(eval $(call program,jit,$(JIT_CORE) $(JIT_FILES) $(VERTEX_LOADER) patched/Core/CoreTiming \
   patched/Core/HW/Memmap patched/Core/PowerPC/Interpreter/Interpreter_FloatingPoint \

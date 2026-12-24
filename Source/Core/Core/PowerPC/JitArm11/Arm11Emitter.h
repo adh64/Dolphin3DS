@@ -314,8 +314,12 @@ public:
   void LDRD(Reg rt, Reg rn, s32 offset = 0) { MemH(false, 0xD, rt, rn, offset, CC_AL); }
   void STRD(Reg rt, Reg rn, s32 offset = 0) { MemH(false, 0xF, rt, rn, offset, CC_AL); }
 
-  // Consecutive words from [rn] on, to these registers in ascending order.
-  void LDM(Reg rn, u32 reg_mask) { Write32(0xE8900000 | (rn << 16) | reg_mask); }
+  // Consecutive words from [rn] on, to these registers in ascending order. rn can move to the word
+  // after them.
+  void LDM(Reg rn, u32 reg_mask, bool moves_rn = false)
+  {
+    Write32(0xE8900000 | (moves_rn ? (1U << 21) : 0) | (rn << 16) | reg_mask);
+  }
   void PUSH(u32 reg_mask) { Write32(0xE92D0000 | reg_mask); }
   void POP(u32 reg_mask) { Write32(0xE8BD0000 | reg_mask); }
 
@@ -421,6 +425,7 @@ public:
   void VADD_S(u32 sd, u32 sn, u32 sm) { Write32(0xEE300A00 | SRegN(sn) | SRegD(sd) | SRegM(sm)); }
   void VSUB_S(u32 sd, u32 sn, u32 sm) { Write32(0xEE300A40 | SRegN(sn) | SRegD(sd) | SRegM(sm)); }
   void VMUL_S(u32 sd, u32 sn, u32 sm) { Write32(0xEE200A00 | SRegN(sn) | SRegD(sd) | SRegM(sm)); }
+  void VNMUL_S(u32 sd, u32 sn, u32 sm) { Write32(0xEE200A40 | SRegN(sn) | SRegD(sd) | SRegM(sm)); }
   void VDIV_S(u32 sd, u32 sn, u32 sm) { Write32(0xEE800A00 | SRegN(sn) | SRegD(sd) | SRegM(sm)); }
   void VNEG_S(u32 sd, u32 sm) { Write32(0xEEB10A40 | SRegD(sd) | SRegM(sm)); }
   void VABS_S(u32 sd, u32 sm) { Write32(0xEEB00AC0 | SRegD(sd) | SRegM(sm)); }

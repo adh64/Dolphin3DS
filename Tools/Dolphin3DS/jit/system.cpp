@@ -313,13 +313,16 @@ namespace Common::CTR
 {
 void* AllocateLargeBlock(size_t size)
 {
-  // The emulated memory goes where it is on the console.
+  // The emulated memory goes where it is on the console. Nothing may read what's behind it.
+  constexpr size_t GUARD_SIZE = 0x1000;
   static bool first = true;
   void* const wanted = first && !getenv("ODDMEM") ? (void*)0x14FC0000 : nullptr;
   first = false;
-  void* p = mmap(wanted, size, PROT_READ | PROT_WRITE,
+  void* p = mmap(wanted, size + GUARD_SIZE, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | (wanted ? MAP_FIXED_NOREPLACE : 0), -1, 0);
-  return p == MAP_FAILED ? nullptr : p;
+  if (p == MAP_FAILED || mprotect(static_cast<u8*>(p) + size, GUARD_SIZE, PROT_NONE) != 0)
+    return nullptr;
+  return p;
 }
 bool FreeLargeBlock(void*)
 {
