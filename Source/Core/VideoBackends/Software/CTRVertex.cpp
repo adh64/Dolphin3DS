@@ -254,6 +254,12 @@ const float* NormalMatrix(u32 index)
   return &xfmem.normalMatrices[(index & 31) * 3];
 }
 
+// As in DirectDraw::s_changed_matrix_rows.
+u64 PositionMatrixRows(u32 index)
+{
+  return u64(7) << (index & 63);
+}
+
 u32 CoordMatrixIndex(int coord)
 {
   const u32 hex = coord < 4 ? xfmem.MatrixIndexA.Hex : xfmem.MatrixIndexB.Hex;
@@ -429,12 +435,6 @@ bool AreBelow(float limit, const float (&values)[N])
   return std::ranges::all_of(values, [limit](float v) { return std::fabs(v) < limit; });
 }
 
-template <size_t Rows, size_t N>
-bool AreGpuFloats(const float (&rows)[Rows][N])
-{
-  return std::ranges::all_of(rows, [](const auto& row) { return AreBelow(MAX_GPU_FLOAT, row); });
-}
-
 // IsGpuFloat() for many numbers, without moving them to the floating-point unit: the largest of
 // their bits, less the sign.
 class LargestFloat
@@ -448,6 +448,18 @@ public:
 private:
   u32 m_largest = 0;
 };
+
+template <size_t Rows, size_t N>
+bool AreGpuFloats(const float (&rows)[Rows][N])
+{
+  LargestFloat largest;
+  for (const auto& row : rows)
+  {
+    for (const float& value : row)
+      largest.Add(Load32(&value));
+  }
+  return largest.IsGpuFloat();
+}
 
 // Something else in the place of numbers that aren't for the GPU.
 DOLPHIN_FORCE_INLINE u32 ReplaceBadFloat(u32 bits, u32 replacement)
@@ -628,8 +640,8 @@ void VertexConverter::SetFormat(const TVtxDesc& desc, const VAT& vat)
   m_src_stride = offset;
 }
 
-void VertexConverter::Update(u32 dirty, const VertexNeeds& needs, const VertexTarget& target,
-                             Primitive primitive)
+void VertexConverter::Update(u32 dirty, u64 dirty_rows, const VertexNeeds& needs,
+                             const VertexTarget& target, Primitive primitive)
 {
   const bool expand = IsLineOrPoint(primitive);
   if (expand != m_expand)
@@ -637,6 +649,9 @@ void VertexConverter::Update(u32 dirty, const VertexNeeds& needs, const VertexTa
     m_expand = expand;
     dirty = DIRTY_ALL;
   }
+  const bool needs_changed = (dirty & (DIRTY_TEV | DIRTY_TEXTURES)) != 0 && !(needs == m_needs);
+  if (needs_changed)
+    m_needs = needs;
 
   if (dirty & (DIRTY_FORMAT | DIRTY_CHANNELS | DIRTY_LIGHTS))
   {
@@ -645,12 +660,9 @@ void VertexConverter::Update(u32 dirty, const VertexNeeds& needs, const VertexTa
   }
   for (int channel = 0; channel < 2; ++channel)
   {
-    if (needs.UsesChannel(channel) && !m_channels[channel].valid)
+    if (m_needs.UsesChannel(channel) && !m_channels[channel].valid)
       PlanChannel(channel);
   }
-
-  const bool needs_changed = !(needs == m_needs);
-  m_needs = needs;
 
   const bool shader_skins = CanShaderSkin();
   if (shader_skins != m_shader_skins)
@@ -658,31 +670,41 @@ void VertexConverter::Update(u32 dirty, const VertexNeeds& needs, const VertexTa
     m_shader_skins = m_layout.matrix_indices = shader_skins;
     dirty = DIRTY_ALL;
   }
-  if (dirty & (DIRTY_FORMAT | DIRTY_POSITION_MATRICES | DIRTY_MATRIX_INDEX | DIRTY_VIEWPORT |
-               DIRTY_SCISSOR | DIRTY_LINE_WIDTH))
+
+  if (dirty & (DIRTY_FORMAT | DIRTY_VIEWPORT | DIRTY_SCISSOR))
+    PlanView(target);
+  // Games load a matrix for nearly every model. That mustn't cost more than it has to: most of the
+  // rest stays as it is then.
+  const bool matrix_changed =
+      !HasOwnMatrices() &&
+      (dirty_rows & PositionMatrixRows(xfmem.MatrixIndexA.PosNormalMtxIdx)) != 0;
+  if (matrix_changed || (dirty & (DIRTY_FORMAT | DIRTY_MATRIX_INDEX | DIRTY_VIEWPORT |
+                                  DIRTY_SCISSOR | DIRTY_LINE_WIDTH)))
   {
     PlanPosition(target);
   }
-  if (needs_changed || (dirty & (DIRTY_FORMAT | DIRTY_POSITION_MATRICES | DIRTY_POST_MATRICES |
-                                 DIRTY_MATRIX_INDEX | DIRTY_TEXGENS | DIRTY_COORD_SCALE)))
-  {
-    PlanCoords(needs);
-  }
-  if (needs_changed || (dirty & (DIRTY_FORMAT | DIRTY_CHANNELS | DIRTY_LIGHTS)))
+  const bool coords_changed = needs_changed || (dirty_rows & m_coord_rows) != 0 ||
+                              (dirty & (DIRTY_FORMAT | DIRTY_POST_MATRICES | DIRTY_MATRIX_INDEX |
+                                        DIRTY_TEXGENS | DIRTY_COORD_SCALE)) != 0;
+  if (coords_changed)
+    PlanCoords(m_needs);
+  const bool colors_changed =
+      needs_changed || (dirty & (DIRTY_FORMAT | DIRTY_CHANNELS | DIRTY_LIGHTS)) != 0;
+  if (colors_changed)
     PlanColors();
-  if (needs_changed || (dirty & (DIRTY_FORMAT | DIRTY_POSITION_MATRICES | DIRTY_NORMAL_MATRICES |
-                                 DIRTY_POST_MATRICES | DIRTY_MATRIX_INDEX | DIRTY_TEXGENS |
-                                 DIRTY_CHANNELS | DIRTY_LIGHTS)))
+  if (coords_changed || colors_changed || matrix_changed ||
+      (dirty & (DIRTY_NORMAL_MATRICES | DIRTY_MATRIX_INDEX)))
   {
     PlanNormals();
-    // This depends on what all of the above have found out, and on nothing else.
-    PlanCopy();
   }
+  // This depends on what has been found out for coordinates and colours, not on matrices.
+  if (coords_changed || colors_changed)
+    PlanCopy();
 }
 
-void VertexConverter::PlanPosition(const VertexTarget& target)
+// From view space to the 3DS' clip space: the projection and the viewport in one matrix.
+void VertexConverter::PlanView(const VertexTarget& target)
 {
-  // From view space to the 3DS' clip space: the projection and the viewport in one matrix.
   const Viewport& viewport = xfmem.viewport;
   const Projection::Raw& p = xfmem.projection.rawProjection;
   const float sx = viewport.wd * target.scale;
@@ -717,7 +739,11 @@ void VertexConverter::PlanPosition(const VertexTarget& target)
     m[2][3] = p[5] * sz + oz;
     m[3][3] = 1.0f;
   }
+}
 
+void VertexConverter::PlanPosition(const VertexTarget& target)
+{
+  const float(&m)[4][4] = m_view_to_clip;
   float combined[4][4];
   if (HasOwnMatrices())
   {
@@ -726,24 +752,36 @@ void VertexConverter::PlanPosition(const VertexTarget& target)
     std::memcpy(combined, m, sizeof(combined));
     m_uniforms.scales[0] = m_position.scale;
     m_uniforms.scales[1] = m_normals[0].scale;
+    m_changed_uniforms |= UNIFORMS_SELECTORS;
   }
   else
   {
     const float* const model = PositionMatrix(xfmem.MatrixIndexA.PosNormalMtxIdx);
+    const float* const model_z = model + 8;
     // The raw numbers go to the GPU, except for lines and points, which are transformed here.
     const float scale = m_expand ? 1.0f : m_position.scale;
-    for (int row = 0; row < 4; ++row)
+    // Apart from what PlanView() has put there, everything in `m` is zero.
+    for (int row = 0; row < 2; ++row)
     {
-      const float a = m[row][0], b = m[row][1], c = m[row][2];
-      combined[row][0] = (a * model[0] + b * model[4] + c * model[8]) * scale;
-      combined[row][1] = (a * model[1] + b * model[5] + c * model[9]) * scale;
-      combined[row][2] = (a * model[2] + b * model[6] + c * model[10]) * scale;
-      combined[row][3] = a * model[3] + b * model[7] + c * model[11] + m[row][3];
+      const float a = m[row][row], b = m[row][2];
+      const float scaled_a = a * scale, scaled_b = b * scale;
+      for (int c = 0; c < 3; ++c)
+        combined[row][c] = scaled_a * model[row * 4 + c] + scaled_b * model_z[c];
+      combined[row][3] = a * model[row * 4 + 3] + b * model_z[3] + m[row][3];
+    }
+    for (int row = 2; row < 4; ++row)
+    {
+      const float b = m[row][2];
+      const float scaled_b = b * scale;
+      for (int c = 0; c < 3; ++c)
+        combined[row][c] = scaled_b * model_z[c];
+      combined[row][3] = b * model_z[3] + m[row][3];
     }
   }
 
   m_is_visible = AreGpuFloats(combined);
 
+  m_changed_uniforms |= UNIFORMS_TRANSFORM;
   if (m_expand)
   {
     std::memcpy(m_expand_position_matrix, combined, sizeof(combined));
@@ -1145,6 +1183,11 @@ bool VertexConverter::PlanShaderCoord(int unit, const VertexNeeds& needs)
 
 void VertexConverter::PlanCoords(const VertexNeeds& needs)
 {
+  m_changed_uniforms |= UNIFORMS_COORDS | UNIFORMS_VECTORS | UNIFORMS_SELECTORS;
+  m_coord_rows = 0;
+  for (int unit = 0; unit < needs.num_units; ++unit)
+    m_coord_rows |= PositionMatrixRows(CoordMatrixIndex(needs.coord[unit]));
+
   std::memset(m_uniforms.coords, 0, sizeof(m_uniforms.coords));
   std::memset(m_uniforms.divisors, 0, sizeof(m_uniforms.divisors));
   std::memset(m_uniforms.offsets, 0, sizeof(m_uniforms.offsets));
@@ -1271,6 +1314,7 @@ bool VertexConverter::PlanShaderLights(const ChannelPlan& plan)
 // Where the colours are worked out.
 void VertexConverter::PlanColors()
 {
+  m_changed_uniforms |= UNIFORMS_MATERIAL | UNIFORMS_FIRST_LIGHT * ((1u << MAX_SHADER_LIGHTS) - 1);
   m_shading.switches &= ~(IS_LIT | HAS_SPOT_LIGHTS | HAS_SPECULAR_LIGHTS);
   m_shading.num_spot_lights = 0;
   m_shading.num_specular_lights = 0;
@@ -1316,6 +1360,7 @@ void VertexConverter::PlanNormals()
 
   if ((m_shading.switches & IS_LIT) == 0)
     return;
+  m_changed_uniforms |= UNIFORMS_VIEW;
   if (IsSkinned())
   {
     // Vertices with their own matrices are moved to view space here.
@@ -1348,7 +1393,7 @@ void VertexConverter::PlanCopy()
   if (!DescribeCopy(&format))
   {
     m_copy_format = {};
-    m_copy_code = nullptr;
+    m_copy_code = {};
   }
   else if (format != m_copy_format)
   {
@@ -2515,7 +2560,7 @@ void VertexConverter::Release()
 {
   m_last_normal = {};
   m_copy_format = {};
-  m_copy_code = nullptr;
+  m_copy_code = {};
   ForgetCopyCode();
 }
 
@@ -2539,13 +2584,52 @@ bool VertexConverter::FindCopiedArrays(CopyArrays* arrays) const
   return true;
 }
 
+bool VertexConverter::GetCopySource(CopySource* source) const
+{
+  source->code_id = m_copy_code.id;
+  return m_copy_code.code && FindCopiedArrays(&source->arrays);
+}
+
+u32 VertexConverter::FindArrayParts(const u8* const command, const u8* const end,
+                                    ArrayParts* parts) const
+{
+  // The largest attribute has this many bytes.
+  constexpr u32 MAX_SIZE = 12;
+  u32 num_parts = 0;
+  for (u32 i = 0; i < m_copy_format.num_attributes; ++i)
+  {
+    const CopiedAttribute& attribute = m_copy_format.attributes[i];
+    if (!attribute.IsIndexed())
+      continue;
+    u32 first = 0xFFFF;
+    u32 last = 0;
+    for (const u8* draw = command; draw != end;)
+    {
+      const u8* const vertices = GetVertices(draw);
+      draw = vertices + GetVertexCount(draw) * m_src_stride;
+      for (const u8* index = vertices + attribute.offset; index < draw; index += m_src_stride)
+      {
+        const u32 value = attribute.index_size == 1 ? *index : Common::swap16(index);
+        first = std::min(first, value);
+        last = std::max(last, value);
+      }
+    }
+    if (first > last)
+      continue;
+    const u8* const base = VertexLoaderManager::cached_arraybases[m_copied_arrays[i]];
+    (*parts)[num_parts++] = {.begin = base + first * attribute.array_stride,
+                             .end = base + last * attribute.array_stride + MAX_SIZE};
+  }
+  return num_parts;
+}
+
 const u8* VertexConverter::CopyDraws(const u8* command, const u8* end, VertexOutput* output)
 {
   CopyArrays arrays;
-  if (!m_copy_code || !FindCopiedArrays(&arrays))
+  if (!m_copy_code.code || !FindCopiedArrays(&arrays))
     return command;
 
-  const void* const code = m_copy_code;
+  const void* const code = m_copy_code.code;
   const u32 src_stride = m_src_stride;
   VertexOutput out = *output;
   const u8* const first_command = command;

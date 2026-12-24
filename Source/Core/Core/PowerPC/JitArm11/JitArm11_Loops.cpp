@@ -19,6 +19,7 @@
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
 #include "Common/SmallVector.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
 #include "Core/PowerPC/JitArm11/JitArm11Offsets.h"
@@ -623,6 +624,7 @@ u32 JitArm11::RunCacheLoop(JitArm11* jit, u32 guest, u32 cycles, bool is_dcbf)
   // All rounds that start in this time slice. (If the counter is 0, there are 2^32 of them.)
   const u32 slice = static_cast<u32>(std::max(state.downcount, 1));
   const u32 rounds = std::min(counter - 1, (slice - 1) / cycles) + 1;
+  MemoryChanges::OnWritten(address & ~(GUEST_LINE_SIZE - 1), rounds * GUEST_LINE_SIZE);
   if (is_dcbf)
     jit->FlushLines(address, rounds);
   state.gpr[guest] = address + rounds * GUEST_LINE_SIZE;

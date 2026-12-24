@@ -50,6 +50,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/MMIO.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -690,6 +691,8 @@ private:
       if (m_kind == Kind::Rewriting && m_random.Chance(50))
         std::memset(g_ram + ListAddress(list), m_random.Chance(50) ? 0xCC : 0x00, LIST_SIZE);
       std::memcpy(g_ram + ListAddress(list), data.data(), data.size());
+      // As real games do, it writes them back from the CPU's cache.
+      MemoryChanges::OnWritten(ListAddress(list), LIST_SIZE);
     }
   }
 

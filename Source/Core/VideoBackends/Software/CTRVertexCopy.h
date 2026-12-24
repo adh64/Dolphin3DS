@@ -66,9 +66,15 @@ static_assert(std::has_unique_object_representations_v<VertexCopyFormat>);
 // Where the arrays of the indexed attributes start, in the order of the attributes.
 using CopyArrays = std::array<const u8*, VertexCopyFormat::MAX_ATTRIBUTES>;
 
-// Makes the code for a format, unless it's there already. Returns null if there can't be any. The
-// code is good until the next call.
-const void* GetCopyCode(const VertexCopyFormat& format);
+struct CopyCode
+{
+  const void* code = nullptr;  // null if there can't be any
+  // Always the same one for the same format, unless the code had to make room for others in
+  // between. No other format ever gets it.
+  u32 id = 0;
+};
+// Makes the code for a format, unless it's there already. It's good until the next call.
+CopyCode GetCopyCode(const VertexCopyFormat& format);
 
 // Has to be called before another core can run code for the first time.
 void ForgetCopyCode();

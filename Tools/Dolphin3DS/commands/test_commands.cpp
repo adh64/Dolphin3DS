@@ -5,6 +5,9 @@
 // command streams: every draw, copy and interrupt must come at the same point, with the same state.
 //
 //   commands check CASES [SEED]
+//   commands lists CASES [SEED]             the same with display lists that stay for many frames
+//   commands unnoticed                      what if it isn't noticed that the game changes them?
+//   commands pages CASES [SEED]             are changed pages found among others?
 //   commands bench old|new|place FRAMES     the cost of a made-up frame, e.g. under callgrind
 //
 // AHEAD=1 in the environment: as if the game had gone on with its next frame already.
@@ -14,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <unordered_map>
 #include <vector>
 
 #include <mutex>
@@ -23,6 +27,7 @@
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/PixelEngine.h"
 #undef private
+#include "Core/HW/MemoryChanges.h"
 #include "Core/System.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/BPStructs.h"
@@ -106,6 +111,7 @@ static u32 g_sink;
 
 static void OnDraw(const VertexLoaderBase& loader, const TVtxDesc& desc, const VAT& vat,
                    OpcodeDecoder::Primitive primitive, u32 count, const u8* src);
+static void CheckId(const DirectDraw::Draws& draws, u32 vertex_size);
 // Commands that come in one go have to be the same ones as those that come one by one.
 static u64 g_num_runs = 0, g_run_draws = 0;
 static void OnDraws(const VertexLoaderBase& loader, const TVtxDesc& desc, const VAT& vat,
@@ -119,6 +125,7 @@ static void OnDraws(const VertexLoaderBase& loader, const TVtxDesc& desc, const 
   }
   ++g_num_runs;
   g_run_draws += draws.num_draws;
+  CheckId(draws, loader.m_vertex_size);
   u32 num_draws = 0, num_vertices = 0;
   const u8* command = draws.begin;
   while (command < draws.end)
@@ -556,6 +563,446 @@ static int Check(u32 cases, u32 seed)
   return failed != 0;
 }
 
+// ---- Display lists that stay ----
+
+// Where the models of CheckLists() are, and how many bytes each of them has.
+constexpr u32 MODELS = 0x400000, MODEL_SIZE = 0x1400;
+
+// A display list that draws something. The game calls it again and again.
+struct Model
+{
+  u32 address;
+  u32 size;  // of the list, in whole cache lines
+  u32 vat;
+  Format format;
+  bool sets_format;
+  // All of its vertices are zeros, so that it also makes sense with smaller ones.
+  bool is_empty;
+};
+
+// What the game writes to its RAM.
+struct Change
+{
+  u32 address;
+  Stream data;
+  // How the change is noted: not at all, now, or as if the video thread had gone on to its next
+  // frame since then.
+  enum class Note
+  {
+    None,
+    Now,
+    Late
+  } note;
+};
+
+struct Step
+{
+  std::vector<Change> changes;
+  Stream commands;
+  bool is_hidden;
+  // After the commands.
+  u32 num_frames;
+};
+
+static void ChangeFormat(Generator& g, Stream& s, const Format& format, u32 vat)
+{
+  g.CP(s, 0x50, format.vcd_lo);
+  g.CP(s, 0x60, format.vcd_hi);
+  g.CP(s, 0x70 + vat, format.vat_a);
+  g.CP(s, 0x80 + vat, format.vat_b);
+  g.CP(s, 0x90 + vat, format.vat_c);
+}
+
+// Another format whose vertices have the same size.
+static Format MakeSimilarFormat(Format format)
+{
+  VAT vat{};
+  vat.g0.Hex = format.vat_a;
+  vat.g0.PosFrac = R(32);
+  if (vat.g0.Tex0CoordFormat == ComponentFormat::Short)
+    vat.g0.Tex0CoordFormat = ComponentFormat::UShort;
+  format.vat_a = vat.g0.Hex;
+  return format;
+}
+
+static u32 GetVertexSize(const Format& format)
+{
+  TVtxDesc desc{};
+  desc.low.Hex = format.vcd_lo;
+  desc.high.Hex = format.vcd_hi;
+  VAT vat{};
+  vat.g0.Hex = format.vat_a;
+  vat.g1.Hex = format.vat_b;
+  vat.g2.Hex = format.vat_c;
+  return VertexLoaderBase::GetVertexSize(desc, vat);
+}
+
+// Fills in all but the address.
+static Stream MakeModel(const std::vector<Format>& formats, Model& model)
+{
+  model.format = formats[R(formats.size())];
+  model.vat = R(8);
+  model.sets_format = Chance(20);
+  model.is_empty = Chance(15);
+  const u32 vertex_size = GetVertexSize(model.format);
+
+  Generator g;
+  Stream s;
+  if (model.sets_format)
+    ChangeFormat(g, s, model.format, model.vat);
+  const u32 max_size = Chance(50) ? MODEL_SIZE : 64 + R(MODEL_SIZE - 64);
+  while (true)
+  {
+    Stream part;
+    const u32 kind = R(100);
+    if (kind < 8)
+      g.BP(part);
+    else if (kind < 10)
+      g.XF(part);
+    else if (kind < 12)
+      part.resize(1 + R(40));
+    else
+    {
+      const bool is_for_lines = Chance(10);
+      const u32 num_draws = 1 + R(12);
+      for (u32 i = 0; i < num_draws; ++i)
+      {
+        const u32 count = Chance(5) ? 0 : Chance(95) ? 1 + R(9) : R(60);
+        Put8(part, 0x80 | ((is_for_lines ? 5 + R(3) : R(5)) << 3) | model.vat);
+        Put16(part, count);
+        for (u32 k = 0; k < count * vertex_size; ++k)
+          Put8(part, model.is_empty || Chance(50) ? 0 : R(256));
+      }
+    }
+    if (s.size() + part.size() > max_size)
+      break;
+    s.insert(s.end(), part.begin(), part.end());
+  }
+  s.resize((s.size() + 31) & ~31u);
+  // Some lists end in the middle of a command. (The new reader may forget the formats of such a
+  // list on purpose, when the game is ahead.)
+  const bool is_cut = !model.sets_format && Chance(10);
+  model.size = std::max(32u, u32(s.size()) - (is_cut ? 32 * R(4) : 0));
+  s.resize(MODEL_SIZE);
+  return s;
+}
+
+static void Apply(const Change& change)
+{
+  std::memcpy(s_system.m_memory.m_ram + change.address, change.data.data(), change.data.size());
+  if (change.note == Change::Note::None)
+    return;
+  const u32 now = MemoryChanges::GetTime();
+  if (change.note == Change::Note::Late)
+    MemoryChanges::s_state.time = now - 1;
+  MemoryChanges::OnWritten((Chance(50) ? 0x80000000 : 0) | change.address, change.data.size());
+  MemoryChanges::s_state.time = now;
+}
+
+// What each number for some draws has stood for.
+struct DrawsWithId
+{
+  const u8* begin;
+  u32 vertex_size;
+  u32 hash;
+  bool operator==(const DrawsWithId&) const = default;
+};
+static std::unordered_map<u32, DrawsWithId> g_draws_by_id;
+static u32 g_num_ids, g_num_repeated_ids, g_num_wrong_ids;
+
+static void CheckId(const DirectDraw::Draws& draws, u32 vertex_size)
+{
+  if (draws.id == 0)
+    return;
+  std::vector<u8> data(draws.begin, draws.end);
+  data.resize((data.size() + 3) & ~3);
+  const DrawsWithId value{draws.begin, vertex_size, HashWords(7, data.data(), data.size())};
+  const auto [it, is_new] = g_draws_by_id.try_emplace(draws.id, value);
+  ++(is_new ? g_num_ids : g_num_repeated_ids);
+  g_num_wrong_ids += it->second != value;
+}
+
+static Result RunSteps(const std::vector<Step>& steps, bool with_old_reader)
+{
+  Reset();
+  MemoryChanges::Reset();
+  u32 cycles = 0;
+  for (const Step& step : steps)
+  {
+    for (const Change& change : step.changes)
+      Apply(change);
+    FrameSkip::s_skipping = step.is_hidden;
+    g_cycles_before = cycles;
+    u32 used = 0;
+    u32 step_cycles = 0;
+    u8* const data = const_cast<u8*>(step.commands.data());
+    const u32 size = step.commands.size();
+    if (with_old_reader)
+    {
+      OpcodeDecoder::g_record_fifo_data = true;
+      used = OpcodeDecoder::RunFifo(DataReader(data, data + size), &step_cycles) - data;
+      OpcodeDecoder::g_record_fifo_data = false;
+    }
+    else
+    {
+      used = DirectDraw::RunCommands(data, size, &step_cycles);
+    }
+    if (used != size)
+      printf("%u bytes are left\n", size - used);
+    cycles += step_cycles;
+    for (u32 i = 0; i < step.num_frames; ++i)
+      MemoryChanges::OnFrame();
+  }
+  return Finish(cycles);
+}
+
+// The new reader only walks over the draws of a model once. Whatever the game does with its models,
+// the result has to be the same as if it had walked over them each time.
+static int CheckLists(u32 cases, u32 seed)
+{
+  u32 failed = 0;
+  u32 num_draws = 0;
+  g_num_ids = g_num_repeated_ids = 0;
+  for (u32 i = 0; i < cases; ++i)
+  {
+    g_rng.seed(seed + i);
+    s_system.m_is_wii = Chance(50);
+    u8* const ram = s_system.m_memory.m_ram;
+
+    Generator g;
+    g.lists = false;
+    for (int k = 0; k < 6; ++k)
+      g.formats.push_back(MakeFormat());
+
+    // They follow each other closely, so that most have a page in common with others.
+    std::vector<Model> models(1 + R(24));
+    std::vector<Stream> contents;
+    for (Model& model : models)
+    {
+      model.address = MODELS + u32(&model - models.data()) * MODEL_SIZE;
+      contents.push_back(MakeModel(g.formats, model));
+      std::memcpy(ram + model.address, contents.back().data(), MODEL_SIZE);
+    }
+    const std::vector<u8> old_ram(ram + MODELS, ram + MODELS + models.size() * MODEL_SIZE);
+
+    std::vector<Step> steps(1 + R(60));
+    ChangeFormat(g, steps[0].commands, g.formats[0], 0);
+    for (Step& step : steps)
+    {
+      const u32 num_changes = &step == &steps[0] || Chance(40) ? 0 : R(4);
+      for (u32 k = 0; k < num_changes; ++k)
+      {
+        const u32 index = R(models.size());
+        Model& model = models[index];
+        Stream& data = contents[index];
+        const auto note = Chance(70) ? Change::Note::Now : Change::Note::Late;
+        if (Chance(60))
+        {
+          // Another model.
+          data = MakeModel(g.formats, model);
+          step.changes.push_back({model.address, data, note});
+        }
+        else if (Chance(20))
+        {
+          // Nothing really changes.
+          step.changes.push_back({model.address, data, note});
+        }
+        else
+        {
+          // Some draws at the end get other vertices, but not more or less of them.
+          const u32 vertex_size = GetVertexSize(model.format);
+          u32 last = 0;
+          for (u32 pos = model.sets_format ? 30 : 0; pos + 3 <= model.size;)
+          {
+            if (data[pos] < 0x80 || data[pos] >= 0xC0)
+              break;
+            const u32 size = 3 + (data[pos + 1] << 8 | data[pos + 2]) * vertex_size;
+            if (pos + size > MODEL_SIZE)
+              break;
+            last = pos;
+            pos += size;
+          }
+          const u32 count = data[last] < 0x80 ? 0 : data[last + 1] << 8 | data[last + 2];
+          for (u32 byte = 0; byte < count * vertex_size; ++byte)
+            data[last + 3 + byte] ^= model.is_empty ? 0 : R(256);
+          // Mostly, only the cache lines with that are written back.
+          const bool writes_all = Chance(25);
+          const u32 begin = writes_all ? 0 : last & ~31u;
+          const u32 end = writes_all ?
+                              MODEL_SIZE :
+                              std::min((last + 3 + count * vertex_size + 31) & ~31u, MODEL_SIZE);
+          step.changes.push_back(
+              {model.address + begin, Stream(data.begin() + begin, data.begin() + end), note});
+        }
+      }
+
+      const u32 num_calls = R(2 * models.size() + 1);
+      for (u32 k = 0; k < num_calls; ++k)
+      {
+        if (Chance(10))
+          g.Command(step.commands, false);
+        const Model& model = models[R(models.size())];
+        Format format = model.format;
+        if (Chance(20))
+          format = MakeSimilarFormat(format);
+        // (The list may set the format itself.)
+        Stream unused;
+        ChangeFormat(g, model.sets_format && Chance(50) ? unused : step.commands, format,
+                     model.vat);
+        if (model.is_empty && !model.sets_format && Chance(50))
+        {
+          const Format& other = g.formats[R(g.formats.size())];
+          if (GetVertexSize(other) < GetVertexSize(model.format))
+            ChangeFormat(g, step.commands, other, model.vat);
+        }
+        Put8(step.commands, 0x40);
+        Put32(step.commands, model.address);
+        Put32(step.commands,
+              model.sets_format || Chance(95) ? model.size : 32 * (1 + R(model.size / 32)));
+        if (model.sets_format)
+          ChangeFormat(g, unused, model.format, model.vat);
+      }
+      step.is_hidden = Chance(40);
+      step.num_frames = Chance(20) ? 0 : Chance(90) ? 1 : R(600);
+    }
+
+    const auto run = [&](bool with_old_reader) {
+      std::memcpy(ram + MODELS, old_ram.data(), old_ram.size());
+      g_rng.seed(seed + i);
+      return RunSteps(steps, with_old_reader);
+    };
+    const Result expected = run(true);
+    g_num_wrong_ids = 0;
+    bool ok = Compare("lists", seed + i, expected, run(false));
+    // And another game after that, whose models are the same as this one's were in the beginning.
+    ok &= Compare("lists again", seed + i, expected, run(false));
+    if (g_num_wrong_ids != 0)
+    {
+      printf("seed %u: %u draws had a number that stands for others\n", seed + i, g_num_wrong_ids);
+      ok = false;
+    }
+    if (!MemoryChanges::IsReliable())
+    {
+      printf("seed %u: noted changes look like others\n", seed + i);
+      ok = false;
+    }
+    failed += !ok;
+    num_draws += expected.num_draws;
+  }
+  printf("%u of %u games differ (%u draws, %u runs of them were known, %u times)\n", failed, cases,
+         num_draws, g_num_ids, g_num_repeated_ids);
+  return failed != 0;
+}
+
+// HaveChanged() looks at several pages at once. This does it one by one.
+static int CheckPages(u32 cases, u32 seed)
+{
+  constexpr u32 NUM_USED = 24;
+  g_rng.seed(seed);
+  u32 failed = 0, num_changed = 0;
+  for (u32 i = 0; i < cases; ++i)
+  {
+    const u32 now = 1000 + R(1000);
+    MemoryChanges::s_state.time = now;
+    const u32 first_used = R(MemoryChanges::NUM_PAGES - NUM_USED + 1);
+    // Often, only a few of them are new.
+    const u32 percent = std::array{0, 3, 20, 100}[R(4)];
+    std::array<u32, NUM_USED> ages;
+    for (u32 k = 0; k < NUM_USED; ++k)
+    {
+      ages[k] = Chance(percent) ? R(8) : 8 + R(248);
+      MemoryChanges::s_state.pages[first_used + k] = u8(now - ages[k]);
+    }
+    const u32 first = R(NUM_USED), count = R(NUM_USED - first + 1);
+    const u32 age = Chance(80) ? R(8) : R(MemoryChanges::MAX_AGE + 3);
+    bool expected = age > MemoryChanges::MAX_AGE;
+    for (u32 k = first; k < first + count; ++k)
+      expected |= ages[k] <= age + 1;
+    num_changed += expected;
+    if (MemoryChanges::HaveChanged({.first = first_used + first, .count = count}, now - age) ==
+        expected)
+    {
+      continue;
+    }
+    if (failed++ < 5)
+      printf("seed %u, case %u: %u pages from %u on, %u frames\n", seed, i, count, first, age);
+  }
+  printf("%u of %u answers wrong (%u times, something had changed)\n", failed, cases, num_changed);
+  return failed != 0;
+}
+
+// If the game changes the draws in a way that isn't noticed, that has to be found out soon, and
+// after a few times nothing may be relied on any more.
+static int CheckUnnoticedChanges()
+{
+  g_rng.seed(1);
+  u8* const ram = s_system.m_memory.m_ram;
+  Generator g;
+  const Format format = MakeFormat();
+  const u32 vertex_size = GetVertexSize(format);
+  Stream commands;
+  ChangeFormat(g, commands, format, 0);
+  Put8(commands, 0x40);
+  Put32(commands, MODELS);
+  Put32(commands, MODEL_SIZE);
+
+  // The model is one strip of triangles after the other, as many as there are in `counts`.
+  const auto write_model = [&](std::initializer_list<u32> counts) {
+    Stream s;
+    for (const u32 count : counts)
+    {
+      Put8(s, 0x98);
+      Put16(s, count);
+      s.resize(s.size() + count * vertex_size);
+    }
+    s.resize(MODEL_SIZE);
+    std::memcpy(ram + MODELS, s.data(), MODEL_SIZE);
+  };
+  const auto draw_frame = [&] {
+    const Step step{.commands = commands};
+    Result results[2];
+    for (const bool with_old_reader : {true, false})
+    {
+      Reset();
+      u32 cycles = 0;
+      u8* const data = commands.data();
+      if (with_old_reader)
+        OpcodeDecoder::RunFifo(DataReader(data, data + commands.size()), &cycles);
+      else
+        DirectDraw::RunCommands(data, commands.size(), &cycles);
+      results[with_old_reader] = Finish(cycles);
+    }
+    MemoryChanges::OnFrame();
+    return results[0] == results[1];
+  };
+
+  MemoryChanges::Reset();
+  OpcodeDecoder::g_record_fifo_data = true;
+  u32 failed = 0;
+  std::initializer_list<u32> models[] = {{8, 9, 10}, {8, 7, 10}, {8, 9, 10},
+                                         {8, 9, 4},  {30},       {3, 30}};
+  u32 num_changes = 0;
+  for (const auto& model : models)
+  {
+    write_model(model);
+    const bool should_be_noticed = num_changes == 0 || num_changes > 3;
+    u32 wrong = 0;
+    while (!draw_frame() && wrong < 100)
+      ++wrong;
+    // One of 64 is checked on average, and one of 96 at the least (MemoryChanges::SpotCheck).
+    failed += should_be_noticed ? wrong != 0 : wrong == 0 || wrong > 96;
+    for (int i = 0; i < 5; ++i)
+      failed += !draw_frame();
+    failed += MemoryChanges::IsReliable() != (num_changes < 3);
+    printf("change %u: right after %u frames, %s, %u checks failed\n", num_changes, wrong,
+           MemoryChanges::IsReliable() ? "still relied on" : "no longer relied on", failed);
+    ++num_changes;
+  }
+  OpcodeDecoder::g_record_fifo_data = false;
+  printf("%u checks failed\n", failed);
+  return failed != 0;
+}
+
 // ---- Cost ----
 
 // About what a frame of Sonic Adventure 2 Battle has: 1,773 draws of 7.6 vertices, with new state
@@ -697,8 +1144,15 @@ int main(int argc, char** argv)
   const std::string mode = argc > 1 ? argv[1] : "";
   if (mode == "check")
     return Check(argc > 2 ? atoi(argv[2]) : 100, argc > 3 ? atoi(argv[3]) : 1);
+  if (mode == "lists")
+    return CheckLists(argc > 2 ? atoi(argv[2]) : 100, argc > 3 ? atoi(argv[3]) : 1);
+  if (mode == "unnoticed")
+    return CheckUnnoticedChanges();
+  if (mode == "pages")
+    return CheckPages(argc > 2 ? atoi(argv[2]) : 100000, argc > 3 ? atoi(argv[3]) : 1);
   if (mode == "bench" && argc > 3)
     return Bench(argv[2], atoi(argv[3]));
-  printf("usage: commands check CASES [SEED] | bench old|new|place FRAMES\n");
+  printf("usage: commands check|lists|pages CASES [SEED] | unnoticed | "
+         "bench old|new|place FRAMES\n");
   return 2;
 }

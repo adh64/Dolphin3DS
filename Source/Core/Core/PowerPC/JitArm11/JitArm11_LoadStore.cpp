@@ -19,6 +19,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
 #include "Core/HW/GPFifo.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
 #include "Core/PowerPC/JitArm11/JitArm11Offsets.h"
@@ -1238,29 +1239,58 @@ bool JitArm11::CompileDcbz(UGeckoInstruction inst)
   }
 }
 
-// Without an emulated data cache, there is one thing left to do: the interpreter takes dcbf as a
-// hint that the game has written new code. Nearly always it's data, though, and then the cache line
-// has no blocks.
-bool JitArm11::CompileDcbf(UGeckoInstruction inst)
+// R0 = where the line of a cache instruction is, counted from the start of MEM1. MEM2 comes right
+// after that. The condition is LO if it's in one of them. Uncached addresses are as good as others.
+void JitArm11::EmitFindLine(UGeckoInstruction inst)
 {
   constexpr u32 MEM1_SIZE = JitArm11BlockCache::VALID_BLOCK_MEM1_SIZE;
   constexpr u32 MEM2_SIZE = JitArm11BlockCache::VALID_BLOCK_MEM2_SIZE;
+  // What's left without them is the physical address.
+  constexpr u32 MAPPING_BITS = 0xC0000000;
+
+  const Address address = GetGuestAddress(inst.RA, inst.RB);
+  if (address.kind == Address::Kind::Constant)
+    MOVI2R(R0, address.value & ~MAPPING_BITS);
+  else
+    BIC(R0, address.reg, Operand2::Imm(MAPPING_BITS));
+  CMP(R0, Operand2::Imm(MEM2_ADDRESS - MEM1_ADDRESS));
+  SUB(R0, R0, Operand2::Imm(MEM2_ADDRESS - MEM1_ADDRESS - MEM1_SIZE), CC_HS);
+  CMP(R0, Operand2::Imm(MEM1_SIZE + MEM2_SIZE));
+}
+
+// MemoryChanges::OnWritten() for that line. Only changes R1 and R2.
+void JitArm11::EmitMemoryChange()
+{
+  static_assert(MemoryChanges::MEM1_SIZE == JitArm11BlockCache::VALID_BLOCK_MEM1_SIZE &&
+                MemoryChanges::MEM2_SIZE == JitArm11BlockCache::VALID_BLOCK_MEM2_SIZE);
+  LDR(R1, PPC_REG, CTX_OFF(memory_changes));
+  LDRB(R2, R1, offsetof(MemoryChanges::State, time), CC_LO);
+  ADD(R1, R1, Operand2::Reg(R0, ST_LSR, MemoryChanges::PAGE_SHIFT), CC_LO);
+  STRB(R2, R1, offsetof(MemoryChanges::State, pages), CC_LO);
+}
+
+// Without an emulated data cache, all that's left to do is to note what the GPU may get to see now.
+bool JitArm11::CompileDcbst(UGeckoInstruction inst)
+{
+  if (!CanUseFastMemory())
+    return false;
+  EmitFindLine(inst);
+  EmitMemoryChange();
+  return true;
+}
+
+// The same, but the interpreter also takes dcbf as a hint that the game has written new code.
+// Nearly always it's data, though, and then the cache line has no blocks.
+bool JitArm11::CompileDcbf(UGeckoInstruction inst)
+{
   constexpr u32 LINE_SHIFT = 5;
 
   if (!CanUseFastMemory() || !CanCheckForBlocks())
     return false;
 
-  // R0 = where the line is in the bit set, times 32.
-  const Address address = GetGuestAddress(inst.RA, inst.RB);
-  if (address.kind == Address::Kind::Constant)
-    MOVI2R(R0, address.value - MEM1_ADDRESS);
-  else
-    SUB(R0, address.reg, Operand2::Imm(MEM1_ADDRESS));
-  CMP(R0, Operand2::Imm(MEM2_ADDRESS - MEM1_ADDRESS));
-  SUB(R0, R0, Operand2::Imm(MEM2_ADDRESS - MEM1_ADDRESS - MEM1_SIZE), CC_HS);
-
+  EmitFindLine(inst);
+  EmitMemoryChange();
   // Whatever isn't in MEM1 or MEM2 is left to the interpreter, too.
-  CMP(R0, Operand2::Imm(MEM1_SIZE + MEM2_SIZE));
   LDR(R1, PPC_REG, CTX_OFF(lines_with_blocks));
   ADD(R1, R1, Operand2::Reg(R0, ST_LSR, LINE_SHIFT + 3), CC_LO);
   LDRB(R1, R1, 0, CC_LO);

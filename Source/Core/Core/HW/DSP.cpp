@@ -37,6 +37,7 @@
 #include "Core/HW/HSP/HSP.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -538,6 +539,7 @@ void DSPManager::Do_ARAM_DMA()
     // Outgoing data from ARAM is mirrored every 64MB (verified on real HW)
     m_aram_dma.ARAddr &= 0x3ffffff;
     m_aram_dma.MMAddr &= 0x3ffffff;
+    const u32 destination = m_aram_dma.MMAddr;
 
     if (m_aram_dma.ARAddr < m_aram.size)
     {
@@ -584,6 +586,7 @@ void DSPManager::Do_ARAM_DMA()
         }
       }
     }
+    MemoryChanges::OnWritten(destination, m_aram_dma.MMAddr - destination);
   }
   else
   {

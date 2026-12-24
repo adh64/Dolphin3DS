@@ -816,6 +816,7 @@ bool HasRunOutOfTextureMemory()
 void MakeRoomForTextures()
 {
   SyncGpu();
+  FreeKeptMemory(false);
 }
 
 void OnTexturesMayHaveChanged()

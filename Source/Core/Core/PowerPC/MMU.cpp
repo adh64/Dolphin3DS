@@ -49,6 +49,7 @@
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/PowerPC/GDBStub.h"
 #include "Core/PowerPC/JitInterface.h"
@@ -490,6 +491,8 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     if (!m_ppc_state.m_enable_dcache || wi || flag != XCheckTLBFlag::Write)
       std::memcpy(&m_memory.GetRAM()[em_address], &swapped_data, size);
 
+    if (wi || flag != XCheckTLBFlag::Write)
+      MemoryChanges::OnWritten(em_address, size);
     return;
   }
 
@@ -507,6 +510,8 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     if (!m_ppc_state.m_enable_dcache || wi || flag != XCheckTLBFlag::Write)
       std::memcpy(&m_memory.GetEXRAM()[em_address], &swapped_data, size);
 
+    if (wi || flag != XCheckTLBFlag::Write)
+      MemoryChanges::OnWritten(em_address + 0x10000000, size);
     return;
   }
 
@@ -1127,6 +1132,7 @@ void MMU::StoreDCacheLine(u32 address)
 
   if (m_ppc_state.m_enable_dcache)
     m_ppc_state.dCache.Store(m_memory, address);
+  MemoryChanges::OnWritten(address, 32);
 }
 
 void MMU::InvalidateDCacheLine(u32 address)
@@ -1149,6 +1155,7 @@ void MMU::InvalidateDCacheLine(u32 address)
 
   if (m_ppc_state.m_enable_dcache)
     m_ppc_state.dCache.Invalidate(m_memory, address);
+  MemoryChanges::OnWritten(address, 32);
 }
 
 void MMU::FlushDCacheLine(u32 address)
@@ -1173,6 +1180,7 @@ void MMU::FlushDCacheLine(u32 address)
 
   if (m_ppc_state.m_enable_dcache)
     m_ppc_state.dCache.Flush(m_memory, address);
+  MemoryChanges::OnWritten(address, 32);
 }
 
 void MMU::TouchDCacheLine(u32 address, bool store)

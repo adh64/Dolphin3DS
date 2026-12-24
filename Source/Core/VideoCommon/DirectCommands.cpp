@@ -18,6 +18,7 @@
 #include "Common/Inline.h"
 #include "Common/Swap.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/System.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/BPStructs.h"
@@ -204,7 +205,90 @@ struct Run
   u32 cycles = 0;
   u32 commands = 0;
   bool in_display_list = false;
+  // Where the display list is, on the host and as MemoryChanges counts.
+  const u8* list = nullptr;
+  u32 list_offset = 0;
 };
+
+// The draws of models are tiny, and a frame can have twenty thousand of them. Their display lists
+// hardly ever change, so there's no need to walk over all of them each time, only to find out where
+// they end. That would even take time in frames that aren't shown.
+struct alignas(32) KnownDraws
+{
+  Draws draws;
+  const u8* list_end = nullptr;
+  u32 vertex_size = 0;
+  u32 time = 0;  // when they were last known to be there (see MemoryChanges.h)
+};
+constexpr u32 NUM_SETS_LOG2 = 10;
+std::array<std::array<KnownDraws, 2>, 1u << NUM_SETS_LOG2> s_known_draws;
+u32 s_last_id = 0;
+
+// The same as FindDraws(), in the display list of `run`.
+Draws FindKnownDraws(const u8* data, const u8* const end, u32 vertex_size, const Run& run)
+{
+  // With less than this, looking them up isn't worth it.
+  constexpr ptrdiff_t MIN_SIZE = 0x80;
+  constexpr u32 MIN_VERTICES = 24;
+  // Now and then they are walked over nevertheless.
+  static MemoryChanges::SpotCheck<64> s_check;
+
+  if (end - data < MIN_SIZE || run.list_offset >= MemoryChanges::SIZE ||
+      !MemoryChanges::IsReliable())
+  {
+    return FindDraws(data, end, vertex_size);
+  }
+
+  const auto are_these = [&](const KnownDraws& draws) {
+    return draws.draws.begin == data && draws.vertex_size == vertex_size && draws.list_end == end;
+  };
+  const u32 now = MemoryChanges::GetTime();
+  const u32 hash = static_cast<u32>(reinterpret_cast<uintptr_t>(data)) * 0x9E3779B1u;
+  auto& set = s_known_draws[hash >> (32 - NUM_SETS_LOG2)];
+  // Either these, or the ones that weren't needed for the longest time.
+  KnownDraws* known = &set[0];
+  for (KnownDraws& other : set)
+  {
+    if (are_these(other))
+    {
+      known = &other;
+      break;
+    }
+    if (now - other.time > now - known->time)
+      known = &other;
+  }
+
+  bool is_known = false;
+  if (are_these(*known))
+  {
+    const auto pages = MemoryChanges::GetPages(run.list_offset + static_cast<u32>(data - run.list),
+                                               static_cast<u32>(known->draws.end - data));
+    is_known = !MemoryChanges::HaveChanged(pages, known->time);
+    if (is_known && s_check.IsNext()) [[unlikely]]
+    {
+      const Draws draws = FindDraws(data, end, vertex_size);
+      is_known = draws.end == known->draws.end && draws.num_draws == known->draws.num_draws &&
+                 draws.num_vertices == known->draws.num_vertices;
+      if (!is_known)
+      {
+        MemoryChanges::OnUnexpectedChange({&pages, 1}, known->time);
+        known->draws = {};
+      }
+    }
+  }
+  if (!is_known)
+  {
+    Draws draws = FindDraws(data, end, vertex_size);
+    if (draws.num_vertices < MIN_VERTICES)
+      return draws;
+    draws.id = ++s_last_id;
+    known->draws = draws;
+    known->list_end = end;
+    known->vertex_size = vertex_size;
+  }
+  known->time = now;
+  return known->draws;
+}
 
 u32 RunCommands(const u8* const start, const u32 size, Run& run);
 
@@ -221,6 +305,8 @@ void RunDisplayList(u32 address, u32 size, Run& run)
   auto& fifo = system.GetFifo();
   fifo.OnRamRead(data, size, Fifo::LateReadCheck::Kind::DisplayList);
   run.in_display_list = true;
+  run.list = data;
+  run.list_offset = MemoryChanges::GetOffset(address & ~31u);
   if (!fifo.IsGameAhead())
   {
     RunCommands(data, size, run);
@@ -286,7 +372,9 @@ u32 RunCommands(const u8* const start, const u32 size, Run& run)
     {
       const u32 vat = static_cast<u8>(opcode) & OpcodeDecoder::GX_VAT_MASK;
       const VertexLoaderBase* const loader = VertexLoaderManager::RefreshLoader(vat);
-      const Draws draws = FindDraws(data, end, loader->m_vertex_size);
+      const u32 vertex_size = loader->m_vertex_size;
+      const Draws draws = run.in_display_list ? FindKnownDraws(data, end, vertex_size, run) :
+                                                FindDraws(data, end, vertex_size);
       if (draws.num_draws == 0)
         break;
       run.cycles += draws.num_vertices * 4 * 3 + draws.num_draws * 6;

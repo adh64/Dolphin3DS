@@ -10,6 +10,8 @@
 //   gpu interruptions CASES [SEED]    a stuck GPU and the HOME Menu in the middle of pictures
 //   gpu state CASES [SEED]            only sending what changed = sending everything for each draw
 //   gpu room CASES [SEED]             the same with hardly any memory for textures
+//   gpu scenes CASES [SEED]           vertices that are kept = converting them for each draw
+//   gpu kept CASES [SEED]             the same when the game changes them, noticed or not
 //   gpu compare CASES [SEED] [SHOW]   pictures with vertices from the GPU = with Dolphin's vertices
 //   gpu numbers CASES [SEED]          infinite and huge numbers from the game never reach the GPU
 //   gpu textures CASES [SEED]         converted textures = Dolphin's texture decoder
@@ -41,6 +43,7 @@
 #include "Common/FileUtil.h"
 #include "Common/Timer.h"
 #include "Core/Config/GraphicsSettings.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/System.h"
 #include "VideoBackends/Software/CTRGPU.h"
 #include "VideoBackends/Software/CTRGPUInternal.h"
@@ -367,21 +370,27 @@ static bool HasMissingVertex(const Case& c, u32 stride)
   return false;
 }
 
-static void DrawWithGpu(const Case& c)
+// The renderer knows a format by its loader. Loaders stay where they are.
+static const VertexLoader& GetLoader(const Case& c)
 {
-  // The renderer knows a format by its loader. Loaders stay where they are.
   static std::map<std::vector<u32>, std::unique_ptr<VertexLoader>> loaders;
   const std::vector<u32> key = {c.desc.low.Hex, c.desc.high.Hex, c.vat.g0.Hex, c.vat.g1.Hex,
                                 c.vat.g2.Hex};
   auto& loader = loaders[key];
   if (!loader)
     loader = std::make_unique<VertexLoader>(c.desc, c.vat);
+  return *loader;
+}
+
+static void DrawWithGpu(const Case& c)
+{
+  const VertexLoader& loader = GetLoader(c);
   // As draw commands that follow each other: an empty one, the vertices in one or two parts, and
   // one that is too small to draw anything.
   static std::vector<u8> fifo;
   fifo.clear();
   DirectDraw::Draws draws{};
-  const u32 stride = loader->m_vertex_size;
+  const u32 stride = loader.m_vertex_size;
   const auto put = [&](u32 first, u32 count) {
     fifo.push_back(u8(0x80 | u32(c.primitive) << 3));
     fifo.push_back(u8(count >> 8));
@@ -406,7 +415,7 @@ static void DrawWithGpu(const Case& c)
   fifo.resize(size + 32);
   draws.begin = fifo.data();
   draws.end = fifo.data() + size;
-  DirectDraw::s_draw(*loader, c.desc, c.vat, draws);
+  DirectDraw::s_draw(loader, c.desc, c.vat, draws);
 }
 
 // ---- Tests ----
@@ -593,6 +602,26 @@ static void ChangeSomething(const SavedState& other)
     DirectDraw::OnBPWrite(0xE0 + i * 2);
     DirectDraw::OnBPWrite(0xE1 + i * 2);
   }
+}
+
+// The game loads two matrices: the one for positions, and after a draw that nobody can see, some
+// other one.
+static void ChangeMatricesUnseen(const SavedState& other, const Case& c)
+{
+  const auto load_matrix = [&other](u32 row) {
+    std::memcpy(&xfmem.posMatrices[row * 4], &other.xf.posMatrices[row * 4], 3 * 4 * sizeof(float));
+    DirectDraw::OnXFMemoryWrite(row * 4, 3 * 4);
+  };
+  const auto set_cull_mode = [](CullMode mode) {
+    bpmem.genMode.cull_mode = mode;
+    DirectDraw::OnBPWrite(BPMEM_GENMODE);
+  };
+  load_matrix(std::min<u32>(xfmem.MatrixIndexA.PosNormalMtxIdx, 61));
+  const CullMode cull_mode = bpmem.genMode.cull_mode;
+  set_cull_mode(CullMode::All);
+  DrawWithGpu(c);
+  set_cull_mode(cull_mode);
+  load_matrix(R(20) * 3);
 }
 
 // Fills the picture with a colour and with the farthest depth.
@@ -793,6 +822,8 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result, GpuTimi
       MakeCase(c);
     for (int changes = Chance(50) ? 0 : R(4); changes > 0; --changes)
       ChangeSomething(other);
+    if (Chance(5))
+      ChangeMatricesUnseen(other, c);
     if (Chance(3) && s_texture_room == 0)
     {
       // The game changes a texture.
@@ -958,6 +989,64 @@ static int TestInterruptions(u32 cases, u32 seed)
   return failed != 0;
 }
 
+// Returns what is different, if there is something.
+static std::string Compare(const RunResult& first, const RunResult& second, bool pictures)
+{
+  if (first.triangles.size() != second.triangles.size())
+  {
+    const auto difference = std::ranges::mismatch(
+        first.triangles, second.triangles, [](const pica::Triangle& a, const pica::Triangle& b) {
+          return std::memcmp(a.v, b.v, sizeof(a.v)) == 0;
+        });
+    return fmt::format("number of triangles, another one from triangle {} on",
+                       difference.in1 - first.triangles.begin());
+  }
+  for (size_t i = 0; i < first.triangles.size(); ++i)
+  {
+    const auto& a = first.triangles[i];
+    const auto& b = second.triangles[i];
+    if (std::memcmp(a.v, b.v, sizeof(a.v)) != 0)
+    {
+      std::string what = "triangle " + std::to_string(i) + " (float number: value/value)";
+      const float* const x = reinterpret_cast<const float*>(a.v);
+      const float* const y = reinterpret_cast<const float*>(b.v);
+      for (size_t k = 0; k < sizeof(a.v) / 4; ++k)
+      {
+        if (std::memcmp(&x[k], &y[k], 4))
+          what += fmt::format(" {}: {}/{}", k, x[k], y[k]);
+      }
+      return what;
+    }
+    const pica::PixelState& s = first.states[a.state];
+    const pica::PixelState& t = second.states[b.state];
+    if (s == t)
+      continue;
+    std::string what = "state of triangle " + std::to_string(i) + ":";
+    for (u32 k = 0; k < 0x120; ++k)
+    {
+      if (s[k] != t[k])
+        what += fmt::format(" {:03x}={:08x}/{:08x}", k, s[k], t[k]);
+    }
+    if (getenv("STAGES"))
+    {
+      static constexpr u32 STAGES[6] = {0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8};
+      for (const u32 stage : STAGES)
+      {
+        for (u32 k = 0; k < 5; ++k)
+          what += fmt::format("{}{:08x}", k ? " " : "\n", s[stage + k]);
+        for (u32 k = 0; k < 5; ++k)
+          what += fmt::format("{}{:08x}", k ? " " : "  |  ", t[stage + k]);
+      }
+    }
+    return what;
+  }
+  if (pictures && (first.color != second.color || first.depth != second.depth))
+    return "picture";
+  if (pictures && first.screen != second.screen)
+    return "screen";
+  return "";
+}
+
 static int TestState(u32 cases, u32 seed)
 {
   const char* const only = getenv("ONLY");
@@ -979,57 +1068,7 @@ static int TestState(u32 cases, u32 seed)
     bending += r[1].bending_draws;
     for (int k = 0; k < 2; ++k)
       draws[k] += r[k].pica_draws, words[k] += r[k].words, lists[k] += r[k].lists;
-    std::string what;
-    if (r[0].triangles.size() != r[1].triangles.size())
-    {
-      const auto difference = std::ranges::mismatch(
-          r[0].triangles, r[1].triangles, [](const pica::Triangle& a, const pica::Triangle& b) {
-            return std::memcmp(a.v, b.v, sizeof(a.v)) == 0;
-          });
-      what = fmt::format("number of triangles, another one from triangle {} on",
-                         difference.in1 - r[0].triangles.begin());
-    }
-    for (size_t i = 0; i < r[0].triangles.size() && what.empty(); ++i)
-    {
-      const auto& a = r[0].triangles[i];
-      const auto& b = r[1].triangles[i];
-      if (std::memcmp(a.v, b.v, sizeof(a.v)) != 0)
-      {
-        what = "triangle " + std::to_string(i) + " (float number: value/value)";
-        const float* const x = reinterpret_cast<const float*>(a.v);
-        const float* const y = reinterpret_cast<const float*>(b.v);
-        for (size_t k = 0; k < sizeof(a.v) / 4; ++k)
-        {
-          if (std::memcmp(&x[k], &y[k], 4))
-            what += fmt::format(" {}: {}/{}", k, x[k], y[k]);
-        }
-      }
-      else if (r[0].states[a.state] != r[1].states[b.state])
-      {
-        what = "state of triangle " + std::to_string(i) + ":";
-        for (u32 k = 0; k < 0x120; ++k)
-        {
-          if (r[0].states[a.state][k] != r[1].states[b.state][k])
-            what += fmt::format(" {:03x}={:08x}/{:08x}", k, r[0].states[a.state][k],
-                                r[1].states[b.state][k]);
-        }
-        if (getenv("STAGES"))
-        {
-          static constexpr u32 STAGES[6] = {0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8};
-          for (const u32 stage : STAGES)
-          {
-            for (u32 k = 0; k < 5; ++k)
-              what += fmt::format("{}{:08x}", k ? " " : "\n", r[0].states[a.state][stage + k]);
-            for (u32 k = 0; k < 5; ++k)
-              what += fmt::format("{}{:08x}", k ? " " : "  |  ", r[1].states[b.state][stage + k]);
-          }
-        }
-      }
-    }
-    if (what.empty() && pictures && (r[0].color != r[1].color || r[0].depth != r[1].depth))
-      what = "picture";
-    if (what.empty() && pictures && r[0].screen != r[1].screen)
-      what = "screen";
+    const std::string what = Compare(r[0], r[1], pictures);
     if (!what.empty())
     {
       if (failed++ < 8)
@@ -1043,6 +1082,8 @@ static int TestState(u32 cases, u32 seed)
          lists[1]);
   return failed != 0;
 }
+
+#include "scenes.inc"
 
 // Whatever numbers a game has, the GPU only gets such that it can work with.
 static int TestNumbers(u32 cases, u32 seed)
@@ -1480,9 +1521,8 @@ int main(int argc, char** argv)
   pica::Init();
   pica::g_filter_state = Normalize;
   s_system = static_cast<Core::System*>(std::calloc(1, sizeof(Core::System) + 64));
-  s_system->GetMemory().m_ram =
-      static_cast<u8*>(std::aligned_alloc(4096, Memory::MemoryManager::SIZE));
-  std::memset(s_system->GetMemory().m_ram, 0, Memory::MemoryManager::SIZE);
+  static_assert(MEM1_SIZE == Memory::MemoryManager::SIZE);
+  s_system->GetMemory().m_ram = g_ram;
   // (COPY=0: without generated code.)
   if (!getenv("COPY") || atoi(getenv("COPY")))
     s_system->GetMemory().m_arrays = g_arrays;
@@ -1509,6 +1549,10 @@ int main(int argc, char** argv)
     s_texture_room = (getenv("ROOM") ? atoi(getenv("ROOM")) : 56) << 10;
     return TestState(cases, seed);
   }
+  if (what == "scenes")
+    return TestScenes(cases, seed);
+  if (what == "kept")
+    return TestKept(cases, seed);
   if (what == "numbers")
     return TestNumbers(cases, seed);
   if (what == "compare")

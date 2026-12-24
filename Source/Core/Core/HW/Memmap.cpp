@@ -32,6 +32,7 @@
 #include "Core/HW/DVD/DVDInterface.h"
 #include "Core/HW/EXI/EXI.h"
 #include "Core/HW/MMIO.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/MemoryInterface.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/HW/SI/SI.h"
@@ -703,6 +704,7 @@ void MemoryManager::CopyToEmu(u32 address, const void* data, size_t size)
     return;
   }
   memcpy(pointer, data, size);
+  MemoryChanges::OnWritten(address, static_cast<u32>(size));
 }
 
 void MemoryManager::Memset(u32 address, u8 value, size_t size)
@@ -717,6 +719,7 @@ void MemoryManager::Memset(u32 address, u8 value, size_t size)
     return;
   }
   memset(pointer, value, size);
+  MemoryChanges::OnWritten(address, static_cast<u32>(size));
 }
 
 std::string MemoryManager::GetString(u32 em_address, size_t size)

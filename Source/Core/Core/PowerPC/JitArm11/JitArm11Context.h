@@ -59,6 +59,8 @@ struct alignas(32) JitArm11Context
   BigEndian<const void*> host_page_table{};
   // JitBaseBlockCache::GetBlockBitSet()
   BigEndian<const void*> lines_with_blocks{};
+  // MemoryChanges::s_state
+  BigEndian<void*> memory_changes{};
   BigEndian<JitArm11*> jit{};
   BigEndian<Interpreter*> interpreter{};
   BigEndian<PowerPC::MMU*> mmu{};

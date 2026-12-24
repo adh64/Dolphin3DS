@@ -56,6 +56,7 @@
 #include "Core/HW/CPU.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/PowerPC/DrawCode/CallRecord.h"
 #include "Core/PowerPC/DrawCode/DrawFunctions.h"
@@ -794,6 +795,8 @@ extern std::vector<unsigned char> g_gather;
 struct Snapshot
 {
   std::vector<u8> state, ram, exram, gather;
+  // The pages of RAM that the GPU may have got to see something new in (see MemoryChanges.h).
+  std::vector<u8> changes;
   void Take(size_t ram_bytes)
   {
     gather = g_gather;
@@ -801,12 +804,14 @@ struct Snapshot
     gather.insert(gather.end(), (u8*)g_ppc->gather_pipe_base_ptr, (u8*)g_ppc->gather_pipe_ptr);
     state.assign((u8*)g_ppc, (u8*)g_ppc + sizeof(*g_ppc));
     ram.assign(g_ram, g_ram + ram_bytes);
+    changes.assign(MemoryChanges::s_state.pages.begin(), MemoryChanges::s_state.pages.end());
   }
   void Restore() const
   {
     g_gather.clear();
     memcpy((void*)g_ppc, state.data(), state.size());
     memcpy(g_ram, ram.data(), ram.size());
+    std::ranges::copy(changes, MemoryChanges::s_state.pages.begin());
   }
   const PowerPC::PowerPCState& S() const { return *(const PowerPC::PowerPCState*)state.data(); }
 };
@@ -944,6 +949,19 @@ static std::string Compare(const Snapshot& ref, const Snapshot& jit, bool check_
                x, y);
       diff += buf;
     }
+  if (ref.changes != jit.changes)
+  {
+    int shown = 0;
+    for (size_t i = 0; i < ref.changes.size() && shown < 4; ++i)
+    {
+      if (ref.changes[i] == jit.changes[i])
+        continue;
+      snprintf(buf, sizeof buf, "  page %05zx: written back for the GPU by the %s only\n", i,
+               ref.changes[i] > jit.changes[i] ? "interpreter" : "jit");
+      diff += buf;
+      shown++;
+    }
+  }
   if (check_ram && ref.ram != jit.ram)
   {
     int shown = 0;
@@ -1237,7 +1255,11 @@ static void InitSystem()
   };
   auto& exceptions = system.GetPowerPC().GetExceptionHistory();
   g_sim.writable.push_back(range(&exceptions, sizeof(exceptions), "exceptions"));
-  g_sim.readable = {range(g_region, g_region_size, "code")};
+  auto& changes = MemoryChanges::s_state;
+  changes.time = 1;
+  g_sim.writable.push_back(range(&changes.pages, sizeof(changes.pages), "memory changes"));
+  g_sim.readable = {range(g_region, g_region_size, "code"),
+                    range(&changes, sizeof(changes), "memory changes")};
   auto& timing = system.GetCoreTiming().GetGlobals();
   timing.last_OC_factor_inverted = 1.0f;
   timing.fake_TB_start_value = 0x0000000123456789ull;

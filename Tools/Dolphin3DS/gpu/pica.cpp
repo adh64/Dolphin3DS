@@ -44,8 +44,9 @@ static bool s_unwritten_pixels = false;      // are still in the GPU's caches
 static u32 s_draws_in_list = 0;
 static aptHookCookie s_first_hook{};
 
-static constexpr u32 LINEAR = 0x30000000, LINEAR_SIZE = 32 << 20, VRAM = 0x1F000000,
-                     VRAM_SIZE = 6 << 20;
+// Linear memory is as far up as it can be in the largest memory mode of a New 3DS, with 178 MB.
+static constexpr u32 LINEAR_SIZE = 32 << 20, LINEAR_PA = 0x20000000 + (178 << 20) - LINEAR_SIZE,
+                     LINEAR = LINEAR_PA + 0x10000000, VRAM = 0x1F000000, VRAM_SIZE = 6 << 20;
 
 static u32 s_regs[0x300];
 static float s_uniforms[96][4];
@@ -122,9 +123,9 @@ static u8* FromPhys(u32 pa, u32 size)
 {
   if (pa >= 0x18000000 && pa + size <= 0x18000000 + VRAM_SIZE)
     return reinterpret_cast<u8*>(pa - 0x18000000 + VRAM);
-  if (pa >= 0x20000000 && pa + size <= 0x20000000 + LINEAR_SIZE)
+  if (pa >= LINEAR_PA && pa + size <= LINEAR_PA + LINEAR_SIZE)
   {
-    const u32 offset = pa - 0x20000000;
+    const u32 offset = pa - LINEAR_PA;
     if (memcmp(&s_flushed[offset], reinterpret_cast<const u8*>(LINEAR) + offset, size) != 0)
       Error("%u bytes at %08x have changed since the last flush", size, pa);
     return &s_flushed[offset];
@@ -1255,6 +1256,12 @@ void* linearAlloc(size_t size)
 }
 void linearFree(void* p)
 {
+  // The GPU mustn't need it any more, and nobody else either.
+  if (const auto it = pica::s_linear.used.find(u32(p) - pica::LINEAR);
+      it != pica::s_linear.used.end())
+  {
+    memset(p, 0xDD, it->second);
+  }
   pica::s_linear.Free(p);
 }
 void* vramAlloc(size_t size)
@@ -1275,7 +1282,7 @@ u32 osConvertVirtToPhys(const void* p)
   if (a >= pica::VRAM && a < pica::VRAM + pica::VRAM_SIZE)
     return a - pica::VRAM + 0x18000000;
   if (a >= pica::LINEAR && a < pica::LINEAR + pica::LINEAR_SIZE)
-    return a - pica::LINEAR + 0x20000000;
+    return a - pica::LINEAR + pica::LINEAR_PA;
   return 0;
 }
 Result GSPGPU_FlushDataCache(const void* data, u32 size)

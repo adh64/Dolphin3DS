@@ -31,6 +31,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Host.h"
 #include "Core/System.h"
@@ -198,6 +199,7 @@ void FifoManager::Init()
   m_late_from_mid_frame = false;
   m_idle_since = 0;
   FrameSkip::Reset();
+  MemoryChanges::Reset();
 }
 
 void FifoManager::Shutdown()

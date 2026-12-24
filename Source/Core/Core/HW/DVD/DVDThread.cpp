@@ -23,6 +23,7 @@
 #include "Core/HW/DVD/DVDInterface.h"
 #include "Core/HW/DVD/FileMonitor.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/IOS/ES/Formats.h"
 #include "Core/System.h"
@@ -374,6 +375,7 @@ void DVDThread::FinishRead(u64 id, s64 cycles_late)
       return;
     }
     // The data is already in emulated RAM.
+    MemoryChanges::OnWritten(request.output_address, request.length);
     const u8* const data =
         m_system.GetMemory().GetPointerForRange(request.output_address, request.length);
     dvd_interface.FinishExecutingCommand(request.reply_type, DVD::DIInterruptType::TCINT,

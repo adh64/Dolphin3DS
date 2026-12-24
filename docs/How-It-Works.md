@@ -524,6 +524,15 @@ How it draws:
   of ARM code that does just that and nothing else, and hands it all draws that follow each other at
   once. In Super Mario Galaxy 2, that takes a bit more than a quarter of the instructions per draw.
   On a PC, 56,000 random sets of draws came out exactly as without that code.
+* **Keeping them:** levels and models are the same in each picture, only seen from another place. When a
+  display list comes up a second time with the same arrays, its vertices go into memory of their own,
+  each of them only once, and from then on the GPU takes them from there. One of 64 is copied again
+  anyway and compared, in case Dolphin has missed that the game changed something. After the third such
+  case, nothing is kept any more in that game.
+* **Noticing changes:** Dolphin takes a note for each kilobyte of the emulated RAM when something new gets
+  there that the GPU could see. A game that changes a model has to write it back from the CPU's cache
+  before the GPU draws it, and the JIT takes the note at the instruction for that. So the usual stores
+  don't get any slower. Reads from the disc and copies by the hardware take notes as well.
 * **Lighting:** the vertex shader also lights the vertices: up to eight lights with the GameCube's
   spot, distance and highlight attenuation, ambient and material colours, and texture coordinates
   made from positions or normals. The CPU only does that for what's left: draws that need both of
@@ -531,6 +540,9 @@ How it draws:
 * **Merged draws:** draws that follow each other with the same state go to the GPU as one. Matrices,
   colours and textures are only worked out again when the game has really changed them, and only what
   differs is sent to the GPU.
+* **Only what's new:** from one model to the next, a game often only loads another matrix. Dolphin notes
+  which rows of the matrices and which registers get other values, works out again only what depends on
+  these, and compares only that with what the GPU already has.
 * **Pictures in parts:** the 3DS GPU could wait until a whole picture is prepared, but then the video core
   would have to wait for the GPU before it can prepare the next one. So as soon as the GPU has nothing to do
   and there's enough for it, it gets what has been prepared so far. When the last draw of a picture is ready,

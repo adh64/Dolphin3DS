@@ -46,6 +46,7 @@ if(NINTENDO_3DS)
     CTRGPU.h
     CTRGPUCopies.cpp
     CTRGPUDraw.cpp
+    CTRGPUKept.cpp
     CTRGPUInternal.h
     CTRGPUReport.cpp
     CTRGPUState.cpp

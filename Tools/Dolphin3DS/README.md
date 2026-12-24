@@ -52,12 +52,15 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `gpu-interruptions` | The GPU gets stuck, or the HOME Menu opens, at any time in random scenes. The pictures after that have to be right |
 | `gpu-state` | Random scenes look the same whether the renderer only sends the GPU what changed, or everything for each draw. It gets the pictures in parts, and starts with each of them at once, late, or at any time |
 | `gpu-room` | The same with hardly any memory for textures |
+| `gpu-scenes` | Made-up games with levels and models that come up in each picture look the same whether the renderer keeps their vertices or not. The games also change some of them, bend them, hide them, load others in their place and open the HOME Menu, and at times there's hardly any memory |
+| `gpu-kept` | A made-up game changes a model again and again, right after its vertices were kept: often just one number in one array. The next picture has to show it. If nobody takes note of a change, the renderer has to find out by itself |
 | `gpu-compare` | Pictures with vertices from the GPU, compared to those with vertices from Dolphin's code |
 | `gpu-numbers` | Infinite and huge numbers from the game never reach the 3DS GPU, which could get stuck |
 | `gpu-textures` | Converted textures, also when the game or copies of the screen change parts of them, or when a game puts its moving tiles together into one large texture |
 | `gpu-depth` | Depth from textures |
 | `copies` | The colours of all formats for copies of the screen |
 | `commands`, `commands-ahead` | The fast reader for the game's graphics commands does the same as Dolphin's, in the same order |
+| `commands-lists` | The same with display lists that stay for many frames, as the reader remembers where their draws are. The game changes them, calls parts of them, and loads others in their place. Also whether the notes about changed memory say the right thing for any range of pages, and what happens when a change isn't noted |
 | `ahead` | Made-up games and the video core on two real threads, with the games running ahead of the video, also past the places where they make the GPU stop. Some of them don't like that |
 | `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port |
 | `ios` | A made-up game that finds Wii Remotes through the emulated IOS, reads their input and sends them reports, with pauses and mistakes. IOS leaves out the updates in which nothing would happen, but has to give the same answers at the same times as with the code from before the port |

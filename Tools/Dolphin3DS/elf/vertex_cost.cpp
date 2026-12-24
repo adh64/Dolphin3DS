@@ -482,8 +482,9 @@ int main(int argc, char** argv)
     const u32 a_needs = g.Allocate(sizeof needs), a_target = g.Allocate(sizeof target);
     std::memcpy(cpu.mem + a_needs, &needs, sizeof needs);
     std::memcpy(cpu.mem + a_target, &target, sizeof target);
-    call(f_update,
-         {object, ~0u, a_needs, a_target, u32(OpcodeDecoder::Primitive::GX_DRAW_TRIANGLE_STRIP)});
+    // Everything is dirty, and all rows of the matrices are.
+    call(f_update, {object, ~0u, ~0u, ~0u, a_needs, a_target,
+                    u32(OpcodeDecoder::Primitive::GX_DRAW_TRIANGLE_STRIP)});
 
     // The game's strips. The first of them only warm up the caches.
     constexpr int FIRST_DRAWS = 20;

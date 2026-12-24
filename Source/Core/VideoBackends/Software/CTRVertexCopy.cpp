@@ -28,9 +28,10 @@ size_t s_code_used = 0;
 struct Entry
 {
   VertexCopyFormat format;
-  const void* code;
+  CopyCode code;
 };
 std::vector<Entry> s_entries;
+u32 s_last_id = 0;
 
 // The arguments of the generated function.
 constexpr Reg SRC = R0;
@@ -494,7 +495,7 @@ const u8* CopyGenerator::Generate()
 }
 }  // namespace
 
-const void* GetCopyCode(const VertexCopyFormat& format)
+CopyCode GetCopyCode(const VertexCopyFormat& format)
 {
   const auto it = std::ranges::find(s_entries, format, &Entry::format);
   if (it != s_entries.end())
@@ -502,7 +503,7 @@ const void* GetCopyCode(const VertexCopyFormat& format)
 
   static const bool s_is_executable = Common::CTR::MakeExecutable(s_code, CODE_SIZE);
   if (!s_is_executable)
-    return nullptr;
+    return {};
   if (s_code_used + MAX_FUNCTION_SIZE > CODE_SIZE)
     ForgetCopyCode();
 
@@ -520,7 +521,7 @@ const void* GetCopyCode(const VertexCopyFormat& format)
     // Functions start where a line of the instruction cache does.
     s_code_used = (end - s_code + 31) & ~size_t(31);
   }
-  s_entries.push_back({format, end ? code : nullptr});
+  s_entries.push_back({format, {.code = end ? code : nullptr, .id = ++s_last_id}});
   return s_entries.back().code;
 }
 

@@ -12,6 +12,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -132,6 +133,10 @@ void GPFifoManager::UpdateGatherPipe()
       const CpuProfile::Scope copying(CpuProfile::Activity::Fifo, CpuProfile::COPYING);
 #endif
       memory.CopyToEmu(write_pointer, data, size);
+    }
+    else
+    {
+      MemoryChanges::OnWritten(write_pointer, size);
     }
     pipe_count -= size;
     data += size;

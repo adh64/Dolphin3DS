@@ -30,6 +30,7 @@
 #include "Core/HW/CPU.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/Host.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -347,6 +348,7 @@ bool JitArm11::Init()
   if (!m_block_cache.Init())
     return false;
   m_context.lines_with_blocks = m_block_cache.GetBlockBitSet();
+  m_context.memory_changes = &MemoryChanges::s_state;
 
   code_block.m_stats = &js.st;
   code_block.m_gpa = &js.gpa;
@@ -1775,10 +1777,10 @@ bool JitArm11::CompileNative(const PPCAnalyst::CodeOp& op)
       return !bJITSystemRegistersOff;
     case 1014:  // dcbz
       return !bJITLoadStoreOff && CompileDcbz(inst);
-    case 54:  // dcbst: nothing to do without an emulated data cache
-      return !bJITLoadStoreOff && CanUseFastMemory();
+    case 54:  // dcbst
+      return !bJITLoadStoreOff && CompileDcbst(inst);
     case 470:  // dcbi: the same, but not for user mode
-      return !bJITLoadStoreOff && CanUseFastMemory() && IsSupervisorMode();
+      return !bJITLoadStoreOff && IsSupervisorMode() && CompileDcbst(inst);
     case 86:  // dcbf
       return !bJITLoadStoreOff && CompileDcbf(inst);
     case 534:  // lwbrx

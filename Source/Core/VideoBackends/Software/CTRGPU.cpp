@@ -156,7 +156,8 @@ void LogInit(const char* what)
 // How much there is that the GPU hasn't got yet, in bytes.
 u32 GetPartSize()
 {
-  return gpuCmdBufOffset * sizeof(ctru_u32) + g_draw_memory.vertex_pos - s_submitted.vertex_pos;
+  return gpuCmdBufOffset * sizeof(ctru_u32) + g_draw_memory.vertex_pos - s_submitted.vertex_pos +
+         g_kept_part_size;
 }
 
 // Gets everything ready for C3D_FrameSplit() or C3D_FrameEnd().
@@ -168,6 +169,8 @@ void FinishPart()
               g_draw_memory.vertex_pos - s_submitted.vertex_pos);
   FlushMemory(g_draw_memory.indices + s_submitted.index_pos,
               (g_draw_memory.index_pos - s_submitted.index_pos) * sizeof(u16));
+  FlushKept();
+  g_kept_part_size = 0;
   s_submitted = {.num_parts = s_submitted.num_parts + 1,
                  .vertex_pos = g_draw_memory.vertex_pos,
                  .index_pos = g_draw_memory.index_pos};
@@ -308,7 +311,6 @@ bool AllocateDrawMemory(u32 vertex_size)
       .vertex_size = vertex_size,
       .indices = reinterpret_cast<u16*>(memory + vertex_size),
       .index_size = INDEX_COUNT,
-      .base_paddr = osConvertVirtToPhys(memory),
   };
   return true;
 }
@@ -438,6 +440,15 @@ void BeforeChange()
   g_context_changed = true;
 }
 
+// Tells citro3d where the vertices are, all in one buffer.
+void SetVertexBuffer(const void* vertices, u32 stride, int num_attributes, u64 permutation)
+{
+  C3D_BufInfo* const buffers = C3D_GetBufInfo();
+  BufInfo_Init(buffers);
+  buffers->base_paddr = osConvertVirtToPhys(reinterpret_cast<const void*>(__ctru_linear_heap));
+  BufInfo_Add(buffers, vertices, stride, num_attributes, permutation);
+}
+
 // Switches to vertices in clip space (in pixels for the screen).
 void UseSimplePipeline()
 {
@@ -456,10 +467,7 @@ void UseSimplePipeline()
     AttrInfo_AddLoader(attributes, ATTRIBUTE_COLOR, GPU_UNSIGNED_BYTE, 4);
     for (int unit = 0; unit < NUM_UNITS; ++unit)
       AttrInfo_AddLoader(attributes, ATTRIBUTE_COORD0 + unit, GPU_FLOAT, 2);
-    C3D_BufInfo* const buffers = C3D_GetBufInfo();
-    BufInfo_Init(buffers);
-    buffers->base_paddr = g_draw_memory.base_paddr;
-    BufInfo_Add(buffers, g_draw_memory.vertices, sizeof(SimpleVertex), 5, 0x43210);
+    SetVertexBuffer(g_draw_memory.vertices, sizeof(SimpleVertex), 5, 0x43210);
   }
   s_projection_is_screen = screen;
   C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_projection_register,
@@ -564,6 +572,7 @@ void MakeRoomForVertices()
   SyncGpu();
   if (s_is_dead)
     return;
+  FreeKeptMemory(true);
   // Textures need some of what is left, too.
   constexpr u32 STEP = 0x80000;
   constexpr u32 MIN_LEFT = 0x400000;
@@ -665,7 +674,7 @@ void DrawQuad(float x0, float y0, float x1, float y1, float z, float u0, float v
   DrawSimpleVertices(first, 6);
 }
 
-void UseDrawPipeline(const VertexLayout& layout, u32 offset)
+void UseDrawPipeline(const VertexLayout& layout, const u8* vertices)
 {
   BeforeChange();
   const ProgramIndex program = layout.matrix_indices                ? PROGRAM_SKIN :
@@ -744,12 +753,7 @@ void UseDrawPipeline(const VertexLayout& layout, u32 offset)
   }
   if (layout.matrix_indices)
     AttrInfo_AddLoader(attributes, ATTRIBUTE_MATRIX_INDICES, GPU_UNSIGNED_BYTE, 4);
-
-  C3D_BufInfo* const buffers = C3D_GetBufInfo();
-  BufInfo_Init(buffers);
-  buffers->base_paddr = g_draw_memory.base_paddr;
-  BufInfo_Add(buffers, g_draw_memory.vertices + offset, layout.Stride(), num_attributes,
-              permutation);
+  SetVertexBuffer(vertices, layout.Stride(), num_attributes, permutation);
 }
 
 void SetDrawProgram(DrawProgram program)
@@ -1006,6 +1010,7 @@ void PresentEfb(const MathUtil::Rectangle<int>& rc)
   EndFrame();
   s_last_picture_size = std::exchange(s_picture_size, 0);
   OnTexturesMayHaveChanged();
+  OnKeptPictureEnd();
   ++s_picture;
   s_frames.fetch_add(1, std::memory_order_relaxed);
   OnPictureShown();

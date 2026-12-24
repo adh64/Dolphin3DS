@@ -18,6 +18,7 @@
 #include "Core/FifoPlayer/FifoPlayer.h"
 #include "Core/FifoPlayer/FifoRecorder.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/VideoInterface.h"
 #include "Core/System.h"
 
@@ -405,6 +406,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         // skipped frame is left out, so the EFB keeps the last drawn frame for the next XFB copy.
         u32& next_frame = reinterpret_cast<u32*>(&bpmem)[BPMEM_NEXT_FRAME];
         FrameSkip::OnXFBCopy(static_cast<FrameSkip::NextFrame>(std::exchange(next_frame, 0)));
+        MemoryChanges::OnFrame();
 
         auto& system = Core::System::GetInstance();
 

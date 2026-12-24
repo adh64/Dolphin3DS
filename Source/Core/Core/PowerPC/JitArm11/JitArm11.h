@@ -1294,6 +1294,9 @@ private:
   bool CompileLoadStorePair(UGeckoInstruction inst);      // two lwz, two stw
   bool CompileLoadStoreMultiple(UGeckoInstruction inst);  // lmw, stmw
   bool CompileDcbz(UGeckoInstruction inst);
+  void EmitFindLine(UGeckoInstruction inst);
+  void EmitMemoryChange();
+  bool CompileDcbst(UGeckoInstruction inst);  // and dcbi
   bool CompileDcbf(UGeckoInstruction inst);
   bool CompileBranch(UGeckoInstruction inst);
   bool CompileConditionLogic(UGeckoInstruction inst);  // crand and friends, mcrf

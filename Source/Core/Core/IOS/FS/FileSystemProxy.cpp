@@ -14,6 +14,7 @@
 #include "Common/ChunkFile.h"
 #include "Common/Swap.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/Uids.h"
@@ -343,8 +344,11 @@ std::optional<IPCReply> FSDevice::Read(const ReadWriteRequest& request)
   return MakeIPCReply([&](Ticks t) {
     auto& system = GetSystem();
     auto& memory = system.GetMemory();
-    return m_core.Read(request.fd, memory.GetPointerForRange(request.buffer, request.size),
-                       request.size, request.buffer, t);
+    const s32 result =
+        m_core.Read(request.fd, memory.GetPointerForRange(request.buffer, request.size),
+                    request.size, request.buffer, t);
+    MemoryChanges::OnWritten(request.buffer, request.size);
+    return result;
   });
 }
 

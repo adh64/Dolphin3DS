@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cmath>
+#include <utility>
 
 #include "Common/CommonTypes.h"
 #include "VideoBackends/Software/CTRVertexCopy.h"
@@ -99,6 +100,20 @@ struct VertexUniforms
   // Only for CTRGPUSkin.v.pica, which has the game's matrices (xfmem.posMatrices) in front of them.
   float selectors[NUM_UNITS][4];
   float scales[4];
+};
+
+// The parts of them that change together, as bits.
+enum UniformGroups : u32
+{
+  UNIFORMS_TRANSFORM = 1u << 0,
+  UNIFORMS_COORDS = 1u << 1,    // with the divisors and the offsets
+  UNIFORMS_MATERIAL = 1u << 2,  // with the ambient light
+  UNIFORMS_VIEW = 1u << 3,      // with the normals' matrix
+  UNIFORMS_VECTORS = 1u << 4,
+  UNIFORMS_SELECTORS = 1u << 5,  // with the scales
+  // Each light is a group of its own.
+  UNIFORMS_FIRST_LIGHT = 1u << 6,
+  ALL_UNIFORMS = (UNIFORMS_FIRST_LIGHT << MAX_SHADER_LIGHTS) - 1,
 };
 
 // The vertex shaders' switches, in their order.
@@ -225,8 +240,10 @@ public:
   void SetFormat(const TVtxDesc& desc, const VAT& vat);
 
   // Works out how to convert the vertices of the next draw. `dirty` (DirectDraw::StateDirty) says
-  // what may have changed.
-  void Update(u32 dirty, const VertexNeeds& needs, const VertexTarget& target,
+  // what may have changed, and `dirty_rows` which rows of the game's matrices
+  // (DirectDraw::s_changed_matrix_rows). `needs` can only be new if the pixels' part is dirty (its
+  // combiners or textures), and `target` if the scissor rectangle or the viewport is.
+  void Update(u32 dirty, u64 dirty_rows, const VertexNeeds& needs, const VertexTarget& target,
               OpcodeDecoder::Primitive primitive);
 
   // Results of Update().
@@ -236,6 +253,9 @@ public:
   const VertexLayout& GetLayout() const { return m_layout; }
   const VertexUniforms& GetUniforms() const { return m_uniforms; }
   const VertexShading& GetShading() const { return m_shading; }
+
+  // Which UniformGroups may be different from what they were at the last call of this.
+  u32 TakeChangedUniforms() { return std::exchange(m_changed_uniforms, 0); }
 
   // The most vertices and indices `count` GameCube vertices can turn into.
   static u32 MaxVertices(OpcodeDecoder::Primitive primitive, u32 count);
@@ -255,6 +275,31 @@ public:
   // the first one that it has left for Convert(): most games' vertices only have to be copied, but
   // some need more than that. There may also be no room for all of them.
   const u8* CopyDraws(const u8* command, const u8* end, VertexOutput* output);
+
+  // What CopyDraws() makes of the commands depends on nothing but this, and on what is in the
+  // game's arrays.
+  struct CopySource
+  {
+    u32 code_id = 0;
+    CopyArrays arrays{};
+
+    bool operator==(const CopySource&) const = default;
+  };
+  // Returns false if CopyDraws() would leave everything for Convert().
+  bool GetCopySource(CopySource* source) const;
+
+  // The part of an array that some vertices are from.
+  struct ArrayPart
+  {
+    const u8* begin;
+    const u8* end;
+  };
+  using ArrayParts = std::array<ArrayPart, VertexCopyFormat::MAX_ATTRIBUTES>;
+  // Finds those that CopyDraws() reads for all of these commands. Returns how many there are.
+  u32 FindArrayParts(const u8* command, const u8* end, ArrayParts* parts) const;
+
+  // To be called instead of CopyDraws() for commands that end here and are drawn without it.
+  void SkipDraws(const u8* end) { KeepLastNormal(end - m_src_stride); }
 
   // Where the vertex at `src` has its position or, if that isn't in an array, its normal in
   // emulated RAM. Null if neither is.
@@ -377,6 +422,7 @@ private:
   bool IsSkinned() const { return HasOwnMatrices() && !m_shader_skins; }
 
   bool CanShaderSkin() const;
+  void PlanView(const VertexTarget& target);
   void PlanPosition(const VertexTarget& target);
   void PlanChannel(int channel);
   void PlanCoords(const VertexNeeds& needs);
@@ -442,6 +488,7 @@ private:
   VertexNeeds m_needs;
   VertexLayout m_layout;
   VertexUniforms m_uniforms{};
+  u32 m_changed_uniforms = ALL_UNIFORMS;
   VertexShading m_shading;
   bool m_is_visible = false;
   bool m_expand = false;  // lines and points become triangles here
@@ -455,12 +502,14 @@ private:
   std::array<ChannelPlan, 2> m_channels;
   Origin m_color_origin = Origin::None;
   bool m_lights_need_normal = false;  // in the shader
+  // The rows of the game's matrices that the shader's texture coordinates depend on.
+  u64 m_coord_rows = 0;
   std::array<Origin, NUM_UNITS> m_coord_origin{};
   std::array<u8, NUM_UNITS> m_raw_coord{};  // vertex attribute copied by Raw
   // How CopyDraws() does it, if it can.
   VertexCopyFormat m_copy_format;
   std::array<CPArray, VertexCopyFormat::MAX_ATTRIBUTES> m_copied_arrays{};
-  const void* m_copy_code = nullptr;
+  CopyCode m_copy_code;
   const u8* m_memory_end = nullptr;
 
   Block m_block;

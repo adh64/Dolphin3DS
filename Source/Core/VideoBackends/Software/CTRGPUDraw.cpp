@@ -48,8 +48,10 @@ VertexConverter s_converter;
 // The vertex format that the converter is set up for.
 const VertexLoaderBase* s_loader = nullptr;
 
-// DirectDraw::StateDirty bits that the state below doesn't reflect yet.
+// DirectDraw::StateDirty bits that the state below doesn't reflect yet, and the rows of the game's
+// matrices that the converter hasn't seen.
 u32 s_dirty = DirectDraw::DIRTY_ALL;
+u64 s_dirty_rows = ~u64(0);
 bool s_area_dirty = true;
 bool s_logged_bad_matrix = false;
 DrawArea s_area;
@@ -59,19 +61,7 @@ DepthEffect s_depth;
 const PixelProgram* s_program = nullptr;
 VertexNeeds s_needs;
 
-// Parts of VertexUniforms that change together, as bits.
-enum UniformGroups : u32
-{
-  UNIFORMS_TRANSFORM = 1u << 0,
-  UNIFORMS_COORDS = 1u << 1,    // with the divisors and the offsets
-  UNIFORMS_MATERIAL = 1u << 2,  // with the ambient light
-  UNIFORMS_VIEW = 1u << 3,      // with the normals' matrix
-  UNIFORMS_VECTORS = 1u << 4,
-  UNIFORMS_SELECTORS = 1u << 5,  // with the scales
-  // Each light is a group of its own.
-  UNIFORMS_FIRST_LIGHT = 1u << 6,
-};
-constexpr u32 NUM_GROUPS = 6 + MAX_SHADER_LIGHTS;
+constexpr u32 NUM_GROUPS = std::popcount(u32(ALL_UNIFORMS));
 constexpr u32 PLAIN_UNIFORMS = UNIFORMS_TRANSFORM | UNIFORMS_COORDS;
 constexpr u32 SHADE_UNIFORMS = PLAIN_UNIFORMS | UNIFORMS_MATERIAL;
 constexpr u32 SKIN_UNIFORMS = SHADE_UNIFORMS | UNIFORMS_SELECTORS;
@@ -108,10 +98,12 @@ constexpr std::array<UniformGroup, NUM_GROUPS> UNIFORM_GROUPS = [] {
   return groups;
 }();
 
-// What the GPU has, or will have with the next draw.
+// What the GPU has, or will have with the next draw. All as bits of UniformGroups.
 VertexUniforms s_uniforms;
 u32 s_known_uniforms = 0;
 u32 s_changed_uniforms = 0;  // since the last draw
+// Where the converter may have something else by now.
+u32 s_unchecked_uniforms = ALL_UNIFORMS;
 VertexShading s_shading;
 bool s_shading_known = false;
 bool s_shading_changed = false;
@@ -119,6 +111,7 @@ bool s_shading_changed = false;
 UniformRow s_matrix_rows[NUM_MATRIX_ROWS];
 u64 s_known_matrix_rows = 0;
 u64 s_changed_matrix_rows = 0;
+u64 s_unchecked_matrix_rows = ~u64(0);
 
 // The vertex shader does the lighting.
 bool s_gpu_shades = false;
@@ -132,6 +125,8 @@ u32 s_num_vertices = 0;
 u32 s_max_vertices = 0;
 VertexLayout s_layout;
 u32 s_stride = 0;
+// Where the GPU has been told to look for vertex 0.
+const u8* s_vertices = nullptr;
 
 // Indices have 16 bits.
 constexpr u32 MAX_INDEXED = 0x10000;
@@ -190,8 +185,8 @@ void WriteDraw(const u16* indices, u32 count)
   CommandWriter writer;
   writer.Write(GPUREG_PRIMITIVE_CONFIG, GPU_GEOMETRY_PRIM, 2);
   writer.Write(GPUREG_RESTART_PRIMITIVE, 1);
-  const u32 offset = u32(reinterpret_cast<const u8*>(indices) - g_draw_memory.vertices);
-  writer.Write(GPUREG_INDEXBUFFER_CONFIG, offset | (u32(C3D_UNSIGNED_SHORT) << 31));
+  writer.Write(GPUREG_INDEXBUFFER_CONFIG,
+               GetBufferOffset(indices) | (u32(C3D_UNSIGNED_SHORT) << 31));
   writer.Write(GPUREG_NUMVERTICES, count);
   writer.Write(GPUREG_VERTEX_OFFSET, 0);
   writer.Write(GPUREG_GEOSTAGE_CONFIG, 0x100, 2);
@@ -293,9 +288,9 @@ void SetUniforms(const VertexUniforms& next, const VertexShading& shading)
       needed |= UNIFORMS_VECTORS;
   }
   u32 changed = needed & ~s_known_uniforms;
-  for (u32 known = needed & s_known_uniforms; known != 0; known &= known - 1)
+  for (u32 rest = needed & s_known_uniforms & s_unchecked_uniforms; rest != 0; rest &= rest - 1)
   {
-    const u32 index = std::countr_zero(known);
+    const u32 index = std::countr_zero(rest);
     const UniformGroup& group = UNIFORM_GROUPS[index];
     if (std::memcmp(GetRows(next, group), GetRows(s_uniforms, group),
                     group.count * sizeof(UniformRow)) != 0)
@@ -303,6 +298,7 @@ void SetUniforms(const VertexUniforms& next, const VertexShading& shading)
       changed |= 1u << index;
     }
   }
+  s_unchecked_uniforms &= ~needed;
   const bool shading_changed = s_gpu_shades && (!s_shading_known || !(shading == s_shading));
   if (changed == 0 && !shading_changed)
     return;
@@ -379,7 +375,31 @@ void StartVertices(const VertexLayout& layout)
   s_layout = layout;
   s_stride = layout.Stride();
   s_max_vertices = std::min(MAX_INDEXED, (g_draw_memory.vertex_size - s_base) / s_stride);
-  UseDrawPipeline(layout, s_base);
+  s_vertices = g_draw_memory.vertices + s_base;
+  UseDrawPipeline(layout, s_vertices);
+}
+
+// Draws with the state that the last PrepareDraw() has set. `vertices` is where vertex 0 is.
+void DrawTriangles(const u8* vertices, const u16* indices, u32 count)
+{
+  if (s_changed_uniforms != 0 || s_changed_matrix_rows != 0 || s_shading_changed)
+    WriteChangedUniforms();
+  if (vertices != s_vertices)
+  {
+    // citro3d has to know, too: it may write all of its state again at any time.
+    s_vertices = vertices;
+    const u32 offset = GetBufferOffset(vertices);
+    C3D_GetBufInfo()->buffers[0].offset = offset;
+    if (!g_context_changed)
+      CommandWriter().Write(GPUREG_ATTRIBBUFFER0_OFFSET, offset);
+  }
+  if (g_context_changed)
+    C3D_DrawElements(GPU_TRIANGLES, int(count), C3D_UNSIGNED_SHORT, indices);
+  else
+    WriteDraw(indices, count);
+  g_context_changed = false;
+  FrameSkip::Count(FrameSkip::s_batches);
+  FrameSkip::Count(FrameSkip::s_vertices, count);
 }
 
 // Says once per game that there is something odd in the matrix for positions.
@@ -414,7 +434,10 @@ bool UpdateState(Primitive primitive, bool can_make_room = true)
   {
     const DepthEffect depth = GetDepthEffect();
     if (depth != s_depth)
+    {
       s_dirty |= DIRTY_BLEND;
+      s_unchecked_uniforms |= UNIFORMS_TRANSFORM;
+    }
     s_depth = depth;
   }
   if ((s_dirty & DIRTY_BLEND) || expanded != s_is_expanded)
@@ -438,7 +461,9 @@ bool UpdateState(Primitive primitive, bool can_make_room = true)
     MakeRoomForTextures();
     return UpdateState(primitive, false);
   }
-  s_converter.Update(s_dirty, s_needs, MakeTarget(s_area.x_offset, s_area.y_offset), primitive);
+  s_converter.Update(s_dirty, s_dirty_rows, s_needs, MakeTarget(s_area.x_offset, s_area.y_offset),
+                     primitive);
+  s_unchecked_uniforms |= s_converter.TakeChangedUniforms();
   if (!s_converter.IsVisible()) [[unlikely]]
   {
     LogBadMatrix();
@@ -457,8 +482,9 @@ bool UpdateState(Primitive primitive, bool can_make_room = true)
     SetUniforms(uniforms, s_converter.GetShading());
   }
   if (s_layout.matrix_indices)
-    SetMatrixRows(xfmem.posMatrices, std::exchange(DirectDraw::s_changed_matrix_rows, 0));
+    SetMatrixRows(xfmem.posMatrices, std::exchange(s_unchecked_matrix_rows, 0));
   s_dirty = 0;
+  s_dirty_rows = 0;
   return true;
 }
 
@@ -472,6 +498,9 @@ bool PrepareDraw(Primitive primitive)
     if (DirectDraw::s_dirty & (DirectDraw::DIRTY_SCISSOR | DirectDraw::DIRTY_VIEWPORT))
       s_area_dirty = true;
     DirectDraw::s_dirty = 0;
+    const u64 rows = std::exchange(DirectDraw::s_changed_matrix_rows, 0);
+    s_dirty_rows |= rows;
+    s_unchecked_matrix_rows |= rows;
   }
   if (s_dirty == 0 && (primitive >= Primitive::GX_DRAW_LINES) == s_is_expanded)
     return true;
@@ -539,6 +568,54 @@ const u8* CopyDraws(const u8* command, const u8* end)
   g_draw_memory.index_pos = u32(output.indices - g_draw_memory.indices);
   s_num_vertices = output.num_vertices;
   s_num_indices = g_draw_memory.index_pos - s_first_index;
+  return command;
+}
+
+// Draws a run that comes again and again, if the GPU has its vertices already. Otherwise, the
+// result says what else to do with them.
+KeptState DrawKept(const DirectDraw::Draws& draws)
+{
+  VertexConverter::CopySource source;
+  if (!s_converter.GetCopySource(&source))
+    return KeptState::Unknown;
+  KeptVertices kept;
+  const KeptState state = FindKept(draws.id, source, &kept);
+  if (state != KeptState::Kept)
+    return state;
+  FlushPendingDraws();
+  if (kept.num_indices != 0)
+    DrawTriangles(kept.vertices, kept.indices, kept.num_indices);
+  g_kept_part_size += kept.size;
+  s_converter.SkipDraws(draws.end);
+  FrameSkip::Count(FrameSkip::s_kept_draws, draws.num_draws);
+  return state;
+}
+
+// The same as CopyDraws() for the whole run, but its vertices are to be kept or compared.
+const u8* CopyRun(const DirectDraw::Draws& draws, KeptState state)
+{
+  const u32 first_vertex = s_num_vertices;
+  const u32 first_index = g_draw_memory.index_pos;
+  const u8* const vertices = g_draw_memory.vertices + g_draw_memory.vertex_pos;
+  const u8* const command = CopyDraws(draws.begin, draws.end);
+  if (command != draws.end)
+  {
+    if (state == KeptState::ToKeep)
+      OnNotConverted();
+    return command;
+  }
+  const ConvertedVertices converted{
+      .vertices = vertices,
+      .num_vertices = s_num_vertices - first_vertex,
+      .stride = s_stride,
+      .indices = g_draw_memory.indices + first_index,
+      .num_indices = g_draw_memory.index_pos - first_index,
+      .first_number = first_vertex,
+  };
+  if (state == KeptState::ToKeep)
+    Keep(draws, s_converter, converted);
+  else
+    CompareKept(draws, converted);
   return command;
 }
 
@@ -1175,6 +1252,7 @@ void DrawTestShape(const TestShape& shape, const float* matrices)
   VertexShading shading;
   if (shape.set_up)
     shape.set_up(&uniforms, &shading);
+  s_unchecked_uniforms = ALL_UNIFORMS;
   SetUniforms(uniforms, shading);
   if (shape.layout.matrix_indices)
     SetMatrixRows(matrices, 0);
@@ -1371,9 +1449,24 @@ void DrawVertices(const VertexLoaderBase& loader, const TVtxDesc& desc, const VA
     s_dirty |= DirectDraw::DIRTY_FORMAT;
   }
   const u32 src_stride = loader.m_vertex_size;
-  ReportArrayReads(draws, src_stride);
-
   const u8* command = draws.begin;
+  auto state = KeptState::Unknown;
+  if (draws.id != 0 && !g_is_reporting)
+  {
+    if (!PrepareDraw(DirectDraw::GetPrimitive(command)))
+      return;
+    state = DrawKept(draws);
+    if (state == KeptState::Kept)
+      return;
+  }
+  ReportArrayReads(draws, src_stride);
+  if (state != KeptState::Unknown)
+  {
+    command = CopyRun(draws, state);
+    if (command == draws.end)
+      return;
+  }
+
   while (true)
   {
     if (!g_is_reporting) [[likely]]
@@ -1394,18 +1487,8 @@ void DrawVertices(const VertexLoaderBase& loader, const TVtxDesc& desc, const VA
 void FlushPendingDraws()
 {
   const u32 count = std::exchange(s_num_indices, 0);
-  if (count == 0)
-    return;
-  if (s_changed_uniforms != 0 || s_changed_matrix_rows != 0 || s_shading_changed)
-    WriteChangedUniforms();
-  const u16* const indices = g_draw_memory.indices + s_first_index;
-  if (g_context_changed)
-    C3D_DrawElements(GPU_TRIANGLES, int(count), C3D_UNSIGNED_SHORT, indices);
-  else
-    WriteDraw(indices, count);
-  g_context_changed = false;
-  FrameSkip::Count(FrameSkip::s_batches);
-  FrameSkip::Count(FrameSkip::s_vertices, count);
+  if (count != 0)
+    DrawTriangles(g_draw_memory.vertices + s_base, g_draw_memory.indices + s_first_index, count);
 }
 
 void ForgetDrawState()
@@ -1424,5 +1507,6 @@ void ReleaseDraws()
   s_logged_bad_matrix = false;
   ForgetDrawState();
   s_converter.Release();
+  ReleaseKept();
 }
 }  // namespace SW::CTRGPU

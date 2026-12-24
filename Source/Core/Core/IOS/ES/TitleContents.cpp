@@ -7,6 +7,7 @@
 
 #include "Common/Logging/Log.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/IOS/ES/Formats.h"
 #include "Core/IOS/FS/FileSystemProxy.h"
 #include "Core/IOS/Uids.h"
@@ -122,7 +123,10 @@ IPCReply ESDevice::ReadContent(u32 uid, const IOCtlVRequest& request)
 
     INFO_LOG_FMT(IOS_ES, "ReadContent(uid={:#x}, cfd={}, size={}, addr={:08x})", uid, cfd, size,
                  addr);
-    return m_core.ReadContent(cfd, memory.GetPointerForRange(addr, size), size, uid, ticks);
+    const s32 result =
+        m_core.ReadContent(cfd, memory.GetPointerForRange(addr, size), size, uid, ticks);
+    MemoryChanges::OnWritten(addr, size);
+    return result;
   });
 }
 

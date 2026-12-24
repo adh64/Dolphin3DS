@@ -55,6 +55,9 @@ struct Draws
   const u8* end = nullptr;
   u32 num_draws = 0;
   u32 num_vertices = 0;  // of all of them
+  // Always the same number for the same commands at the same place, or 0 if that isn't known. If
+  // the game changes them, they get another one.
+  u32 id = 0;
 };
 
 // A draw command is a byte that says what to draw, the number of vertices in the next two, and then

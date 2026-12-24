@@ -175,6 +175,8 @@ def tests(programs, guests, elf, scale, seed):
     yield "gpu-interruptions", [program("gpu", "interruptions", count(50), s) for s in seeds]
     yield "gpu-state", [program("gpu", "state", count(20), s) for s in seeds]
     yield "gpu-room", [program("gpu", "room", count(25), s) for s in seeds]
+    yield "gpu-scenes", [program("gpu", "scenes", count(20), s) for s in seeds]
+    yield "gpu-kept", [program("gpu", "kept", count(25), s) for s in seeds]
     yield "gpu-compare", [program("gpu", "compare", count(50), s) for s in seeds]
     yield "gpu-numbers", [program("gpu", "numbers", count(500), seeds[0])]
     yield "gpu-textures", [
@@ -190,6 +192,12 @@ def tests(programs, guests, elf, scale, seed):
     yield "commands", [program("commands", "check", count(100), s) for s in seeds]
     yield "commands-ahead", [
         program("commands", "check", count(100), s, settings={"AHEAD": "1"}) for s in seeds
+    ]
+    yield "commands-lists", [
+        *[program("commands", "lists", count(25), s) for s in seeds],
+        *[program("commands", "lists", count(25), s, settings={"AHEAD": "1"}) for s in seeds],
+        program("commands", "unnoticed"),
+        *[program("commands", "pages", count(300000), s) for s in seeds],
     ]
     yield "ahead", [program("ahead", s, count(60), "500") for s in seeds]
     for name, *length in (("fifo", "300"), ("timing", "300"), ("ios",)):

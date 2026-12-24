@@ -175,11 +175,14 @@ struct Case
   VertexTarget target;
 };
 
+// Everything is in arrays, as for most models in games.
+static bool g_indexed = false;
+
 static VertexComponentFormat RandomMode(u32 absent)
 {
   if (Chance(absent))
     return VertexComponentFormat::NotPresent;
-  return static_cast<VertexComponentFormat>(1 + R(3));
+  return static_cast<VertexComponentFormat>(g_indexed ? 2 + R(2) : 1 + R(3));
 }
 
 static ComponentFormat RandomComponent()
@@ -192,7 +195,19 @@ static const u32 COLOR_SIZES[6] = {2, 3, 4, 2, 3, 4};
 // Vertices that mostly only need copying.
 static bool g_plain = false;
 constexpr u32 ARRAY_SIZE = 0x10000 * 48;
-static u8* const g_arrays = static_cast<u8*>(std::calloc(12, ARRAY_SIZE));
+// All of emulated RAM is in one block, as on the 3DS: MEM1, and then MEM2 with the arrays.
+constexpr u32 MEM1_SIZE = 24 << 20;
+static u8* const g_ram = [] {
+  constexpr u32 ALIGNMENT = 4096;
+  u8* const memory = static_cast<u8*>(std::calloc(1, MEM1_SIZE + 12 * ARRAY_SIZE + ALIGNMENT));
+  return memory + (0 - uintptr_t(memory)) % ALIGNMENT;
+}();
+static u8* const g_arrays = g_ram + MEM1_SIZE;
+// Where MakeCase() puts them in their parts of that, how many elements there are, and where a
+// vertex has the index of its element.
+static u32 g_array_offset = 0;
+static u32 g_array_entries[12];
+static u32 g_index_offsets[12];
 
 static ComponentFormat RandomComponentToCopy()
 {
@@ -256,14 +271,14 @@ static void MakeCase(Case& c)
   g2.Tex7CoordFormat = RandomComponent();
 
   // Arrays.
-  u32 entries[12];
+  auto& entries = g_array_entries;
   const auto make_array = [&](int index, u32 element_size, auto&& fill) {
     // (Now and then the same element for all.)
     const u32 stride = Chance(3) ? 0 : element_size + (Chance(50) ? R(8) : 0);
     g_main_cp_state.array_strides[static_cast<CPArray>(index)] = stride;
     entries[index] = Chance(70) ? 40 : 700;
     // Room for any index: the loader also reads the element of a vertex that is left out.
-    u8* const base = g_arrays + index * ARRAY_SIZE;
+    u8* const base = g_arrays + index * ARRAY_SIZE + g_array_offset;
     for (u32 i = 0; i < entries[index]; ++i)
       fill(base + i * stride);
     VertexLoaderManager::cached_arraybases[static_cast<CPArray>(index)] = base;
@@ -332,8 +347,10 @@ static void MakeCase(Case& c)
   std::vector<u8>& f = c.fifo;
   f.assign(c.count * 200 + 64, 0xEE);
   u8* p = f.data();
+  const u8* vertex = p;
   const auto put_index = [&](VertexComponentFormat mode, int array) {
     u32 index = R(entries[array]);
+    g_index_offsets[array] = u32(p - vertex);
     if (mode == VertexComponentFormat::Index8)
       *p++ = u8(std::min(index, 254u));
     else
@@ -342,6 +359,7 @@ static void MakeCase(Case& c)
   const bool skips = Chance(10);
   for (u32 v = 0; v < c.count; ++v)
   {
+    vertex = p;
     const bool reuse = v > 0 && Chance(60);
     static u8 last[9];
     if (d.low.PosMatIdx)
@@ -423,6 +441,23 @@ static void BreakUnusedDirections()
     if (!is_used && Chance(50))
       light.ddir[R(3)] = NAN;
   }
+}
+
+// Texture coordinates that the shader can do.
+static void MakePlainCoords(const TVtxDesc& desc)
+{
+  for (int i = 0; i < 8; ++i)
+  {
+    auto& info = xfmem.texMtxInfo[i];
+    info.texgentype = TexGenType::Regular;
+    u32 source = R(8);
+    for (int k = 0; k < 8 && desc.high.TexCoord[source] == VertexComponentFormat::NotPresent; ++k)
+      source = (source + 1) % 8;
+    info.sourcerow = static_cast<SourceRow>(u32(SourceRow::Tex0) + source);
+    info.projection = TexSize::ST;
+    xfmem.postMtxInfo[i].normalize = false;
+  }
+  xfmem.dualTexTrans.enabled = false;
 }
 
 static void MakeState(Case& c)
@@ -1071,6 +1106,44 @@ static double CoordError(const Case& c, int unit, int axis, double got, double w
 
 // Changes parts of the state the way the FIFO does, and checks that a converter that is only told
 // what changed does the same as one that starts from nothing.
+// Copies the parts of the shaders' numbers that `groups` (UniformGroups) says.
+static void CopyUniforms(VertexUniforms* to, const VertexUniforms& from, u32 groups)
+{
+  const auto copy = [&](u32 group, size_t begin, size_t end) {
+    if (groups & group)
+      std::memcpy(reinterpret_cast<u8*>(to) + begin, reinterpret_cast<const u8*>(&from) + begin,
+                  end - begin);
+  };
+  copy(UNIFORMS_TRANSFORM, offsetof(VertexUniforms, transform), offsetof(VertexUniforms, coords));
+  copy(UNIFORMS_COORDS, offsetof(VertexUniforms, coords), offsetof(VertexUniforms, material));
+  copy(UNIFORMS_MATERIAL, offsetof(VertexUniforms, material), offsetof(VertexUniforms, view));
+  copy(UNIFORMS_VIEW, offsetof(VertexUniforms, view), offsetof(VertexUniforms, lights));
+  copy(UNIFORMS_VECTORS, offsetof(VertexUniforms, vectors), offsetof(VertexUniforms, selectors));
+  copy(UNIFORMS_SELECTORS, offsetof(VertexUniforms, selectors), sizeof(VertexUniforms));
+  for (u32 i = 0; i < MAX_SHADER_LIGHTS; ++i)
+  {
+    const size_t begin = offsetof(VertexUniforms, lights) + i * sizeof(VertexUniforms::Light);
+    copy(UNIFORMS_FIRST_LIGHT << i, begin, begin + sizeof(VertexUniforms::Light));
+  }
+}
+
+// Sets everything to zero that a shader doesn't look at with these settings.
+static void ClearUnusedUniforms(VertexUniforms* uniforms, const VertexShading& shading,
+                                const VertexLayout& layout)
+{
+  const u32 lights = shading.num_spot_lights + shading.num_specular_lights;
+  std::memset(static_cast<void*>(&uniforms->lights[lights]), 0,
+              (MAX_SHADER_LIGHTS - lights) * sizeof(uniforms->lights[0]));
+  if (!(shading.switches & IS_LIT))
+  {
+    std::memset(uniforms->ambient, 0, sizeof(uniforms->ambient));
+    std::memset(uniforms->view, 0, sizeof(uniforms->view));
+    std::memset(uniforms->normals, 0, sizeof(uniforms->normals));
+  }
+  if (!layout.matrix_indices)
+    std::memset(uniforms->scales, 0, sizeof(uniforms->scales));
+}
+
 static int TestDirtyBits(u64 cases, u32 seed)
 {
   struct Range
@@ -1087,6 +1160,8 @@ static int TestDirtyBits(u64 cases, u32 seed)
   };
   static constexpr Range BP_REGISTERS[] = {{0x22, 1, 1}, {0x30, 16, 1}, {0x20, 2, 2}};
   static VertexConverter incremental;
+  // Only gets the numbers that TakeChangedUniforms() names.
+  static VertexUniforms followed_uniforms;
   // Only gets the rows of matrices that are marked as changed.
   static std::array<float, 256> followed_matrices;
   static XFMemory other_xf;
@@ -1108,6 +1183,13 @@ static int TestDirtyBits(u64 cases, u32 seed)
     incremental.SetShaderCanShade(can_shade);
     incremental.SetShaderCanSkin(can_skin);
     incremental.SetFormat(c.desc, c.vat);
+    // Copy code gets another number when it's made again, after there was no more room for it. So
+    // there has to be enough for the whole case, and none may be left from before: that for lines
+    // isn't copied.
+    ForgetCopyCode();
+    incremental.Update(DirectDraw::DIRTY_ALL, ~u64(0), c.needs, c.target, Primitive::GX_DRAW_LINES);
+    const u8* const memory_end = g_arrays + 12 * ARRAY_SIZE;
+    incremental.SetMemoryEnd(memory_end);
     for (int step = 0; step < 6; ++step)
     {
       if (step > 0)
@@ -1121,7 +1203,11 @@ static int TestDirtyBits(u64 cases, u32 seed)
           DirectDraw::s_dirty |= DirectDraw::DIRTY_FORMAT;
         }
         if (Chance(20))
-          c.needs = Chance(50) ? other.needs : c.needs;
+        {
+          if (Chance(50))
+            c.needs = other.needs;
+          DirectDraw::s_dirty |= Chance(50) ? DirectDraw::DIRTY_TEV : DirectDraw::DIRTY_TEXTURES;
+        }
         for (int changes = R(4); changes > 0; --changes)
         {
           const int kind = R(3);
@@ -1157,6 +1243,8 @@ static int TestDirtyBits(u64 cases, u32 seed)
         VertexUniforms uniforms;
         VertexShading shading;
         std::array<float, 12> normals;
+        bool is_copied;
+        VertexConverter::CopySource copy_source;
         VertexConverter::Counts counts;
         std::vector<u8> vertices;
         std::vector<u16> indices;
@@ -1165,6 +1253,7 @@ static int TestDirtyBits(u64 cases, u32 seed)
       fresh.SetShaderCanShade(can_shade);
       fresh.SetShaderCanSkin(can_skin);
       fresh.SetFormat(c.desc, c.vat);
+      fresh.SetMemoryEnd(memory_end);
       for (int k = 0; k < 2; ++k)
       {
         VertexConverter& v = k ? incremental : fresh;
@@ -1172,22 +1261,20 @@ static int TestDirtyBits(u64 cases, u32 seed)
         VertexLoaderManager::normal_cache = normal;
         VertexLoaderManager::tangent_cache = tangent;
         VertexLoaderManager::binormal_cache = binormal;
-        v.Update(k ? DirectDraw::s_dirty : DirectDraw::DIRTY_ALL, c.needs, c.target, c.primitive);
-        r.layout = v.GetLayout();
-        // (What isn't used can be anything.)
-        r.uniforms = v.GetUniforms();
-        r.shading = v.GetShading();
-        const u32 lights = r.shading.num_spot_lights + r.shading.num_specular_lights;
-        std::memset(static_cast<void*>(&r.uniforms.lights[lights]), 0,
-                    (MAX_SHADER_LIGHTS - lights) * sizeof(r.uniforms.lights[0]));
-        if (!(r.shading.switches & IS_LIT))
+        if (k)
         {
-          std::memset(r.uniforms.ambient, 0, sizeof(r.uniforms.ambient));
-          std::memset(r.uniforms.view, 0, sizeof(r.uniforms.view));
-          std::memset(r.uniforms.normals, 0, sizeof(r.uniforms.normals));
+          v.Update(DirectDraw::s_dirty, DirectDraw::s_changed_matrix_rows, c.needs, c.target,
+                   c.primitive);
         }
-        if (!r.layout.matrix_indices)
-          std::memset(r.uniforms.scales, 0, sizeof(r.uniforms.scales));
+        else
+        {
+          v.Update(DirectDraw::DIRTY_ALL, ~u64(0), c.needs, c.target, c.primitive);
+        }
+        r.layout = v.GetLayout();
+        r.shading = v.GetShading();
+        r.uniforms = v.GetUniforms();
+        ClearUnusedUniforms(&r.uniforms, r.shading, r.layout);
+        r.is_copied = v.GetCopySource(&r.copy_source);
         r.vertices.resize(VertexConverter::MaxVertices(c.primitive, c.count) * r.layout.Stride());
         r.indices.resize(VertexConverter::MaxIndices(c.primitive, c.count));
         r.counts =
@@ -1202,6 +1289,10 @@ static int TestDirtyBits(u64 cases, u32 seed)
           r.normals[8 + i] = VertexLoaderManager::binormal_cache[i];
         }
       }
+      CopyUniforms(&followed_uniforms, incremental.GetUniforms(),
+                   incremental.TakeChangedUniforms());
+      VertexUniforms followed = followed_uniforms;
+      ClearUnusedUniforms(&followed, results[1].shading, results[1].layout);
       const u32 dirty = DirectDraw::s_dirty;
       DirectDraw::s_dirty = 0;
       for (u64 rows = std::exchange(DirectDraw::s_changed_matrix_rows, 0); rows; rows &= rows - 1)
@@ -1248,6 +1339,11 @@ static int TestDirtyBits(u64 cases, u32 seed)
         what = "shading";
       else if (std::memcmp(&results[0].uniforms, &results[1].uniforms, sizeof(results[0].uniforms)))
         what = "uniforms";
+      else if (std::memcmp(&results[1].uniforms, &followed, sizeof(followed)))
+        what = "changed uniforms";
+      else if (results[0].is_copied != results[1].is_copied ||
+               (results[0].is_copied && !(results[0].copy_source == results[1].copy_source)))
+        what = "copy code";
       else if (std::memcmp(&results[0].normals, &results[1].normals, sizeof(results[0].normals)))
         what = "last normal";
       else if (results[0].counts.vertices != results[1].counts.vertices ||
@@ -1292,20 +1388,7 @@ static int TestCopies(u64 cases, u32 seed)
     MakeState(c);
     if (g_plain && Chance(80))
     {
-      // Texture coordinates that the shader can do.
-      for (int i = 0; i < 8; ++i)
-      {
-        auto& info = xfmem.texMtxInfo[i];
-        info.texgentype = TexGenType::Regular;
-        u32 source = R(8);
-        for (int k = 0; k < 8 && c.desc.high.TexCoord[source] == VertexComponentFormat::NotPresent;
-             ++k)
-          source = (source + 1) % 8;
-        info.sourcerow = static_cast<SourceRow>(u32(SourceRow::Tex0) + source);
-        info.projection = TexSize::ST;
-        xfmem.postMtxInfo[i].normalize = false;
-      }
-      xfmem.dualTexTrans.enabled = false;
+      MakePlainCoords(c.desc);
       if (Chance(80))
         c.needs.alpha = c.needs.rgb = static_cast<ColorSource>(R(3));
     }
@@ -1317,7 +1400,7 @@ static int TestCopies(u64 cases, u32 seed)
       v->SetShaderCanShade(shade);
       v->SetShaderCanSkin(skin);
       v->SetFormat(c.desc, c.vat);
-      v->Update(DirectDraw::DIRTY_ALL, c.needs, c.target, c.primitive);
+      v->Update(DirectDraw::DIRTY_ALL, ~u64(0), c.needs, c.target, c.primitive);
     }
     // Without enough memory after the arrays, nothing may be copied from them.
     const u8* const allowed_end = memory == 0 ? g_arrays + R(ARRAY_SIZE / 2) : memory_end;
@@ -1572,7 +1655,7 @@ int main(int argc, char** argv)
     conv.SetShaderCanSkin(shade && R(8) != 0);
     conv.SetFormat(c.desc, c.vat);
     BreakUnusedDirections();
-    conv.Update(DirectDraw::DIRTY_ALL, c.needs, c.target, c.primitive);
+    conv.Update(DirectDraw::DIRTY_ALL, ~u64(0), c.needs, c.target, c.primitive);
     SetShader(conv, shade, exact);
     const u32 stride = conv.GetLayout().Stride();
     const u32 max_vertices = VertexConverter::MaxVertices(c.primitive, c.count);

@@ -11,6 +11,7 @@
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
+#include "Core/HW/MemoryChanges.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
 #include "Core/PowerPC/JitInterface.h"
@@ -484,6 +485,7 @@ void Interpreter::dcbf(Interpreter& interpreter, UGeckoInstruction inst)
     // this behavior would probably need to become an option.
 
     interpreter.m_system.GetJitInterface().InvalidateICacheLine(address);
+    MemoryChanges::OnWritten(address & ~0x1F, 32);
     return;
   }
 

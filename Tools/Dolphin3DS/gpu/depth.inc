@@ -116,16 +116,23 @@ static int TestDepth(u32 cases, u32 seed, u32 show)
     bpmem.alpha_test.comp0 = CompareMode::Always;
     bpmem.alpha_test.comp1 = CompareMode::Always;
 
-    // The draw before had other settings, for changes that the renderer has to notice.
-    std::array<u32, 256> wanted;
-    std::memcpy(wanted.data(), static_cast<const void*>(&bpmem), sizeof(wanted));
     const u32 before_color = g_rng() | 0xFF000000;
     const u32 before_depth = Chance(30) ? 0xFFFFFF : g_rng() & 0xFFFFFF;
+    const MathUtil::Rectangle<int> around(PX & ~15, PY & ~15, (PX | 15) + 1, (PY | 15) + 1);
+    SW::CTRGPU::ClearEfb(around, true, true, true, before_color, before_depth);
+    SW::CTRGPU::OnTexturesMayHaveChanged();
+
+    // The draw before has other settings, for changes that the renderer has to notice. It leaves no
+    // trace.
+    std::array<u32, 256> wanted;
+    std::memcpy(wanted.data(), static_cast<const void*>(&bpmem), sizeof(wanted));
     if (Chance(50))
     {
       bpmem.ztex2.hex = R(9);
       bpmem.ztex1.bias = g_rng() & 0xFFFFFF;
       bpmem.zcontrol.early_ztest = Chance(50);
+      bpmem.zmode.update_enable = false;
+      bpmem.blendmode.color_update = false;
       DirectDraw::MarkAllDirty();
       DrawWithGpu(c);
       for (u32 reg = 0; reg < 256; ++reg)
@@ -141,9 +148,6 @@ static int TestDepth(u32 cases, u32 seed, u32 show)
     {
       DirectDraw::MarkAllDirty();
     }
-    const MathUtil::Rectangle<int> around(PX & ~15, PY & ~15, (PX | 15) + 1, (PY | 15) + 1);
-    SW::CTRGPU::ClearEfb(around, true, true, true, before_color, before_depth);
-    SW::CTRGPU::OnTexturesMayHaveChanged();
     DrawWithGpu(c);
     const auto effect = SW::CTRGPU::GetDepthEffect();
     SW::CTRGPU::SyncGpu();

@@ -145,8 +145,8 @@ $(OUT)/citro3d-objects/%.o: $(CITRO3D)/include/citro3d.h $(LIBCTRU)/libctru/incl
 	@mkdir -p $(@D)
 	$(CC) $(LIBRARY_FLAGS) -I$(CITRO3D)/include -I$(LIBCTRU)/libctru/include -c $(CITRO3D)/source/$*.c -o $@
 
-$(eval $(call program,gpu,$(VERTEX_LOADER) $(CODE_EMITTER) \
-  $(addprefix VideoBackends/Software/, CTRGPU CTRGPUDraw CTRGPUReport CTRGPUState CTRGPUTev \
+$(eval $(call program,gpu,$(VERTEX_LOADER) $(CODE_EMITTER) Core/HW/MemoryChanges \
+  $(addprefix VideoBackends/Software/, CTRGPU CTRGPUDraw CTRGPUKept CTRGPUReport CTRGPUState CTRGPUTev \
     CTRGPUTextures CTRGPUWatchdog CTRVertex CTRVertexCopy Clipper SWBoundingBox SWEfbInterface SetupUnit \
     Tev TextureSampler TransformUnit) \
   $(addprefix VideoCommon/, BPFunctions BPMemory IndexGenerator PixelShaderManager \
@@ -165,8 +165,8 @@ $(eval $(call program,copies,$(addprefix VideoCommon/, BPMemory TextureDecoder_C
   $(FLAGS_32) -fno-exceptions -I$(OUT)/copies -idirafter $(LIBCTRU)/libctru/include,$(LINK_32)))
 $(objects-copies): | $(OUT)/copies/copy_formats.inc $(LIBCTRU)/libctru/include/3ds.h
 
-COMMAND_READER := $(VERTEX_LOADER) $(addprefix VideoCommon/, BPMemory BPStructs DirectCommands Fifo \
-  GeometryShaderManager OpcodeDecoding PixelShaderManager TMEM TextureDecoder_Common \
+COMMAND_READER := $(VERTEX_LOADER) Core/HW/MemoryChanges $(addprefix VideoCommon/, BPMemory BPStructs \
+  DirectCommands Fifo GeometryShaderManager OpcodeDecoding PixelShaderManager TMEM TextureDecoder_Common \
   VertexLoaderManager XFMemory XFStateManager XFStructs)
 $(eval $(call program,commands,$(COMMAND_READER) ./commands/stubs \
   ./commands/test_commands,-I$(HERE)/commands/include $(FLAGS_32),$(LINK_32)))
