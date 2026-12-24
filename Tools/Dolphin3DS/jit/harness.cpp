@@ -369,6 +369,7 @@ struct HarnessAccess
   }
   static std::string DescribeCalls(JitArm11& j) { return j.m_call_tree.Describe(); }
   static void LogProfile(JitArm11& j) { j.LogProfile(); }
+  static void LogGameState(JitArm11& j) { j.LogGameState(true); }
   // What it learned about a program elsewhere.
   static void SetPaths(JitArm11& j, const PPCAnalyst::BranchHistory& history,
                        const std::unordered_set<u32>& hot_blocks)
@@ -1754,7 +1755,8 @@ static void TraceCall(uint32_t target)
 
 // Programs that check themselves (guest/os.c), with interrupts at other times in each round. With
 // INTERPRETER=1, by the interpreter. SHOW=1 prints what they say. With SESSIONS=1, the JIT keeps
-// each program's code in a file.
+// each program's code in a file. If a program gets stuck, STATE=FILE gets what would be in the log
+// of a frozen game.
 static int SelfMain(int argc, char** argv)
 {
   const u32 count = strtoul(argv[1], nullptr, 0);
@@ -1803,6 +1805,14 @@ static int SelfMain(int argc, char** argv)
              seed, strrchr(path, '/') ? strrchr(path, '/') + 1 : path,
              (unsigned long long)g_irq_period, g_poll_period, (unsigned long long)ticks,
              g_timeout ? ", STUCK" : "", g_ppc->pc, u32(g_ppc->gpr[1]), text.c_str());
+      if (const char* const state = getenv("STATE"); state && g_timeout)
+      {
+        std::string log;
+        g_log = &log;
+        HarnessAccess::LogGameState(*g_jit);
+        g_log = nullptr;
+        File::WriteStringToFile(state, log);
+      }
     }
     else if (getenv("SHOW"))
       printf("seed %u: %s, %llu ticks, %llu interrupts: %s", seed,

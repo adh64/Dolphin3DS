@@ -504,6 +504,7 @@ public:
   // Every second, or so.
   void Update(const LoadReport::Progress& progress, std::vector<std::string> numbers)
   {
+    WatchFrames();
     m_status.activity.clear();
     if (m_last_progress)
       SetSpeed(progress);
@@ -525,7 +526,22 @@ public:
     m_screen.Show({.status = m_status, .numbers = std::move(numbers)});
   }
 
+  // For how long the game hasn't shown a new picture.
+  u64 GetTimeWithoutFrame() const { return osGetTime() - m_last_frame_time; }
+
 private:
+  void WatchFrames()
+  {
+    const u32 frames = FrameSkip::s_frames_drawn.load(std::memory_order_relaxed) +
+                       FrameSkip::s_frames_skipped.load(std::memory_order_relaxed);
+    const bool is_recording = GetBoost(m_system) == Dolphin3DS::UI::Boost::Watching;
+    if (frames != m_frames || frames == 0 || is_recording)
+    {
+      m_frames = frames;
+      m_last_frame_time = osGetTime();
+    }
+  }
+
   void SetSpeed(const LoadReport::Progress& progress)
   {
     const double seconds = std::max(progress.seconds - m_last_progress->seconds, 0.001);
@@ -547,19 +563,12 @@ private:
 
     // Games show new pictures all the time, also while they load something.
     constexpr u64 MAX_TIME_WITHOUT_FRAME_MS = 15'000;
-    const u32 frames = FrameSkip::s_frames_drawn.load(std::memory_order_relaxed) +
-                       FrameSkip::s_frames_skipped.load(std::memory_order_relaxed);
-    const u64 now = osGetTime();
-    if (frames != m_frames || frames == 0 || m_status.boost == Dolphin3DS::UI::Boost::Watching)
-    {
-      m_frames = frames;
-      m_last_frame_time = now;
-    }
-    if (now - m_last_frame_time < MAX_TIME_WITHOUT_FRAME_MS)
+    const u64 time = GetTimeWithoutFrame();
+    if (time < MAX_TIME_WITHOUT_FRAME_MS)
       return {};
     return fmt::format("The game hasn't shown a new picture for {} seconds. If it's frozen, hold "
                        "SELECT to stop it. The file dolphin.log then says where it got stuck.",
-                       (now - m_last_frame_time) / 1000);
+                       time / 1000);
   }
 
   Core::System& m_system;
@@ -567,7 +576,7 @@ private:
   Dolphin3DS::UI::GameStatus m_status;
   std::optional<LoadReport::Progress> m_last_progress;
   u32 m_frames = 0;
-  u64 m_last_frame_time = 0;
+  u64 m_last_frame_time = osGetTime();
   Dolphin3DS::GameScreen m_screen;
 };
 
@@ -651,6 +660,8 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   constexpr u64 FIRST_PROFILE_MS = 60'000;
   constexpr u64 PROFILE_INTERVAL_MS = 300'000;
   constexpr size_t NUM_TRACE_ENTRIES = 200;
+  // After this time without a new picture, it says what the game is doing.
+  constexpr u64 FROZEN_MS = 10'000;
   static_assert(FrameSkip::NUM_PHASES <= CpuProfile::MAX_VIDEO_PHASES);
   CpuProfile::Start(&FrameSkip::s_phase);
   const auto get_progress = [&system]() -> LoadReport::Progress {
@@ -670,6 +681,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     Dolphin3DS::TraceReport::Log(trace);
     next_profile = osGetTime() + PROFILE_INTERVAL_MS;
   };
+  bool is_frozen = false;
   size_t logged_heap_use = 0;
   std::array<u32, 3> last_input_counts{
       Common::CTR::InputDebug::s_device_reads.load(std::memory_order_relaxed),
@@ -707,6 +719,12 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     {
       const LoadReport::Progress progress = get_progress();
       monitor->Update(progress, load_report.Update(progress));
+      const bool was_frozen = std::exchange(is_frozen, monitor->GetTimeWithoutFrame() >= FROZEN_MS);
+      if (is_frozen && !was_frozen)
+      {
+        JitArm11::RequestGameState(true);
+        log_profile(NUM_TRACE_ENTRIES);
+      }
       LogMemoryUse(&logged_heap_use);
       LogInput(entry.platform == "Wii", double(now - last_tick) / 1000.0, &last_input_counts);
       last_tick = now;
@@ -726,6 +744,9 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     // can.
     constexpr u64 MAX_REPORT_TIME_MS = 3000;
     constexpr size_t MANY_TRACE_ENTRIES = 700;
+    // Someone who stops a frozen game doesn't always wait until it's in the log.
+    constexpr u64 MAYBE_FROZEN_MS = 2000;
+    JitArm11::RequestGameState(!is_frozen && monitor->GetTimeWithoutFrame() >= MAYBE_FROZEN_MS);
     log_profile(MANY_TRACE_ENTRIES);
     SW::CTRGPU::RequestReport();
     const u64 start = osGetTime();

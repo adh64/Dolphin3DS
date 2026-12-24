@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "Common/Assert.h"
 #include "Common/Logging/Log.h"
@@ -421,8 +422,10 @@ void BluetoothEmuDevice::ACLPool::Store(const u8* data, const u16 size, const u1
 {
   if (m_queue.size() >= 100)
   {
-    // Many simultaneous exchanges of ACL packets tend to cause the queue to fill up.
-    ERROR_LOG_FMT(IOS_WIIMOTE, "ACL queue size reached 100 - current packet will be dropped!");
+    // Many simultaneous exchanges of ACL packets tend to cause the queue to fill up. So does a game
+    // that doesn't read them for half a second: one message is enough until it has caught up.
+    if (!std::exchange(m_is_full, true))
+      ERROR_LOG_FMT(IOS_WIIMOTE, "ACL queue size reached 100 - packets will be dropped!");
     return;
   }
 
@@ -459,6 +462,8 @@ void BluetoothEmuDevice::ACLPool::WriteToEndpoint(const USB::V0BulkMessage& endp
   std::copy_n(data, size, (u8*)header + sizeof(hci_acldata_hdr_t));
 
   m_queue.pop_front();
+  if (m_queue.empty())
+    m_is_full = false;
 
   m_ios.EnqueueIPCReply(endpoint.ios_request, sizeof(hci_acldata_hdr_t) + size);
 }

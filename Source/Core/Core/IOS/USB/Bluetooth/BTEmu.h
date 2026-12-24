@@ -93,6 +93,7 @@ private:
 
     EmulationKernel& m_ios;
     std::deque<Packet> m_queue;
+    bool m_is_full = false;  // since it was empty
   } m_acl_pool{GetEmulationKernel()};
 
   u32 m_packet_count[MAX_BBMOTES] = {};
