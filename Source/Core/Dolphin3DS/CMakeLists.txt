@@ -2,22 +2,28 @@
 # Produces Dolphin3DS.cia (needs makerom on PATH; bannertool adds a HOME Menu banner).
 
 add_executable(dolphin-3ds
-  MbedtlsCTR.cpp
-  MemoryMode.cpp
-  MemoryMode.h
-  BottomScreen.cpp
-  BottomScreen.h
   CpuBenchmark.cpp
   CpuBenchmark.h
+  Display.cpp
+  Display.h
   Fatal.cpp
   Fatal.h
   Frontend.h
   GameList.cpp
   GameList.h
+  GameScreen.cpp
+  GameScreen.h
   HeapCensus.cpp
   HeapCTR.cpp
   Host.cpp
   Main3DS.cpp
+  MbedtlsCTR.cpp
+  MemoryMode.cpp
+  MemoryMode.h
+  Menu.cpp
+  Menu.h
+  Messages.cpp
+  Messages.h
   Present.cpp
   Present.h
   Settings.cpp
@@ -28,6 +34,13 @@ add_executable(dolphin-3ds
   ThreadHooks.h
   TraceReport.cpp
   TraceReport.h
+  UI/Canvas.cpp
+  UI/Canvas.h
+  UI/Screens.cpp
+  UI/Screens.h
+  UI/ScrollList.cpp
+  UI/ScrollList.h
+  UI/Theme.h
 )
 
 target_link_libraries(dolphin-3ds
@@ -48,6 +61,16 @@ target_link_options(dolphin-3ds PRIVATE
 
 set_target_properties(dolphin-3ds PROPERTIES OUTPUT_NAME Dolphin3DS)
 
+# The fonts, icons, and logo of the app are a part of its program.
+# (Tools/Dolphin3DS/ui/make-fonts.py makes the file.)
+set(DOLPHIN3DS_UI_FONTS ${CMAKE_CURRENT_SOURCE_DIR}/resources/ui-fonts.bin)
+set_source_files_properties(UI/Canvas.cpp PROPERTIES
+  COMPILE_DEFINITIONS "DOLPHIN3DS_UI_FONTS=\"${DOLPHIN3DS_UI_FONTS}\""
+  OBJECT_DEPENDS ${DOLPHIN3DS_UI_FONTS}
+  # It draws every pixel of the screens, so it's built for speed.
+  COMPILE_OPTIONS -O2
+)
+
 # Build code that isn't on the emulation hot path for size; the memory goes to emulated RAM.
 foreach(_target dolphin-3ds uicommon inputcommon discio imgui implot fmt pugixml minizip-ng
                 tinygltf mbedtls mbedx509 mbedcrypto sfml-network sfml-system enet glslang SPIRV
@@ -61,14 +84,14 @@ foreach(_target dolphin-3ds uicommon inputcommon discio imgui implot fmt pugixml
   endif()
 endforeach()
 
-set(DOLPHIN3DS_TITLE "Dolphin3DS")
-set(DOLPHIN3DS_DESCRIPTION "GameCube/Wii emulator (Dolphin port)")
-set(DOLPHIN3DS_AUTHOR "Dolphin Emulator Project")
+set(DOLPHIN3DS_SHORT_NAME "Dolphin")
+set(DOLPHIN3DS_LONG_NAME "Dolphin3DS")
+set(DOLPHIN3DS_AUTHOR "Adam Hussain")
 set(DOLPHIN3DS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/icon.png")
 
 ctr_generate_smdh(${CMAKE_CURRENT_BINARY_DIR}/Dolphin3DS.smdh
-  NAME "${DOLPHIN3DS_TITLE}"
-  DESCRIPTION "${DOLPHIN3DS_DESCRIPTION}"
+  NAME "${DOLPHIN3DS_SHORT_NAME}"
+  DESCRIPTION "${DOLPHIN3DS_LONG_NAME}"
   AUTHOR "${DOLPHIN3DS_AUTHOR}"
   ICON "${DOLPHIN3DS_ICON}"
 )

@@ -4,128 +4,237 @@
 #include "Dolphin3DS/GameList.h"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <map>
 #include <memory>
-#include <sstream>
 #include <string_view>
+#include <utility>
 
+#include "Common/ChunkFile.h"
+#include "Common/CommonTypes.h"
 #include "Common/FileSearch.h"
 #include "Common/FileUtil.h"
+#include "Common/Hash.h"
 #include "Common/StringUtil.h"
+#include "Core/TimePlayed.h"
 #include "DiscIO/Enums.h"
 #include "DiscIO/Volume.h"
+#include "DiscIO/WiiSaveBanner.h"
+#include "Dolphin3DS/UI/Screens.h"
 
 namespace Dolphin3DS::GameList
 {
 namespace
 {
-// Opening a disc image to read its name costs several SD card reads (and, for Wii discs, an AES
-// decryption), so names are kept in Cache/GameList.txt, keyed by path and file size.
-// One line per game: size, platform, game ID, title, path, separated by tabs.
-std::string CachePath()
+// The cache file: this, then the games.
+struct Header
 {
-  return File::GetUserPath(D_CACHE_IDX) + "GameList.txt";
+  static constexpr u32 MAGIC = 0x31534C47;  // Another one if anything about the file changes.
+  u32 magic;
+  u32 checksum;  // of the games
+};
+
+std::string GetCachePath()
+{
+  return File::GetUserPath(D_CACHE_IDX) + "GameList.bin";
 }
 
-std::string Sanitize(std::string text)
+void DoState(PointerWrap& p, std::vector<Entry>& games)
 {
-  std::replace(text.begin(), text.end(), '\t', ' ');
-  std::replace(text.begin(), text.end(), '\n', ' ');
-  std::replace(text.begin(), text.end(), '\r', ' ');
-  return text;
+  u32 num_games = static_cast<u32>(games.size());
+  p.Do(num_games);
+  games.resize(num_games);
+  for (Entry& game : games)
+  {
+    p.Do(game.path);
+    p.Do(game.size);
+    p.Do(game.title);
+    p.Do(game.maker);
+    p.Do(game.country);
+    p.Do(game.game_id);
+    p.Do(game.platform);
+    p.Do(game.banner.width);
+    p.Do(game.banner.height);
+    p.Do(game.banner.pixels);
+  }
 }
 
 std::map<std::string, Entry> LoadCache()
 {
-  std::map<std::string, Entry> cache;
-  std::string contents;
-  if (!File::ReadFileToString(CachePath(), contents))
-    return cache;
-
-  std::istringstream lines(contents);
-  std::string line;
-  while (std::getline(lines, line))
+  std::string file;
+  Header header;
+  if (!File::ReadFileToString(GetCachePath(), file) || file.size() < sizeof(header))
+    return {};
+  std::memcpy(&header, file.data(), sizeof(header));
+  if (header.magic != Header::MAGIC ||
+      header.checksum != Common::ComputeCRC32(std::string_view(file).substr(sizeof(header))))
   {
-    const std::vector<std::string> fields = SplitString(line, '\t');
-    if (fields.size() != 5)
-      continue;
-    Entry entry;
-    if (!TryParse(fields[0], &entry.size))
-      continue;
-    entry.platform = fields[1];
-    entry.game_id = fields[2];
-    entry.title = fields[3];
-    entry.path = fields[4];
-    cache.emplace(entry.path, std::move(entry));
+    return {};
   }
+
+  std::vector<Entry> games;
+  u8* data = reinterpret_cast<u8*>(file.data()) + sizeof(header);
+  PointerWrap p(&data, file.size() - sizeof(header), PointerWrap::Mode::Read);
+  DoState(p, games);
+  std::map<std::string, Entry> cache;
+  for (Entry& game : games)
+    cache.emplace(game.path, std::move(game));
   return cache;
 }
 
-void SaveCache(const std::vector<Entry>& entries)
+void SaveCache(std::vector<Entry>& games)
 {
-  std::string contents;
-  for (const Entry& entry : entries)
+  u8* end = nullptr;
+  PointerWrap measure(&end, 0, PointerWrap::Mode::Measure);
+  DoState(measure, games);
+
+  std::string file(sizeof(Header) + reinterpret_cast<uintptr_t>(end), '\0');
+  u8* data = reinterpret_cast<u8*>(file.data()) + sizeof(Header);
+  PointerWrap p(&data, file.size() - sizeof(Header), PointerWrap::Mode::Write);
+  DoState(p, games);
+  const Header header{.magic = Header::MAGIC,
+                      .checksum =
+                          Common::ComputeCRC32(std::string_view(file).substr(sizeof(Header)))};
+  std::memcpy(file.data(), &header, sizeof(header));
+  File::WriteStringToFile(GetCachePath(), file);
+  // Earlier builds had this one.
+  File::Delete(File::GetUserPath(D_CACHE_IDX) + "GameList.txt",
+               File::IfAbsentBehavior::NoConsoleWarning);
+}
+
+std::string GetEnglish(const std::map<DiscIO::Language, std::string>& texts)
+{
+  if (const auto english = texts.find(DiscIO::Language::English); english != texts.end())
+    return english->second;
+  return texts.empty() ? std::string() : texts.begin()->second;
+}
+
+Entry ReadGame(const std::string& path, u64 size)
+{
+  Entry game{.path = path, .size = size};
+  std::string extension;
+  SplitPath(path, nullptr, &game.title, &extension);
+  Common::ToLower(&extension);
+  if (extension == ".dol" || extension == ".elf")
   {
-    contents += std::to_string(entry.size) + '\t' + Sanitize(entry.platform) + '\t' +
-                Sanitize(entry.game_id) + '\t' + Sanitize(entry.title) + '\t' +
-                Sanitize(entry.path) + '\n';
+    game.platform = "DOL";
+    return game;
   }
-  File::CreateFullPath(CachePath());
-  File::WriteStringToFile(CachePath(), contents);
+
+  const std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(path);
+  if (!volume)
+  {
+    game.platform = "?";
+    return game;
+  }
+  game.game_id = volume->GetGameID();
+  game.platform = volume->GetVolumeType() == DiscIO::Platform::GameCubeDisc ? "GC" : "Wii";
+  for (const std::string& title : {GetEnglish(volume->GetLongNames()), volume->GetInternalName()})
+  {
+    if (title.empty())
+      continue;
+    game.title = title;
+    break;
+  }
+  game.maker = GetEnglish(volume->GetLongMakers());
+  if (game.maker.empty())
+    game.maker = DiscIO::GetCompanyFromID(volume->GetMakerID());
+  if (const DiscIO::Country country = volume->GetCountry(); country != DiscIO::Country::Unknown)
+    game.country = DiscIO::GetName(country, false);
+  u32 width, height;
+  game.banner.pixels = volume->GetBanner(&width, &height);
+  game.banner.width = static_cast<int>(width);
+  game.banner.height = static_cast<int>(height);
+  return game;
+}
+
+// The names on the discs are often shortened, or all upper case. Dolphin comes with a list of
+// better ones, with lines like "GSNE8P = Sonic Adventure 2: Battle".
+void ImproveTitles(std::vector<Entry>& games)
+{
+  std::string titles;
+  if (!File::ReadFileToString(File::GetSysDirectory() + "wiitdb-en.txt", titles))
+    return;
+  for (Entry& game : games)
+  {
+    if (game.game_id.empty())
+      continue;
+    const std::string key = '\n' + game.game_id + " = ";
+    const size_t line = titles.find(key);
+    if (line == titles.npos)
+      continue;
+    const size_t title = line + key.size();
+    game.title =
+        StripWhitespace(std::string_view(titles).substr(title, titles.find('\n', title) - title));
+  }
+}
+
+// A Wii game's banner is in its save data, which it doesn't have before it has saved once.
+bool FindWiiBanner(Entry* game)
+{
+  if (game->platform != "Wii" || !game->banner.IsEmpty() || game->game_id.size() < 4)
+    return false;
+  // The title ID of a game on a disc: 00010000, then the first four letters of its game ID.
+  u64 title_id = 0x00010000;
+  for (size_t i = 0; i < 4; ++i)
+    title_id = title_id << 8 | static_cast<u8>(game->game_id[i]);
+  const DiscIO::WiiSaveBanner banner(title_id);
+  if (!banner.IsValid())
+    return false;
+  u32 width, height;
+  game->banner.pixels = banner.GetBanner(&width, &height);
+  game->banner.width = static_cast<int>(width);
+  game->banner.height = static_cast<int>(height);
+  return !game->banner.IsEmpty();
 }
 }  // namespace
 
-std::vector<Entry> Scan(const std::string& directory)
+std::vector<Entry> Scan(const std::string& directory,
+                        const std::function<void(const std::string&)>& on_reading)
 {
-  const std::map<std::string, Entry> cache = LoadCache();
-  bool cache_changed = false;
+  static constexpr std::array<std::string_view, 10> EXTENSIONS{
+      ".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia", ".tgc", ".dol", ".elf", ".wbfs"};
+  std::map<std::string, Entry> cache = LoadCache();
+  const size_t cache_size = cache.size();
 
-  static constexpr std::string_view extensions[] = {".iso", ".gcm", ".ciso", ".gcz", ".rvz",
-                                                    ".wia", ".tgc", ".dol",  ".elf", ".wbfs"};
-  std::vector<Entry> entries;
-  for (const std::string& path : Common::DoFileSearch(directory, extensions, true))
+  std::vector<Entry> games;
+  std::vector<Entry> new_games;
+  for (const std::string& path : Common::DoFileSearch(directory, EXTENSIONS, true))
   {
     const u64 size = File::GetSize(path);
-    if (const auto cached = cache.find(path);
-        cached != cache.end() && cached->second.size == size && cached->second.platform != "?")
+    const auto cached = cache.find(path);
+    if (cached != cache.end() && cached->second.size == size && cached->second.platform != "?")
     {
-      entries.push_back(cached->second);
+      games.push_back(std::move(cached->second));
       continue;
     }
-    cache_changed = true;
-
-    Entry entry;
-    entry.path = path;
-    entry.size = size;
-
-    std::string name, extension;
-    SplitPath(path, nullptr, &name, &extension);
-    Common::ToLower(&extension);
-    entry.title = name;
-
-    if (extension == ".dol" || extension == ".elf")
-    {
-      entry.platform = "DOL";
-    }
-    else if (std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(path))
-    {
-      entry.game_id = volume->GetGameID();
-      const std::string internal_name = volume->GetInternalName();
-      if (!internal_name.empty())
-        entry.title = internal_name;
-      entry.platform = volume->GetVolumeType() == DiscIO::Platform::GameCubeDisc ? "GC" : "Wii";
-    }
-    else
-    {
-      entry.platform = "?";
-    }
-    entries.push_back(std::move(entry));
+    on_reading(PathToFileName(path));
+    new_games.push_back(ReadGame(path, size));
   }
 
-  std::sort(entries.begin(), entries.end(),
-            [](const Entry& a, const Entry& b) { return a.title < b.title; });
-  if (cache_changed || entries.size() != cache.size())
-    SaveCache(entries);
-  return entries;
+  bool has_changed = !new_games.empty() || games.size() != cache_size;
+  if (!new_games.empty())
+    ImproveTitles(new_games);
+  std::ranges::move(new_games, std::back_inserter(games));
+  for (Entry& game : games)
+    has_changed |= FindWiiBanner(&game);
+  std::ranges::sort(games, Common::CaseInsensitiveLess{}, &Entry::title);
+  if (has_changed)
+    SaveCache(games);
+
+  const TimePlayed time_played;
+  for (Entry& game : games)
+  {
+    if (!game.banner.IsEmpty())
+      game.small_banner = UI::Scale(game.banner, UI::SMALL_BANNER_WIDTH, UI::SMALL_BANNER_HEIGHT);
+    if (!game.game_id.empty())
+    {
+      game.minutes_played = static_cast<int>(
+          std::chrono::floor<std::chrono::minutes>(time_played.GetTimePlayed(game.game_id))
+              .count());
+    }
+  }
+  return games;
 }
 }  // namespace Dolphin3DS::GameList

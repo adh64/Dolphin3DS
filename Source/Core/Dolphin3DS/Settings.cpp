@@ -3,9 +3,12 @@
 
 #include "Dolphin3DS/Settings.h"
 
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 #include <utility>
+
+#include <fmt/format.h>
 
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
@@ -16,11 +19,22 @@
 
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/HW/GCPad.h"
+#include "Core/HW/Wiimote.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Dolphin3DS/Storage.h"
 #include "VideoBackends/Software/CTRGPU.h"
 
 namespace Dolphin3DS::Settings
 {
+namespace
+{
+// Dolphin3DS's own settings are in Dolphin.ini, like Dolphin's.
+const Config::Info<int> DEFAULTS_VERSION{{Config::System::Main, "Dolphin3DS", "DefaultsVersion"},
+                                         0};
+const Config::Info<bool> SHOW_DETAILS{{Config::System::Main, "Dolphin3DS", "ShowDetails"}, false};
+}  // namespace
+
 std::string RootDir()
 {
   return DOLPHIN_3DS_ROOT_DIR DIR_SEP;
@@ -69,8 +83,7 @@ std::string LoadDir()
 void ApplyUserLayout()
 {
   // UICommon::SetUserDirectory(UserDir()) already put Config/, Cache/ and Load/ in the root.
-  // Dolphin's other folders are grouped so that the root holds only Games, Config, Saves, Cache
-  // and Load.
+  // Dolphin's other folders are grouped, so that the root doesn't get crowded.
   const std::string saves = SavesDir();
   File::SetUserPath(D_GCUSER_IDX, saves + GC_USER_DIR);
   File::SetUserPath(D_WIIROOT_IDX, saves + WII_USER_DIR);
@@ -121,18 +134,17 @@ bool EnsureDirectories(std::string* error)
 {
   if (!File::IsDirectory(SysDir()) || !File::Exists(SysDir() + GAMESETTINGS_DIR))
   {
-    *error = "Dolphin's Sys files are missing.\nReinstall the Dolphin3DS CIA, which\n"
-             "carries them inside.";
+    *error = "Dolphin's own files are missing. Install the CIA of Dolphin3DS again, which has them "
+             "inside.";
     return false;
   }
 
-  for (const std::string& dir :
-       {GamesDir(), ConfigDir() + GAMESETTINGS_DIR DIR_SEP, SavesDir() + GC_USER_DIR DIR_SEP,
-        SavesDir() + WII_USER_DIR DIR_SEP, SavesDir() + "States" DIR_SEP, CacheDir(), LoadDir()})
+  for (const std::string& dir : {GamesDir(), ConfigDir(), SavesDir(), CacheDir()})
   {
     if (!File::CreateFullPath(dir) && !File::IsDirectory(dir))
     {
-      *error = "Could not create " + dir;
+      *error = fmt::format("This folder couldn't be created on the SD card: {}",
+                           Storage::GetVisiblePath(dir));
       return false;
     }
   }
@@ -160,7 +172,7 @@ static void WriteControllerProfile(const std::string& path, const std::string& s
 }
 
 // Maps the 3DS controls (InputCommon/ControllerInterface/CTR) to GameCube controller 1. SELECT is
-// kept free for the Dolphin3DS menu.
+// kept free for Dolphin3DS itself.
 static void WriteDefaultGCPadProfile(bool overwrite)
 {
   WriteControllerProfile(File::GetUserPath(F_GCPADCONFIG_IDX), "GCPad1",
@@ -195,7 +207,7 @@ static void WriteDefaultGCPadProfile(bool overwrite)
 }
 
 // Emulated Wii Remote 1 with a Nunchuk. The touch screen is the pointer, the C-Stick (New 3DS nub)
-// shakes the remote. SELECT is kept free for the Dolphin3DS menu.
+// shakes the remote. SELECT is kept free for Dolphin3DS itself.
 static void WriteDefaultWiimoteProfile(bool overwrite)
 {
   WriteControllerProfile(File::GetUserPath(F_WIIPADCONFIG_IDX), "Wiimote1",
@@ -232,184 +244,161 @@ static void WriteDefaultWiimoteProfile(bool overwrite)
                          overwrite);
 }
 
-void ApplyFirstRunDefaults()
+static void WriteDefaultControls(bool overwrite)
 {
-  // Bumped from "Dolphin3DS.firstrun": builds before it could not save config files on the 3DS
-  // (atomic writes failed), so the defaults have to be applied again.
-  const std::string marker = File::GetUserPath(D_CONFIG_IDX) + "Dolphin3DS.defaults-v2";
-  if (!File::Exists(marker))
-  {
-    // No JIT on the 3DS: the cached interpreter is the fastest core that runs without one.
-    Config::SetBase(Config::MAIN_CPU_CORE, PowerPC::CPUCore::CachedInterpreter);
-    // Dual core: emulated CPU on core 0, video (software renderer) on the New 3DS' core 2.
-    Config::SetBase(Config::MAIN_CPU_THREAD, true);
-    Config::SetBase(Config::MAIN_FASTMEM, false);
-    Config::SetBase(Config::MAIN_FASTMEM_ARENA, false);
-    Config::SetBase(Config::MAIN_LARGE_ENTRY_POINTS_MAP, false);
-    Config::SetBase(Config::MAIN_DSP_HLE, true);
-    Config::SetBase(Config::MAIN_DSP_THREAD, false);
-    Config::SetBase(Config::MAIN_SKIP_IPL, true);
-    Config::SetBase(Config::MAIN_GFX_BACKEND, std::string("Software Renderer"));
-    Config::SetBase(Config::MAIN_AUDIO_BACKEND, std::string(BACKEND_NDSP));
-    Config::SetBase(Config::MAIN_ENABLE_SAVESTATES, true);
-    Config::SetBase(Config::MAIN_ANALYTICS_ENABLED, false);
-    Config::SetBase(Config::GFX_SHOW_FPS, false);
-    // No virtual SD card for Wii games: Dolphin would create a 128 MiB image on the 3DS' SD card.
-    Config::SetBase(Config::MAIN_WII_SD_CARD, false);
-    Config::Save();
-    File::WriteStringToFile(marker, "Delete this file to restore the Dolphin3DS defaults.\n");
-    NOTICE_LOG_FMT(COMMON, "Dolphin3DS: wrote first-run defaults");
-  }
+  WriteDefaultGCPadProfile(overwrite);
+  WriteDefaultWiimoteProfile(overwrite);
+}
 
-  // Speed settings added after the first builds; applied once to existing configs as well.
-  const std::string speed_marker = File::GetUserPath(D_CONFIG_IDX) + "Dolphin3DS.speed-v1";
-  if (!File::Exists(speed_marker))
-  {
-    // About twice as fast as the plain interpreter, and it skips the game's idle loops.
-    Config::SetBase(Config::MAIN_CPU_CORE, PowerPC::CPUCore::CachedInterpreter);
-    Config::SetBase(Config::MAIN_SYNC_ON_SKIP_IDLE, true);
-    // Disc reads finish at once instead of at the speed of a real disc drive.
-    Config::SetBase(Config::MAIN_FAST_DISC_SPEED, true);
-    Config::Save();
-    File::WriteStringToFile(speed_marker,
-                            "Delete this file to restore the Dolphin3DS speed settings.\n");
-    NOTICE_LOG_FMT(COMMON, "Dolphin3DS: applied speed settings");
-  }
+static void SetDefaults()
+{
+  SetGameCode(GameCode::Jit);
+  SetGraphics(Graphics::Gpu);
+  SetTwoCores(TwoCores::Always);
+  SetShowsDetails(false);
 
-  // Fastest settings, round two: applied once to existing configs too.
-  const std::string speed2_marker = File::GetUserPath(D_CONFIG_IDX) + "Dolphin3DS.speed-v2";
-  if (!File::Exists(speed2_marker))
-  {
-    Config::SetBase(Config::MAIN_CPU_THREAD, true);
-    Config::SetBase(Config::MAIN_SYNC_GPU, false);
-    Config::SetBase(Config::MAIN_SYNC_ON_SKIP_IDLE, true);
-    Config::SetBase(Config::MAIN_FAST_DISC_SPEED, true);
-    Config::SetBase(Config::MAIN_DSP_HLE, true);
-    Config::SetBase(Config::MAIN_JIT_FOLLOW_BRANCH, true);
-    Config::SetBase(Config::MAIN_MMU, false);
-    Config::SetBase(Config::MAIN_FPRF, false);
-    Config::SetBase(Config::MAIN_ACCURATE_NANS, false);
-    Config::SetBase(Config::MAIN_FLOAT_EXCEPTIONS, false);
-    Config::SetBase(Config::MAIN_DIVIDE_BY_ZERO_EXCEPTIONS, false);
-    Config::SetBase(Config::MAIN_ACCURATE_CPU_CACHE, false);
-    Config::SetBase(Config::MAIN_ENABLE_CHEATS, false);
-    Config::SetBase(Config::MAIN_CORRECT_TIME_DRIFT, false);
-    Config::SetBase(Config::MAIN_WII_SD_CARD, false);
-    Config::SetBase(Config::GFX_FAST_DEPTH_CALC, true);
-    Config::SetBase(Config::GFX_DISABLE_FOG, true);
-    Config::SetBase(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
-    Config::SetBase(Config::GFX_HACK_EFB_DEFER_INVALIDATION, true);
-    Config::SetBase(Config::GFX_HACK_BBOX_ENABLE, false);
-    Config::SetBase(Config::GFX_HACK_SKIP_DUPLICATE_XFBS, true);
-    Config::SetBase(Config::GFX_HACK_VERTEX_ROUNDING, false);
-    Config::SetBase(Config::GFX_HACK_FAST_TEXTURE_SAMPLING, true);
-    Config::SetBase(Config::GFX_ENHANCE_DISABLE_COPY_FILTER, true);
-    Config::SetBase(Config::GFX_SW_USE_GPU, true);
-    Config::Save();
-    File::WriteStringToFile(speed2_marker,
-                            "Delete this file to restore the Dolphin3DS speed settings.\n");
-    NOTICE_LOG_FMT(COMMON, "Dolphin3DS: applied speed settings v2");
-  }
+  // The emulated CPU runs on one core of the 3DS, and video on another one.
+  Config::SetBase(Config::MAIN_CPU_THREAD, true);
+  Config::SetBase(Config::MAIN_SYNC_GPU, false);
+  Config::SetBase(Config::MAIN_SYNC_ON_SKIP_IDLE, true);
+  Config::SetBase(Config::MAIN_CORRECT_TIME_DRIFT, false);
+  Config::SetBase(Config::MAIN_JIT_FOLLOW_BRANCH, true);
+  Config::SetBase(Config::MAIN_FASTMEM, false);
+  Config::SetBase(Config::MAIN_FASTMEM_ARENA, false);
+  Config::SetBase(Config::MAIN_LARGE_ENTRY_POINTS_MAP, false);
+  // What hardly any game needs, but takes time.
+  Config::SetBase(Config::MAIN_MMU, false);
+  Config::SetBase(Config::MAIN_FPRF, false);
+  Config::SetBase(Config::MAIN_ACCURATE_NANS, false);
+  Config::SetBase(Config::MAIN_FLOAT_EXCEPTIONS, false);
+  Config::SetBase(Config::MAIN_DIVIDE_BY_ZERO_EXCEPTIONS, false);
+  Config::SetBase(Config::MAIN_ACCURATE_CPU_CACHE, false);
+  Config::SetBase(Config::MAIN_ENABLE_CHEATS, false);
 
-  // The JIT (JitArm11), added later: switch existing configs to it once. Y in the game list
-  // switches between the JIT, the cached interpreter and the interpreter.
-  const std::string jit_marker = File::GetUserPath(D_CONFIG_IDX) + "Dolphin3DS.jit-v1";
-  if (!File::Exists(jit_marker))
-  {
-    Config::SetBase(Config::MAIN_CPU_CORE, PowerPC::CPUCore::JITARM11);
-    Config::Save();
-    File::WriteStringToFile(jit_marker, "Delete this file to switch back to the JIT once.\n");
-    NOTICE_LOG_FMT(COMMON, "Dolphin3DS: CPU core set to the JIT");
-  }
+  Config::SetBase(Config::MAIN_SKIP_IPL, true);
+  // Disc reads finish at once instead of at the speed of a real disc drive.
+  Config::SetBase(Config::MAIN_FAST_DISC_SPEED, true);
+  // No virtual SD card for Wii games: Dolphin would create a 128 MiB image on the 3DS's SD card.
+  Config::SetBase(Config::MAIN_WII_SD_CARD, false);
+  Config::SetBase(Config::MAIN_ANALYTICS_ENABLED, false);
 
-  // This alone was "JIT (compat.)" once.
-  if (!Config::Get(Config::MAIN_JIT_CALLING_CONVENTION))
+  Config::SetBase(Config::MAIN_DSP_HLE, true);
+  Config::SetBase(Config::MAIN_DSP_THREAD, false);
+  Config::SetBase(Config::MAIN_AUDIO_BACKEND, std::string(BACKEND_NDSP));
+
+  // (The 3DS GPU's renderer is a part of the software renderer.)
+  Config::SetBase(Config::MAIN_GFX_BACKEND, std::string("Software Renderer"));
+  Config::SetBase(Config::GFX_SHOW_FPS, false);
+  Config::SetBase(Config::GFX_FAST_DEPTH_CALC, true);
+  Config::SetBase(Config::GFX_DISABLE_FOG, true);
+  Config::SetBase(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
+  Config::SetBase(Config::GFX_HACK_EFB_DEFER_INVALIDATION, true);
+  Config::SetBase(Config::GFX_HACK_BBOX_ENABLE, false);
+  Config::SetBase(Config::GFX_HACK_SKIP_DUPLICATE_XFBS, true);
+  Config::SetBase(Config::GFX_HACK_VERTEX_ROUNDING, false);
+  Config::SetBase(Config::GFX_HACK_FAST_TEXTURE_SAMPLING, true);
+  Config::SetBase(Config::GFX_ENHANCE_DISABLE_COPY_FILTER, true);
+}
+
+void ApplyDefaultsOnce()
+{
+  // Another one if existing settings have to change, too.
+  constexpr int CURRENT_VERSION = 1;
+  // These files said so in earlier builds: one for each time that defaults were added.
+  constexpr const char* OLD_MARKERS[] = {"Dolphin3DS.defaults-v2", "Dolphin3DS.speed-v1",
+                                         "Dolphin3DS.speed-v2", "Dolphin3DS.jit-v1",
+                                         "Dolphin3DS.input-v3"};
+  if (Config::Get(DEFAULTS_VERSION) != CURRENT_VERSION)
   {
+    const bool has_settings = std::ranges::all_of(
+        OLD_MARKERS, [](const char* name) { return File::Exists(ConfigDir() + name); });
+    if (!has_settings)
+      SetDefaults();
+    else if (!Config::Get(Config::MAIN_JIT_CALLING_CONVENTION))  // the compatible JIT of old builds
+      SetGameCode(GameCode::CompatibleJit);
     Config::SetBase(Config::MAIN_JIT_CALLING_CONVENTION, true);
-    Config::SetBase(Config::MAIN_JIT_COMPATIBLE, true);
+    WriteDefaultControls(!has_settings);
+    Config::SetBase(DEFAULTS_VERSION, CURRENT_VERSION);
     Config::Save();
+    NOTICE_LOG_FMT(COMMON, "Dolphin3DS: {} settings",
+                   has_settings ? "Took over the" : "Wrote the default");
+    for (const char* const name : OLD_MARKERS)
+      File::Delete(ConfigDir() + name, File::IfAbsentBehavior::NoConsoleWarning);
   }
+  // In case the files were deleted.
+  WriteDefaultControls(false);
+}
 
-  // Controls: rewrite both profiles once. Every build before v3 wrote profiles that mapped nothing.
-  const std::string input_marker = File::GetUserPath(D_CONFIG_IDX) + "Dolphin3DS.input-v3";
-  const bool rewrite_input = !File::Exists(input_marker);
-  WriteDefaultGCPadProfile(rewrite_input);
-  WriteDefaultWiimoteProfile(rewrite_input);
-  if (rewrite_input)
+void RestoreDefaults()
+{
+  SetDefaults();
+  WriteDefaultControls(true);
+  Config::Save();
+  Pad::LoadConfig();
+  Wiimote::LoadConfig();
+}
+
+void Save()
+{
+  Config::Save();
+}
+
+GameCode GetGameCode()
+{
+  switch (Config::Get(Config::MAIN_CPU_CORE))
   {
-    File::WriteStringToFile(input_marker, "Delete this file to reset the controls once.\n");
-    NOTICE_LOG_FMT(COMMON, "Dolphin3DS: wrote the default controls");
+  case PowerPC::CPUCore::CachedInterpreter:
+    return GameCode::CachedInterpreter;
+  case PowerPC::CPUCore::Interpreter:
+    return GameCode::Interpreter;
+  default:
+    return Config::Get(Config::MAIN_JIT_COMPATIBLE) ? GameCode::CompatibleJit : GameCode::Jit;
   }
 }
 
-void CycleRenderer()
+void SetGameCode(GameCode game_code)
 {
-  const bool gpu = Config::Get(Config::GFX_SW_USE_GPU);
-  const bool gpu_vertices = Config::Get(Config::GFX_SW_GPU_VERTICES);
-  Config::SetBase(Config::GFX_SW_USE_GPU, !gpu || gpu_vertices);
-  Config::SetBase(Config::GFX_SW_GPU_VERTICES, !gpu);
-  Config::Save();
+  Config::SetBase(Config::MAIN_CPU_CORE,
+                  game_code == GameCode::CachedInterpreter ? PowerPC::CPUCore::CachedInterpreter :
+                  game_code == GameCode::Interpreter       ? PowerPC::CPUCore::Interpreter :
+                                                             PowerPC::CPUCore::JITARM11);
+  Config::SetBase(Config::MAIN_JIT_COMPATIBLE, game_code == GameCode::CompatibleJit);
+}
+
+Graphics GetGraphics()
+{
+  if (!Config::Get(Config::GFX_SW_USE_GPU))
+    return Graphics::Software;
+  return Config::Get(Config::GFX_SW_GPU_VERTICES) ? Graphics::Gpu : Graphics::CompatibleGpu;
+}
+
+void SetGraphics(Graphics graphics)
+{
+  Config::SetBase(Config::GFX_SW_USE_GPU, graphics != Graphics::Software);
+  Config::SetBase(Config::GFX_SW_GPU_VERTICES, graphics == Graphics::Gpu);
   SW::CTRGPU::AllowGpuVertexTest();
 }
 
-const char* RendererName()
-{
-  if (!Config::Get(Config::GFX_SW_USE_GPU))
-    return "software";
-  return Config::Get(Config::GFX_SW_GPU_VERTICES) ? "3DS GPU" : "3DS GPU (compat.)";
-}
-
-void CycleDualCore()
-{
-  const bool always = Config::Get(Config::MAIN_ALWAYS_DUAL_CORE);
-  const bool ahead = Config::Get(Config::MAIN_GAME_AHEAD_OF_VIDEO);
-  Config::SetBase(Config::MAIN_ALWAYS_DUAL_CORE, !always || ahead);
-  Config::SetBase(Config::MAIN_GAME_AHEAD_OF_VIDEO, !always);
-  Config::Save();
-}
-
-const char* DualCoreName()
+TwoCores GetTwoCores()
 {
   if (!Config::Get(Config::MAIN_ALWAYS_DUAL_CORE))
-    return "if the game is stable";
-  return Config::Get(Config::MAIN_GAME_AHEAD_OF_VIDEO) ? "always (fastest)" : "always, in step";
+    return TwoCores::IfStable;
+  return Config::Get(Config::MAIN_GAME_AHEAD_OF_VIDEO) ? TwoCores::Always : TwoCores::InStep;
 }
 
-void CycleCPUCore()
+void SetTwoCores(TwoCores two_cores)
 {
-  PowerPC::CPUCore next = PowerPC::CPUCore::JITARM11;
-  bool compatible = false;
-  switch (Config::Get(Config::MAIN_CPU_CORE))
-  {
-  case PowerPC::CPUCore::JITARM11:
-    if (Config::Get(Config::MAIN_JIT_COMPATIBLE))
-      next = PowerPC::CPUCore::CachedInterpreter;
-    else
-      compatible = true;
-    break;
-  case PowerPC::CPUCore::CachedInterpreter:
-    next = PowerPC::CPUCore::Interpreter;
-    break;
-  default:
-    break;
-  }
-  Config::SetBase(Config::MAIN_CPU_CORE, next);
-  Config::SetBase(Config::MAIN_JIT_COMPATIBLE, compatible);
-  Config::Save();
+  Config::SetBase(Config::MAIN_ALWAYS_DUAL_CORE, two_cores != TwoCores::IfStable);
+  Config::SetBase(Config::MAIN_GAME_AHEAD_OF_VIDEO, two_cores == TwoCores::Always);
 }
 
-const char* CPUCoreName()
+bool ShowsDetails()
 {
-  switch (Config::Get(Config::MAIN_CPU_CORE))
-  {
-  case PowerPC::CPUCore::JITARM11:
-    return Config::Get(Config::MAIN_JIT_COMPATIBLE) ? "JIT (compat.)" : "JIT";
-  case PowerPC::CPUCore::CachedInterpreter:
-    return "cached interpreter";
-  case PowerPC::CPUCore::Interpreter:
-    return "interpreter";
-  default:
-    return "other";
-  }
+  return Config::Get(SHOW_DETAILS);
+}
+
+void SetShowsDetails(bool shows_details)
+{
+  Config::SetBase(SHOW_DETAILS, shows_details);
 }
 }  // namespace Dolphin3DS::Settings

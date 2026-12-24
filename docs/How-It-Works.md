@@ -16,29 +16,29 @@ renderer](#the-3ds-gpu-renderer) •
 
 ## The bottom screen
 
-While a game runs, the bottom screen has a panel at the top:
+While a game runs, the bottom screen shows:
 
-* The game's speed (as a percentage of a real GameCube/Wii) and how much game time has passed.
-* `Frames` drawn (and per second), `Free` memory, and `Heap`, the memory Dolphin itself uses.
-* What the video core spends its time on: `Cmd` (reading the game's graphics commands), `St`
-  (setting up the 3DS GPU for a draw), `Vtx` (converting vertices), `Tex` (converting textures),
-  `Copy` (screen copies and showing the frame) and `GPU` (waiting for the 3DS GPU to finish).
-* `Video` is all of those together. `Drawn` is how many of the game's frames were drawn (the others
-  were skipped), `Waits` how long the emulated CPU waited for video, and `JIT` how long it spent
-  compiling game code.
-* What the emulated CPU's core does, in percent: `Game` (the game's own code), `HW` (the console's
-  timed events), `Regs` (hardware registers), `FIFO` (sending graphics commands), `Snd` (mixing the
-  game's sounds) and `Int` (instructions that the JIT leaves to the interpreter).
-* `Core`: what happens in 1,000 cycles of that 3DS core: the instructions `done`, the cycles it
-  waited for `code` and for `data`, and the cache misses (`I` instructions, `D` data).
-* `Frame`: the game's draws in each drawn frame `>` how many the 3DS GPU got after merging them,
-  the triangles, and the textures that had to be converted.
-* The game's graphics commands per second, and how often the CPU waited for video.
-* `Boost`: whether the game's drawing code is left out in the frames that aren't shown, and how much less
-  work these frames are for the game because of that (see [Boost](#boost)).
+* **Speed:** as a percentage of a real GameCube or Wii, with a graph of the last minute. `FPS` are the
+  frames that you see. The game may be making more of them.
+* **[Boost](#boost):** whether it's on, and how much less work the frames that aren't shown are for the
+  game because of that.
+* **The buttons.** If something goes wrong, it says so in their place, for example when the game hasn't
+  shown a new picture for 15 seconds.
 
-Dolphin's warnings and errors scroll underneath the panel, shortened to fit. The game's own debug
-output (`OSREPORT`) and the list of files it opens are left off the screen.
+With `Details in games` in the settings, there are numbers instead, for a closer look:
+
+| Line | What it says |
+| --- | --- |
+| `Video` | How much of its time the video core works, how many of the game's frames were `drawn` (the others were skipped), how long the emulated CPU `waits` for video, and how long the `JIT` takes to compile code |
+| `Game` | What the emulated CPU's core does: the game's own code, the console's timed `events`, mixing the game's `sound`, and instructions that the JIT leaves to the `interpreter` |
+| `Commands`, `Textures` | What the video core does: read the game's graphics commands, set up the 3DS GPU for a draw (`state`), convert `vertices` and textures, copy and show pictures (`copies`), and wait for the `3DS GPU` |
+| `draws in` | The game's draws in each drawn frame, in how many the 3DS GPU got them after merging, the triangles, and the textures that had to be converted |
+| `commands/s` | The game's graphics commands, and how often the CPU waited for video |
+| `Of 1000 cycles` | On the emulated CPU's core: the instructions `done`, and the cycles that it waited for `code` and for `data` from memory |
+| `frames` | How many were shown, the free memory, and the `heap`, the memory that Dolphin itself uses |
+
+Dolphin's warnings and errors follow below, shortened to fit. The game's own debug output (`OSREPORT`), the
+list of files it opens, and the reports for the log are left out.
 
 ## The log
 
@@ -105,9 +105,8 @@ for START.
 ## Memory
 
 The CIA's header asks for the New 3DS **178 MB** mode (memory type 7), so the console switches to it
-when Dolphin3DS starts. No app jump or Luma setting is needed. The top screen shows the mode and how
-much memory is free. If Dolphin3DS gets less than 124 MB (an Old 3DS, for example), it says so and
-lets you exit.
+when Dolphin3DS starts. No app jump or Luma setting is needed. `About Dolphin3DS` in the settings shows
+how much it got. If that's less than 124 MB (on an Old 3DS, for example), it says so and lets you exit.
 
 In the 178 MB mode the system keeps only 46 MB for itself instead of 100 MB. Retail games never use
 it, and how the HOME Menu and system applets behave in it isn't documented. If they misbehave,
@@ -164,6 +163,8 @@ What the port does to save memory:
   Dolphin doesn't use stays free for emulated RAM.
 * **No virtual Wii SD card by default.** Dolphin would otherwise create a 128 MB image on the SD
   card.
+* **No threads for texture packs (−1 MB).** Dolphin starts four of them with every game, each with a stack
+  of its own.
 * **Software renderer textures made on first use (−29 MB).** VideoCommon creates textures for a
   GPU's EFB (seven 1.3 MB textures), a 10 MB EFB encoding texture and a 10 MB staging texture for
   each EFB copy. The software renderer keeps its own EFB and never touches most of them, so on
@@ -298,18 +299,16 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Cache instructions:** `dcbst` and `dcbi` cost nothing, and `dcbf` only looks up whether there
     is compiled code at that address. Games flush all data that they give to the graphics chip, with
     a short loop over its lines. The JIT knows this loop, and does it in one go.
-  * **`JIT (compat.)`** (`JITCompatible = True` under `[Core]`): busy code isn't compiled again along
+  * **`JIT, compatible`** (`JITCompatible = True` under `[Core]`): busy code isn't compiled again along
     its usual path, loops and short skips aren't treated in a special way, sums aren't put off, each
     block checks its pointers before it uses them, all registers are stored at calls and returns, and
     nothing runs in the interpreter first.
   * If the JIT can't start, for example because the code memory can't be made executable,
-    Dolphin3DS falls back to the cached interpreter and the panel says `CPU: cached`. Press **Y**
-    in the game list to switch cores.
+    Dolphin3DS falls back to the cached interpreter, and says so in `dolphin.log`.
 * **Cached interpreter** (`CPUCore = 5`): decodes each block of PowerPC code once and replays it,
   about twice as fast as the plain interpreter, and it skips the game's idle loops (waiting for the
   next frame costs nothing). Its code cache is 8 MB on the 3DS, and its block map was cut from
-  16 MB to 0.5 MB. If memory runs short it falls back to the plain interpreter, and the bottom
-  screen says `CPU: interpreter`.
+  16 MB to 0.5 MB. If memory runs short it falls back to the plain interpreter.
 * **Fast disc speed** (`FastDiscSpeed = True`): disc reads finish at once.
 * **Game ahead of video** (`GameAheadOfVideo = True` under `[Core]`): most games wait at the end of
   each frame until the graphics chip is done with it. With that, the 3DS's two cores mostly take
@@ -366,13 +365,13 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
 * **Dual core for every game** (`AlwaysDualCore = True` under `[Core]`): Dolphin turns dual core off
   for about 100 games it knows to be unstable with it, Sonic Adventure 2 Battle among them. On the
   3DS that would put all the work on one core, so they use both here. Your own `CPUThread` in
-  `Config/GameSettings` always counts. **L** in the game list changes it:
-  * `always (fastest)`: every game uses both cores, and runs ahead of the video (see above).
-  * `always, in step`: every game uses both cores, but waits at the end of each frame until it's drawn,
+  `Config/GameSettings` always counts. `Two cores` in the settings changes it:
+  * `Always`: every game uses both cores, and runs ahead of the video (see above).
+  * `Always, in step`: every game uses both cores, but waits at the end of each frame until it's drawn,
     like on a GameCube or Wii.
-  * `if the game is stable`: like that, but only for the games that Dolphin knows to be stable with two
-    cores. The others run on one.
-* **Fastest Dolphin settings** (applied once, marker `Config/Dolphin3DS.speed-v2`): dual core,
+  * `If stable`: like that, but only for the games that Dolphin knows to be stable with two cores. The
+    others run on one.
+* **Fastest Dolphin settings** (written at the first start, and by `Default settings`): dual core,
   no GPU sync, idle skipping, fast disc speed, DSP HLE, branch following, no MMU, FPRF, accurate
   NaNs, FP exceptions, CPU cache or cheats, no time-drift correction, no Wii SD card; fast depth,
   no fog, no bounding box, deferred EFB cache invalidation, skip duplicate frames, fast texture
@@ -428,14 +427,14 @@ with objects of their own.
 
 ## The 3DS GPU renderer
 
-On by default. `R` in the game list cycles through the renderers (saved as `SWUseGPU` and
-`SWGpuVertices` in `GFX.ini`); the panel shows which one runs:
+On by default. `Graphics` in the settings has the choice (saved as `SWUseGPU` and `SWGpuVertices` in
+`GFX.ini`):
 
-* **`GPU`:** the 3DS GPU (PICA200, through citro3d) does the per-vertex and the per-pixel work.
-* **`compat`:** Dolphin's software renderer transforms, lights and clips every vertex on the CPU, and
+* **`3DS GPU`:** the 3DS GPU (PICA200, through citro3d) does the per-vertex and the per-pixel work.
+* **`3DS GPU, compatible`:** Dolphin's software renderer transforms, lights and clips every vertex on the CPU, and
   the 3DS GPU only does the per-pixel work. Much slower in 3D scenes. Try it if models are missing or
   in the wrong place.
-* **`SW`:** Dolphin's software renderer, all on the CPU. Slowest, closest to Dolphin on a PC.
+* **`Software`:** Dolphin's software renderer, all on the CPU. Slowest, closest to Dolphin on a PC.
 
 How it draws:
 
@@ -456,7 +455,7 @@ How it draws:
   differs is sent to the GPU.
 * **Self test:** before the first game, the GPU draws a few test shapes and the result is read back.
   There are two tests. The first is for positions, colours and textures: if those come out wrong,
-  `compat` is used instead. The second is for lights: if only that one fails, the CPU does the
+  `3DS GPU, compatible` is used instead. The second is for lights: if only that one fails, the CPU does the
   lighting. `dolphin.log` says so in both cases. If the console hangs in a test, the next start skips
   it and draws without what it was for, until you choose `3DS GPU` again.
 * **Numbers that the GPU can't handle:** games sometimes have matrices or vertices with something in

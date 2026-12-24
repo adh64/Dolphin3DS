@@ -1,9 +1,12 @@
 // Copyright 2026 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// PC test: what libctru's headers need from newlib.
+// What libctru's headers need from the header of this name in devkitPro's C library.
+
 #pragma once
+
 #include <stdint.h>
+
 typedef int32_t _LOCK_T;
 typedef struct
 {

@@ -1,0 +1,503 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Goes through Dolphin3DS's own screens like a user would, with made-up games.
+//
+//   app FOLDER             makes this folder, which stands for the SD card
+//   app FOLDER PICTURES    also saves what's on the screens as .bmp files
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <set>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+#include "Common/Config/Config.h"
+#include "Core/Config/GraphicsSettings.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/PowerPC/DrawCode/Skipper.h"
+#include "Dolphin3DS/Messages.h"
+#include "Dolphin3DS/Settings.h"
+#include "app/console.h"
+#include "app/discs.h"
+#include "app/dolphin.h"
+
+// Main3DS.cpp's main()
+int RunApp();
+
+namespace
+{
+namespace fs = std::filesystem;
+namespace Settings = Dolphin3DS::Settings;
+using namespace Console;
+
+const std::string ROOT = "sdmc:/3ds/Dolphin/";
+
+void Check(bool is_right, const std::string& what)
+{
+  if (!is_right)
+    Fail(what);
+}
+
+// Everything in a folder. The names of folders end with a slash.
+std::set<std::string> List(const std::string& folder)
+{
+  std::set<std::string> result;
+  if (!fs::exists(folder))
+    return result;
+  for (const fs::directory_entry& entry : fs::recursive_directory_iterator(folder))
+    result.insert(fs::relative(entry.path(), folder).string() + (entry.is_directory() ? "/" : ""));
+  return result;
+}
+
+std::string Read(const std::string& path)
+{
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file), {}};
+}
+
+void Write(const std::string& path, std::string_view text)
+{
+  fs::create_directories(fs::path(path).parent_path());
+  std::ofstream(path, std::ios::binary) << text;
+}
+
+// Starts the app in a process of its own, as it can only run once in one. The script goes through
+// it, and has to end it.
+void Run(const std::string& name, const std::function<void()>& script, int expected_exit_code = 0)
+{
+  std::printf("%s\n", name.c_str());
+  std::fflush(stdout);
+  const pid_t child = fork();
+  if (child == 0)
+  {
+    alarm(30);
+    SetMemory(178);
+    Start(script);
+    const int exit_code = RunApp();
+    std::fflush(stdout);
+    std::_Exit(exit_code);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  if (WIFSIGNALED(status))
+    Fail("The app was stopped by signal " + std::to_string(WTERMSIG(status)));
+  else if (WEXITSTATUS(status) != expected_exit_code)
+    Fail("The app's exit code is " + std::to_string(WEXITSTATUS(status)));
+}
+
+const Discs::Info SONIC{.game_id = "GSNE8P",
+                        .internal_name = "SONIC ADVENTURE 2 BATTLE",
+                        .title = "SONIC ADVENTURE 2 BATTLE",
+                        .maker = "SONICTEAM/SEGA",
+                        .hue = 2};
+const Discs::Info GALAXY{.game_id = "SB4E01",
+                         .internal_name = "SUPER MARIO GALAXY MORE",
+                         .title = "Super Mario Galaxy 2",
+                         .maker = "",
+                         .hue = 4};
+
+void MakeGames()
+{
+  const std::string games = ROOT + "Games/";
+  Discs::MakeGameCubeDisc(games + "sonic.iso", SONIC);
+  Discs::MakeWiiDisc(games + "Wii/galaxy.iso", GALAXY);
+  Discs::MakeWiiBanner(ROOT + "Saves/Wii/title/00010000/53423445/data/banner.bin", GALAXY);
+  // One that Dolphin's list of names doesn't have, with a name that's too long for the screen.
+  Discs::MakeGameCubeDisc(games + "stops.gcm",
+                          {.game_id = "ZZZE99",
+                           .internal_name = "made up",
+                           .title = "A game with a name that is so long that it needs two lines",
+                           .maker = "Nobody",
+                           .hue = 0});
+  Write(games + "no start.dol", "");
+  Write(games + "freezes.elf", "");
+  Write(games + "out of memory.dol", "");
+  Write(games + "zz broken.iso", std::string(5000, 'x'));
+  Write(games + "readme.txt", "This isn't a game");
+  Write(ROOT + "Config/TimePlayed.ini", "[TimePlayed]\nGSNE8P = 8100000\n");
+}
+
+// Their order in the list of games, which is sorted by title.
+enum Game
+{
+  STOPS,
+  FREEZES,
+  NO_START,
+  OUT_OF_MEMORY,
+  SONIC_ADVENTURE,
+  MARIO_GALAXY,
+  BROKEN,
+};
+
+void StartGame(int from, int to)
+{
+  for (; from < to; ++from)
+    Press(KEY_DOWN);
+  Press(KEY_A);
+}
+
+void StopGame()
+{
+  Hold(KEY_SELECT, 60);
+  Wait(5);
+  Check(!Emulator::IsRunning(), "Holding SELECT has to stop the game");
+}
+
+void CheckHomeMenu()
+{
+  const std::vector<u32> top = GetPixels(GFX_TOP);
+  const std::vector<u32> bottom = GetPixels(GFX_BOTTOM);
+  GoHome();
+  Check(top == GetPixels(GFX_TOP) && bottom == GetPixels(GFX_BOTTOM),
+        "The same pictures have to be on the screens after the HOME Menu");
+}
+
+void TestFirstStart()
+{
+  Run("The first start", [] {
+    Wait(2);
+    Check(List(ROOT) == std::set<std::string>{"Cache/", "Cache/Logs/", "Cache/Logs/dolphin.log",
+                                              "Config/", "Config/Dolphin.ini",
+                                              "Config/GCPadNew.ini", "Config/GFX.ini",
+                                              "Config/WiimoteNew.ini", "Games/", "Saves/"},
+          "What's on the SD card after the first start");
+    SavePicture("no-games");
+    CheckHomeMenu();
+
+    // No game to start.
+    Press(KEY_A);
+    Press(KEY_DOWN);
+    MakeGames();
+    Press(KEY_Y);
+    SavePicture("games-top");
+    Press(KEY_START);
+  });
+  const std::string ini = Read(ROOT + "Config/Dolphin.ini");
+  Check(ini.contains("CPUThread = True") && ini.contains("DefaultsVersion = 1"),
+        "The first start has to write the defaults into Dolphin.ini");
+  Check(Read(ROOT + "Config/GCPadNew.ini").contains("Buttons/A = A\n") &&
+            Read(ROOT + "Config/WiimoteNew.ini").contains("Nunchuk/Buttons/C = R\n"),
+        "The first start has to write the controls");
+  Check(fs::exists(ROOT + "Cache/GameList.bin"), "The list of games has to be kept");
+}
+
+void TestGameList()
+{
+  Run("The list of games", [] {
+    Wait(2);
+    for (int i = 0; i < 4; ++i)
+      Press(KEY_DOWN);
+    SavePicture("games-sonic");
+    Press(KEY_DOWN);
+    SavePicture("games-galaxy");
+    // To the end, and around to the start.
+    Press(KEY_DOWN);
+    SavePicture("games-end");
+    Press(KEY_DOWN);
+    Press(KEY_UP);
+    Press(KEY_A);
+    SavePicture("unreadable");
+    Check(!Emulator::IsRunning() && Emulator::GetNumStarts() == 0, "The broken file can't start");
+    Press(KEY_B);
+    // By touch: the third row in view, once to select it, once more to start it.
+    Press(KEY_L);
+    Press(KEY_L);
+    Touch(150, 110);
+    SavePicture("games-touched");
+    Check(Emulator::GetNumStarts() == 0, "The first touch only selects a game");
+    Touch(150, 110);
+    SavePicture("no-start");
+    Check(Emulator::GetNumStarts() == 1 && Emulator::GetGame().ends_with("no start.dol"),
+          "The second touch has to start it");
+    Press(KEY_B);
+    // The file is gone by now.
+    fs::rename(ROOT + "Games/freezes.elf", "freezes.elf");
+    Press(KEY_UP);
+    Press(KEY_A);
+    SavePicture("gone");
+    Check(Emulator::GetNumStarts() == 1, "A file that's gone can't start");
+    Press(KEY_B);
+    fs::rename("freezes.elf", ROOT + "Games/freezes.elf");
+    Press(KEY_START);
+  });
+}
+
+void TestSettings()
+{
+  Run("The settings", [] {
+    Wait(2);
+    Press(KEY_X);
+    SavePicture("settings");
+    // Once around, and one further.
+    for (int i = 0; i < 5; ++i)
+      Press(KEY_RIGHT);
+    Check(Settings::GetGameCode() == Settings::GameCode::CompatibleJit, "Game code by button");
+    Press(KEY_DOWN);
+    Press(KEY_LEFT);
+    Check(Settings::GetGraphics() == Settings::Graphics::Software, "Graphics by button");
+    Press(KEY_DOWN);
+    Press(KEY_A);
+    Check(Settings::GetTwoCores() == Settings::TwoCores::InStep, "Two cores by button");
+    SavePicture("settings-changed");
+    Press(KEY_DOWN);
+    Press(KEY_A);
+    Check(Settings::ShowsDetails(), "Details by button");
+    Check(!Read(ROOT + "Config/Dolphin.ini").contains("ShowDetails = True"),
+          "The settings are only saved at the end");
+    Press(KEY_B);
+    Check(Read(ROOT + "Config/Dolphin.ini").contains("ShowDetails = True"),
+          "The settings have to be saved");
+    Press(KEY_START);
+  });
+  Run("The settings after another start", [] {
+    Wait(2);
+    Check(Settings::GetGameCode() == Settings::GameCode::CompatibleJit &&
+              Settings::GetGraphics() == Settings::Graphics::Software &&
+              Settings::GetTwoCores() == Settings::TwoCores::InStep && Settings::ShowsDetails(),
+          "The settings have to be the same again");
+    Press(KEY_X);
+    Press(KEY_UP);
+    SavePicture("about");
+    Press(KEY_A);
+    Press(KEY_UP);
+    Press(KEY_A);
+    SavePicture("defaults");
+    CheckHomeMenu();
+    Press(KEY_B);
+    Check(Settings::ShowsDetails(), "B has to leave the settings as they are");
+    Press(KEY_A);
+    Press(KEY_A);
+    Check(Settings::GetGameCode() == Settings::GameCode::Jit &&
+              Settings::GetGraphics() == Settings::Graphics::Gpu &&
+              Settings::GetTwoCores() == Settings::TwoCores::Always && !Settings::ShowsDetails(),
+          "The settings have to be the defaults again");
+    Press(KEY_B);
+    Close();
+  });
+}
+
+void TestPlaying()
+{
+  Run("Playing", [] {
+    using DrawCode::Skipper;
+    using DrawCode::State;
+    Wait(2);
+    StartGame(0, SONIC_ADVENTURE);
+    Check(Emulator::IsRunning() && Emulator::GetGame().ends_with("sonic.iso"),
+          "A has to start the selected game");
+    SavePicture("playing-start");
+    Wait(400);
+    SavePicture("playing");
+    Press(KEY_SELECT);
+    Wait(60);
+    Check(Skipper::GetState() == State::Recording, "SELECT has to switch Boost on");
+    SavePicture("playing-learning");
+    Wait(300);
+    Check(Skipper::GetState() == State::On, "Boost has to be on");
+    SavePicture("playing-boost");
+    Press(KEY_SELECT);
+    Wait(60);
+    Check(Skipper::GetState() == State::Off, "SELECT has to switch Boost off");
+    // Other buttons are for the game.
+    Hold(KEY_START | KEY_A | KEY_B | KEY_X, 100);
+    Check(Emulator::IsRunning(), "Only SELECT may stop the game");
+    const std::vector<u32> top = GetPixels(GFX_TOP);
+    GoHome();
+    Check(top == GetPixels(GFX_TOP), "The top screen has to be the game's again");
+    Wait(70);
+    SavePicture("playing-after-home");
+    StopGame();
+    SavePicture("after-playing");
+    Press(KEY_A);
+    Check(Emulator::GetNumStarts() == 2 && Emulator::GetGame().ends_with("sonic.iso"),
+          "The game that ran last has to be selected again");
+    StopGame();
+
+    StartGame(SONIC_ADVENTURE, MARIO_GALAXY);
+    Wait(1500);
+    SavePicture("playing-wii");
+    // Closed in the HOME Menu while the game is running.
+    Close();
+  });
+  Run("Playing with details", [] {
+    Wait(2);
+    Press(KEY_X);
+    for (int i = 0; i < 3; ++i)
+      Press(KEY_DOWN);
+    Press(KEY_A);
+    Press(KEY_X);
+    StartGame(0, SONIC_ADVENTURE);
+    Wait(1500);
+    SavePicture("playing-details");
+    StopGame();
+    Press(KEY_X);
+    for (int i = 0; i < 3; ++i)
+      Press(KEY_DOWN);
+    Press(KEY_A);
+    Press(KEY_B);
+    Press(KEY_START);
+  });
+}
+
+void TestProblems()
+{
+  Run("A game that stops by itself", [] {
+    Wait(2);
+    StartGame(0, STOPS);
+    Wait(300);
+    SavePicture("stopped");
+    Press(KEY_B);
+    SavePicture("after-stopped");
+    Press(KEY_START);
+  });
+  Run("A game that freezes", [] {
+    Wait(2);
+    StartGame(0, FREEZES);
+    Wait(1500);
+    SavePicture("frozen");
+    StopGame();
+    Press(KEY_START);
+  });
+  Run(
+      "No more memory",
+      [] {
+        Wait(2);
+        StartGame(0, OUT_OF_MEMORY);
+        Wait(200);
+        SavePicture("out-of-memory");
+        Hold(KEY_START, 5);
+      },
+      EXIT_FAILURE);
+}
+
+// The SD card as builds from before the new screens have left it.
+void TestOldSdCard()
+{
+  fs::remove_all("sdmc:");
+  const std::set<std::string> files{
+      "Cache/Boost/GSNE8P.bin",
+      "Cache/GameList.txt",
+      "Cache/JIT/GSNE8P.bin",
+      "Cache/Logs/dolphin.log",
+      "Config/Dolphin.ini",
+      "Config/Dolphin3DS.defaults-v2",
+      "Config/Dolphin3DS.input-v3",
+      "Config/Dolphin3DS.jit-v1",
+      "Config/Dolphin3DS.speed-v1",
+      "Config/Dolphin3DS.speed-v2",
+      "Config/GCPadNew.ini",
+      "Games/sonic.iso",
+      "Load/Textures/GSNE8P/tex1.png",
+      "Saves/GC/MemoryCardA.USA.raw",
+      "Saves/Wii/shared2/sys/SYSCONF",
+  };
+  for (const std::string& file : files)
+    Write(ROOT + file, "Something");
+  Write(ROOT + "Config/Dolphin.ini", "[Core]\nCPUThread = True\nFastDiscSpeed = False\n"
+                                     "JITCallingConvention = False\n[Unknown]\nKey = Value\n");
+  Write(ROOT + "Config/GCPadNew.ini", "[GCPad1]\nDevice = CTR/0/Nintendo 3DS\nButtons/A = B\n");
+  const std::vector<std::string> unused_folders{
+      "Cache/Backup",       "Cache/Dump/Audio",    "Cache/Dump/Textures", "Cache/GameCovers",
+      "Cache/Maps",         "Cache/Pipes",         "Cache/Redump",        "Cache/SavedAssembly",
+      "Cache/ScreenShots",  "Cache/Shaders",       "Cache/Styles",        "Cache/Themes",
+      "Config/GraphicMods", "Config/GameSettings", "GBA/Saves",           "Load/DynamicInput",
+      "Load/GraphicMods",   "Load/Riivolution",    "Load/WiiSDSync",      "ResourcePacks",
+      "Saves/States",       "Saves/Triforce",      "Saves/WFS",
+  };
+  for (const std::string& folder : unused_folders)
+    fs::create_directories(ROOT + folder);
+  // The Wii's memory has folders that are meant to be empty.
+  fs::create_directories(ROOT + "Saves/Wii/tmp");
+  Discs::MakeGameCubeDisc(ROOT + "Games/sonic.iso", SONIC);
+
+  Run("An SD card of an earlier build", [] {
+    Wait(2);
+    Check(Settings::GetGameCode() == Settings::GameCode::CompatibleJit &&
+              !Config::Get(Config::MAIN_FAST_DISC_SPEED),
+          "The settings of the earlier build have to stay");
+    Press(KEY_START);
+  });
+  const std::set<std::string> left = List(ROOT);
+  for (const std::string& file : files)
+  {
+    const bool should_be_there =
+        !file.starts_with("Config/Dolphin3DS.") && file != "Cache/GameList.txt";
+    Check(left.contains(file) == should_be_there,
+          file + (should_be_there ? " is gone" : " is still there"));
+  }
+  for (const std::string& folder : unused_folders)
+    Check(!left.contains(folder + "/"), folder + " is still there");
+  Check(left.contains("Saves/Wii/tmp/"), "An empty folder of the Wii's memory is gone");
+  Check(Read(ROOT + "Config/GCPadNew.ini").contains("Buttons/A = B"),
+        "The controls of the earlier build have to stay");
+  Check(Read(ROOT + "Config/Dolphin.ini").contains("Key = Value"),
+        "Settings that Dolphin3DS doesn't know have to stay");
+}
+
+// The SD card as the very first builds have left it.
+void TestVeryOldSdCard()
+{
+  fs::remove_all("sdmc:");
+  Write(ROOT + "Dolphin3DS.3dsx", "Something");
+  Write(ROOT + "Sys/.dolphin3ds-version", "1");
+  Write(ROOT + "Sys/GameSettings/GSN.ini", "Something");
+  Write(ROOT + "User/Config/GCPadNew.ini",
+        "[GCPad1]\nDevice = CTR/0/Nintendo 3DS\nButtons/A = Y\n");
+  Write(ROOT + "User/GC/MemoryCardA.USA.raw", "Something");
+  Write(ROOT + "User/Wii/title/00010000/53423445/data/save.bin", "Something");
+  fs::create_directories(ROOT + "User/Dump/Audio");
+  Run("An SD card of a very early build", [] {
+    Wait(2);
+    SavePicture("very-old-card");
+    Press(KEY_START);
+  });
+  const std::set<std::string> left = List(ROOT);
+  Check(left.contains("Saves/GC/MemoryCardA.USA.raw") &&
+            left.contains("Saves/Wii/title/00010000/53423445/data/save.bin"),
+        "The saves have to move to Saves");
+  for (const char* const name : {"Dolphin3DS.3dsx", "Sys/", "User/"})
+    Check(!left.contains(name), std::string(name) + " is still there");
+}
+}  // namespace
+
+int main(int argc, char** argv)
+{
+  if (argc < 2)
+  {
+    std::printf("Usage: app FOLDER [PICTURES]\n");
+    return 1;
+  }
+  if (argc >= 3)
+  {
+    fs::create_directories(argv[2]);
+    SetPictureFolder(fs::absolute(argv[2]).string());
+  }
+  // "sdmc:" and "romfs:" are folders here.
+  if (fs::exists(argv[1]) && !fs::is_symlink(fs::path(argv[1]) / "romfs:"))
+  {
+    std::printf("%s is something else already\n", argv[1]);
+    return 1;
+  }
+  fs::remove_all(argv[1]);
+  fs::create_directories(argv[1]);
+  fs::current_path(argv[1]);
+  fs::create_directory_symlink(ROMFS_DIRECTORY, "romfs:");
+
+  TestFirstStart();
+  TestGameList();
+  TestSettings();
+  TestPlaying();
+  TestProblems();
+  TestOldSdCard();
+  TestVeryOldSdCard();
+  std::printf("%d failures\n", GetNumFailures());
+  return GetNumFailures() == 0 ? 0 : 1;
+}

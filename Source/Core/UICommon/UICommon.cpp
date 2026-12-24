@@ -67,7 +67,8 @@ static void CreateDumpPath(std::string path)
   if (!path.empty())
     File::SetUserPath(D_DUMP_IDX, std::move(path));
 #ifndef __3DS__
-  // Dolphin3DS dumps nothing by default, so it doesn't fill the SD card with empty folders.
+  // Dolphin3DS doesn't fill the SD card with empty folders. This and the folders further below are
+  // for things that it can't do.
   File::CreateFullPath(File::GetUserPath(D_DUMPAUDIO_IDX));
   File::CreateFullPath(File::GetUserPath(D_DUMPDSP_IDX));
   File::CreateFullPath(File::GetUserPath(D_DUMPSSL_IDX));
@@ -84,10 +85,12 @@ static void CreateLoadPath(std::string path)
 {
   if (!path.empty())
     File::SetUserPath(D_LOAD_IDX, std::move(path));
+#ifndef __3DS__
   File::CreateFullPath(File::GetUserPath(D_HIRESTEXTURES_IDX));
   File::CreateFullPath(File::GetUserPath(D_RIIVOLUTION_IDX));
   File::CreateFullPath(File::GetUserPath(D_GRAPHICSMOD_IDX));
   File::CreateFullPath(File::GetUserPath(D_DYNAMICINPUT_IDX));
+#endif
 }
 
 static void CreateResourcePackPath(std::string path)
@@ -112,11 +115,15 @@ static void InitCustomPaths()
   File::SetUserPath(F_WIISDCARDIMAGE_IDX, Config::Get(Config::MAIN_WII_SD_CARD_IMAGE_PATH));
   File::SetUserPath(D_WIISDCARDSYNCFOLDER_IDX,
                     Config::Get(Config::MAIN_WII_SD_CARD_SYNC_FOLDER_PATH));
+#ifndef __3DS__
   File::CreateFullPath(File::GetUserPath(D_WIISDCARDSYNCFOLDER_IDX));
+#endif
 #ifdef HAS_LIBMGBA
   File::SetUserPath(F_GBABIOS_IDX, Config::Get(Config::MAIN_GBA_BIOS_PATH));
   File::SetUserPath(D_GBASAVES_IDX, Config::Get(Config::MAIN_GBA_SAVES_PATH));
+#ifndef __3DS__
   File::CreateFullPath(File::GetUserPath(D_GBASAVES_IDX));
+#endif
 #endif
 }
 

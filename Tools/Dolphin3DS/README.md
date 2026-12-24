@@ -1,7 +1,7 @@
 # Tests and tools for Dolphin3DS
 
 The programs in this folder check the new parts of Dolphin3DS on a PC: the JIT, the 3DS GPU renderer, the
-work on several cores, the sound. They need no 3DS, no 3DS emulator and no game. Most of them do the same
+work on several cores, the sound, and the app's own screens. They need no 3DS, no 3DS emulator and no game. Most of them do the same
 thing twice, once with Dolphin3DS' code and once with Dolphin's own, and compare the results.
 
 They can't replace a try on a real 3DS, see [What they can't show](#what-they-cant-show).
@@ -59,10 +59,11 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `mixer` | A made-up game with sound: mixing on another core has to give the same memory, mails and interrupts as mixing right away |
 | `output` | What goes to the 3DS's speakers. Made-up sounds of all sources come and go, at times too slowly. The mixer has to make the same of them as Dolphin's, but silent sources may not take any time |
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
+| `app` | The whole app with buttons, touch and made-up games: the first start, the list of games, the settings, playing, games that don't start, stop by themselves or freeze, and SD cards of earlier builds, whose settings and saves have to stay |
 | `buttons` | The 3DS build itself: each button arrives at the GameCube controller, the Wii Remote and the Nunchuk |
 
 The JIT's tests run in five ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
-compiled again along the usual path, as `compatible`, like the app's `JIT (compat.)`, and with `sessions`:
+compiled again along the usual path, as `compatible`, like the app's `JIT, compatible`, and with `sessions`:
 the programs run again with the compiled code that the JIT has kept in a file.
 
 ## When a test fails
@@ -80,6 +81,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |
 | `vertices` | The third argument is how many failures it shows |
 | `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |
+| `app FOLDER PICTURES` | Saves pictures of all screens in the folder `PICTURES`. `FOLDER` is the SD card. It gets deleted first |
 | `timing`, `fifo` | `CASE=n` with `OPS=1` (`timing`), `DUMP=n` with `OPS=1` (`fifo`) |
 
 One more test needs the log of a real game: `jit game SEED COUNT dolphin.log` calls each function that the
@@ -132,6 +134,8 @@ emulated Wii Remote reports for a random sequence of buttons, to compare two bui
 | `game-code.py LOG` | Disassembles the busiest pieces of the game's code that a `dolphin.log` lists |
 | `draw-code.py LOG` | Shows what Boost has seen in a game: which function called which one, which of them can be skipped, and why the others can't |
 | `code-checksum.py FILE...` | The checksum of the code in an ELF or CIA. The first line of `dolphin.log` has the same, so it says which build a log is from |
+| `ui/make-fonts.py` | Draws the letters, icons and logo of the app's screens into `ui-fonts.bin`. `--help` says what it needs |
+| `ui/make-images.py` | Makes the banner and the icon for the HOME Menu from the pictures in `docs/images` |
 | `assemble-shaders.sh` | Assembles the renderer's vertex shaders after a change of a `.v.pica` file. Needs `picasso` from devkitPro |
 
 ## What they can't show
@@ -158,5 +162,7 @@ Three differences are known and allowed for:
 | `gpu` | The model of the 3DS GPU and the tests with it |
 | `vertices`, `copies`, `commands`, `ahead`, `frameskip` | Video |
 | `mixer`, `output`, `voices` | Sound |
+| `app` | The app's own screens, with stand-ins for libctru and for the parts of Dolphin that run a game |
 | `timing`, `fifo`, `original.patch` | Tests against the code from before the port. The patch makes that compile in here |
 | `elf` | Runs functions of the finished 3DS build, one ARM instruction at a time |
+| `libraries` | Stand-ins for the few things that the tests need from other libraries |

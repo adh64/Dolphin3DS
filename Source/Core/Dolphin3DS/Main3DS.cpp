@@ -3,17 +3,15 @@
 
 // Dolphin3DS: Dolphin for the New Nintendo 3DS (homebrew, devkitARM/libctru).
 //
-// Top screen: status text, then the emulated picture. Bottom screen: game list and controls.
+// This has the way from the start to the game list, and what happens while a game runs. The screens
+// are in Menu.h, GameScreen.h, and UI/.
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
 #include <iterator>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -51,17 +49,22 @@
 #include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/FrameSkip.h"
 
-#include "Dolphin3DS/BottomScreen.h"
 #include "Dolphin3DS/CpuBenchmark.h"
+#include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Fatal.h"
 #include "Dolphin3DS/Frontend.h"
 #include "Dolphin3DS/GameList.h"
+#include "Dolphin3DS/GameScreen.h"
 #include "Dolphin3DS/MemoryMode.h"
+#include "Dolphin3DS/Menu.h"
+#include "Dolphin3DS/Messages.h"
 #include "Dolphin3DS/Present.h"
 #include "Dolphin3DS/Settings.h"
 #include "Dolphin3DS/Storage.h"
 #include "Dolphin3DS/ThreadHooks.h"
 #include "Dolphin3DS/TraceReport.h"
+#include "Dolphin3DS/UI/Screens.h"
+#include "Dolphin3DS/UI/Theme.h"
 
 // The heap and linear heap sizes are managed by HeapCTR.cpp.
 
@@ -79,17 +82,9 @@ namespace CpuProfile = Common::CTR::CpuProfile;
 
 namespace
 {
-PrintConsole s_top_console;
-PrintConsole s_bottom_console;
-
 std::atomic<bool> s_stop_requested{false};
-std::atomic<bool> s_menu_open{false};
-std::mutex s_status_lock;
-std::string s_status_line;
 
-constexpr const char* VERSION_STRING = "Dolphin3DS (Dolphin port for New 3DS)";
-
-// A checksum of the program's code, which tells in dolphin.log which build wrote it.
+// A checksum of the program's code, which tells which build this is.
 u32 GetCodeChecksum()
 {
   MemInfo code;
@@ -99,58 +94,37 @@ u32 GetCodeChecksum()
   return Common::ComputeCRC32(reinterpret_cast<const u8*>(uintptr_t{code.base_addr}), code.size);
 }
 
-u32 WaitForKeys(u32 mask)
-{
-  while (aptMainLoop())
-  {
-    hidScanInput();
-    const u32 down = hidKeysDown();
-    if (down & mask)
-      return down;
-    gfxFlushBuffers();
-    gfxSwapBuffers();
-    gspWaitForVBlank();
-  }
-  return 0;
-}
-
-// Returns true if the user chose to exit.
+// Returns false if the user wants to leave because there isn't enough memory.
 bool CheckMemoryMode(const Dolphin3DS::MemoryMode::MemoryInfo& memory)
 {
+  using Dolphin3DS::UI::ButtonName;
   if (Dolphin3DS::MemoryMode::HasExtendedMemory(memory))
-    return false;
+    return true;
 
-  consoleSelect(&s_top_console);
-  std::printf(
-      "\n\x1b[33mDolphin3DS needs a New 3DS.\x1b[0m\nIts CIA asks for the 178 MB mode, but\n"
-      "this console gave it %lu MiB.\n\n B: continue anyway (will likely fail)\n"
-      " START: exit\n",
-      static_cast<unsigned long>(memory.app_region_size >> 20));
-  return !(WaitForKeys(KEY_B | KEY_START) & KEY_B);
-}
-
-void PrintStatus(const char* fmt, const std::string& arg = {})
-{
-  consoleSelect(&s_bottom_console);
-  std::printf(fmt, arg.c_str());
+  const std::string text =
+      fmt::format("Games need far more memory than the {} MB that this console has for them. "
+                  "Dolphin3DS won't get far.",
+                  memory.app_region_size >> 20);
+  constexpr std::array BUTTONS{ButtonName{"START", "Exit"}, ButtonName{"B", "Try anyway"}};
+  constexpr std::array<u32, 2> KEYS{KEY_START, KEY_B};
+  return Dolphin3DS::Menu::Ask({.icon = Dolphin3DS::UI::Icon::Warning,
+                                .color = Dolphin3DS::UI::Theme::WARNING,
+                                .title = "This needs a New 3DS",
+                                .text = text,
+                                .details = {},
+                                .buttons = BUTTONS},
+                               KEYS) == size_t{1};
 }
 
 // Mounts the RomFS that carries Dolphin's Sys files, then tidies an SD card set up by an earlier
 // build (unpacked Sys/, data in User/).
 void PrepareStorage()
 {
-  Dolphin3DS::Storage::MountBundledFiles();
-
-  bool printed = false;
-  Dolphin3DS::Storage::MigrateOldLayout([&printed](const std::string& line) {
-    consoleSelect(&s_bottom_console);
-    std::printf("%s\n", line.c_str());
-    gfxFlushBuffers();
-    gfxSwapBuffers();
-    printed = true;
-  });
-  if (printed)
-    std::printf("\n");
+  namespace Storage = Dolphin3DS::Storage;
+  Storage::MountBundledFiles();
+  Storage::MigrateOldLayout(
+      [](const std::string& text) { Dolphin3DS::Menu::ShowBusy("Tidying up the SD card", text); });
+  Storage::RemoveUnusedFolders();
 }
 
 // Follows a button press from the 3DS to the game in dolphin.log: every change of the link and the
@@ -192,9 +166,9 @@ void LogInput(bool is_wii, double seconds, std::array<u32, 3>* last_counts)
   }
 }
 
-// The panel's last six lines: where the time goes, and how much there is to do. The same goes into
-// dolphin.log from time to time.
-class LoadPanel
+// Where the time goes, and how much there is to do: for the bottom screen, and from time to time
+// for dolphin.log.
+class LoadReport
 {
 public:
   // How far the game has got, by this console's clock.
@@ -205,42 +179,54 @@ public:
     u32 frames;           // drawn
   };
 
-  explicit LoadPanel(const Progress& progress)
+  explicit LoadReport(const Progress& progress)
       : m_last(Read(progress)), m_last_logged(m_last), m_last_speed(progress)
   {
   }
 
-  // Call once per panel update.
-  void Update(const Progress& progress)
+  // About the time since the last call, for UI::DrawGameDetails(). Has to be called every second,
+  // or so.
+  std::vector<std::string> Update(const Progress& progress)
   {
-    namespace Screen = Dolphin3DS::BottomScreen;
+    using CpuProfile::Activity;
+    using CpuProfile::Event;
     using FrameSkip::Phase;
     const Interval interval{m_last, Read(progress)};
+    const auto video = [&](Phase phase) { return interval.VideoShare(phase); };
+    const auto cpu = [&](Activity activity) { return interval.CpuShare(activity); };
 
-    char line[64];
-    std::snprintf(line, sizeof(line), "Cmd %.0f St %.0f Vtx %.0f Tex %.0f Copy %.0f GPU %.0f %%",
-                  interval.VideoShare(Phase::Commands), interval.VideoShare(Phase::State),
-                  interval.VideoShare(Phase::Vertices), interval.VideoShare(Phase::Textures),
-                  interval.VideoShare(Phase::Copies), interval.VideoShare(Phase::GpuWait));
-    Screen::SetPanelLine(4, line, "\x1b[90m");
-    std::snprintf(line, sizeof(line), "Video %.0f%% Drawn %.0f%% Waits %.0f%% JIT %.0f%%",
-                  interval.Share(&Counters::video_us), interval.DrawnShare(),
-                  interval.Share(&Counters::cpu_wait_us), interval.Share(&Counters::jit_us));
-    Screen::SetPanelLine(5, line, "\x1b[90m");
-
-    ShowCpuTime(interval);
-    ShowCpuEvents();
-
-    std::snprintf(line, sizeof(line), "Frame %.0f draws>%.0f %.1fk tris %.0f tex",
-                  interval.PerFrame(&Counters::draws), interval.PerFrame(&Counters::batches),
-                  interval.PerFrame(&Counters::vertices) / 3000.0,
-                  interval.PerFrame(&Counters::textures));
-    Screen::SetPanelLine(8, line, "\x1b[90m");
-    std::snprintf(line, sizeof(line), "%.0fk cmds/s %.0f waits/s",
-                  interval.PerSecond(&Counters::commands) / 1000.0, interval.WaitsPerSecond());
-    Screen::SetPanelLine(9, line, "\x1b[90m");
+    std::vector<std::string> lines{
+        fmt::format("Video {:.0f}%, drawn {:.0f}%, waits {:.0f}%, JIT {:.0f}%",
+                    interval.Share(&Counters::video_us), interval.DrawnShare(),
+                    interval.Share(&Counters::cpu_wait_us), interval.Share(&Counters::jit_us)),
+        fmt::format("Game {:.0f}%, events {:.0f}%, sound {:.0f}%, interpreter {:.0f}%",
+                    cpu(Activity::Game),
+                    cpu(Activity::Events) + cpu(Activity::Memory) + cpu(Activity::Fifo),
+                    cpu(Activity::Audio), cpu(Activity::Interpreter)),
+        fmt::format("Commands {:.0f}%, state {:.0f}%, vertices {:.0f}%", video(Phase::Commands),
+                    video(Phase::State), video(Phase::Vertices)),
+        fmt::format("Textures {:.0f}%, copies {:.0f}%, 3DS GPU {:.0f}%", video(Phase::Textures),
+                    video(Phase::Copies), video(Phase::GpuWait)),
+        fmt::format("{:.0f} draws in {:.0f}, {:.1f}k triangles, {:.0f} textures",
+                    interval.PerFrame(&Counters::draws), interval.PerFrame(&Counters::batches),
+                    interval.PerFrame(&Counters::vertices) / 3000.0,
+                    interval.PerFrame(&Counters::textures)),
+        fmt::format("{:.0f}k commands/s, {:.0f} waits/s",
+                    interval.PerSecond(&Counters::commands) / 1000.0, interval.WaitsPerSecond()),
+    };
+    // What slows the emulated CPU's core down: how many instructions it gets done in 1000 cycles,
+    // and how many of these it waits for instructions and for data.
+    const auto rates = CpuProfile::GetEventRates(CpuProfile::Core::EmulatedCpu);
+    if (rates[size_t(Event::Instructions)] >= 0)
+    {
+      const auto rate = [&rates](Event event) { return double(rates[size_t(event)]) * 1000.0; };
+      lines.push_back(fmt::format("Of 1000 cycles: {:.0f} done, {:.0f} code, {:.0f} data",
+                                  rate(Event::Instructions), rate(Event::WaitingForInstructions),
+                                  rate(Event::WaitingForData)));
+    }
     m_last = interval.now;
     AddSpeed(progress);
+    return lines;
   }
 
   // Writes the averages since the last time into dolphin.log.
@@ -448,35 +434,6 @@ private:
     const Counters now;
   };
 
-  // What the emulated CPU's thread did, apart from waiting for video and compiling.
-  static void ShowCpuTime(const Interval& interval)
-  {
-    using CpuProfile::Activity;
-    const auto share = [&](Activity activity) { return interval.CpuShare(activity); };
-    char line[64];
-    std::snprintf(line, sizeof(line), "Game %.0f HW %.0f Regs %.0f FIFO %.0f Snd %.0f Int %.0f %%",
-                  share(Activity::Game), share(Activity::Events), share(Activity::Memory),
-                  share(Activity::Fifo), share(Activity::Audio), share(Activity::Interpreter));
-    Dolphin3DS::BottomScreen::SetPanelLine(6, line, "\x1b[90m");
-  }
-
-  // What slows the emulated CPU's core down, for each 1000 of its cycles: how many instructions it
-  // got done, how many cycles it had to wait for instructions and for data, and cache misses.
-  static void ShowCpuEvents()
-  {
-    using CpuProfile::Event;
-    const auto rates = CpuProfile::GetEventRates(CpuProfile::Core::EmulatedCpu);
-    const auto rate = [&rates](Event event) { return double(rates[size_t(event)]) * 1000.0; };
-    if (rate(Event::Instructions) < 0.0)
-      return;
-    char line[64];
-    std::snprintf(line, sizeof(line), "Core: %.0f done %.0f code %.0f data I%.0f D%.0f",
-                  rate(Event::Instructions), rate(Event::WaitingForInstructions),
-                  rate(Event::WaitingForData), rate(Event::InstructionCacheMisses),
-                  rate(Event::DataReadMisses) + rate(Event::DataWriteMisses));
-    Dolphin3DS::BottomScreen::SetPanelLine(7, line, "\x1b[90m");
-  }
-
   Counters m_last;
   Counters m_last_logged;
   Progress m_last_speed;
@@ -523,31 +480,116 @@ bool IsJitRunning(Core::System& system)
 }
 
 // On the screen, Core/PowerPC/DrawCode is called "Boost".
-void ShowBoost(Core::System& system)
+Dolphin3DS::UI::Boost GetBoost(Core::System& system)
 {
-  using DrawCode::Skipper;
+  using Dolphin3DS::UI::Boost;
   using DrawCode::State;
-  constexpr int ROW = 10;
-  const auto show = [](const std::string& text, const char* color) {
-    Dolphin3DS::BottomScreen::SetPanelLine(ROW, "Boost: " + text, color);
-  };
   if (!IsJitRunning(system))
-    return show("needs the JIT", nullptr);
-  switch (Skipper::GetState())
+    return Boost::NeedsJit;
+  switch (DrawCode::Skipper::GetState())
   {
   case State::Off:
-    return show("off, tap SELECT for more speed", nullptr);
+    return Boost::Off;
   case State::Recording:
-    return show("watching the game, please wait", "\x1b[33m");
+    return Boost::Watching;
   case State::On:
-    return show(fmt::format("on, unseen frames take {:.0f}% less", Skipper::GetPercent()),
-                "\x1b[32m");
+    return Boost::On;
   case State::NothingFound:
-    return show("on, nothing to leave out here", nullptr);
+    return Boost::NothingFound;
   case State::Failed:
-    return show("off, see below", "\x1b[31m");
+    return Boost::Failed;
   }
+  return Boost::Off;
 }
+
+// What the bottom screen shows while a game runs.
+class GameMonitor
+{
+public:
+  GameMonitor(Core::System& system, const Dolphin3DS::GameList::Entry& game)
+      : m_system(system), m_shows_details(Dolphin3DS::Settings::ShowsDetails())
+  {
+    m_status.title = game.title;
+    m_status.platform = game.platform;
+    ShowActivity("Starting…");
+  }
+
+  // What Dolphin does instead of running the game.
+  void ShowActivity(std::string activity)
+  {
+    m_status.activity = std::move(activity);
+    m_screen.Show({.status = m_status, .numbers = {}});
+  }
+
+  // Every second, or so.
+  void Update(const LoadReport::Progress& progress, std::vector<std::string> numbers)
+  {
+    m_status.activity.clear();
+    if (m_last_progress)
+      SetSpeed(progress);
+    m_last_progress = progress;
+    m_status.boost = GetBoost(m_system);
+    m_status.boost_percent = static_cast<int>(std::lround(DrawCode::Skipper::GetPercent()));
+    m_status.warning = FindProblem();
+
+    if (m_shows_details)
+    {
+      numbers.push_back(fmt::format("{} frames, {} MB free, heap {} MB", progress.frames,
+                                    osGetMemRegionFree(MEMREGION_APPLICATION) >> 20,
+                                    __ctru_heap_size >> 20));
+    }
+    else
+    {
+      numbers.clear();
+    }
+    m_screen.Show({.status = m_status, .numbers = std::move(numbers)});
+  }
+
+private:
+  void SetSpeed(const LoadReport::Progress& progress)
+  {
+    const double seconds = std::max(progress.seconds - m_last_progress->seconds, 0.001);
+    const double speed = (progress.game_seconds - m_last_progress->game_seconds) / seconds * 100.0;
+    m_status.speed = static_cast<int>(std::lround(speed));
+    m_status.frames_per_second =
+        static_cast<int>(std::lround((progress.frames - m_last_progress->frames) / seconds));
+
+    std::vector<u8>& history = m_status.speed_history;
+    if (history.size() == Dolphin3DS::UI::SPEED_HISTORY_SIZE)
+      history.erase(history.begin());
+    history.push_back(static_cast<u8>(std::clamp(*m_status.speed, 0, 255)));
+  }
+
+  std::string FindProblem()
+  {
+    if (std::string problem = Dolphin3DS::Messages::GetNewestProblem(); !problem.empty())
+      return problem;
+
+    // Games show new pictures all the time, also while they load something.
+    constexpr u64 MAX_TIME_WITHOUT_FRAME_MS = 15'000;
+    const u32 frames = FrameSkip::s_frames_drawn.load(std::memory_order_relaxed) +
+                       FrameSkip::s_frames_skipped.load(std::memory_order_relaxed);
+    const u64 now = osGetTime();
+    if (frames != m_frames || frames == 0 || m_status.boost == Dolphin3DS::UI::Boost::Watching)
+    {
+      m_frames = frames;
+      m_last_frame_time = now;
+    }
+    if (now - m_last_frame_time < MAX_TIME_WITHOUT_FRAME_MS)
+      return {};
+    return fmt::format("The game hasn't shown a new picture for {} seconds. If it's frozen, hold "
+                       "SELECT to stop it. The file dolphin.log then says where it got stuck.",
+                       (now - m_last_frame_time) / 1000);
+  }
+
+  Core::System& m_system;
+  bool m_shows_details;
+  Dolphin3DS::UI::GameStatus m_status;
+  std::optional<LoadReport::Progress> m_last_progress;
+  u32 m_frames = 0;
+  u64 m_last_frame_time = 0;
+  Dolphin3DS::GameScreen m_screen;
+};
 
 // For things that Dolphin finds out about a game, and would have to find out again without them.
 std::string GetCacheFile(const Dolphin3DS::GameList::Entry& entry, std::string_view folder)
@@ -575,45 +617,26 @@ void LogMemoryUse(size_t* logged_heap_use)
                  Common::CTR::GetLargeBlockTotal() >> 10, linearSpaceFree() >> 10, census);
 }
 
-void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& wsi)
+void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& wsi,
+             u32 code_checksum)
 {
-  namespace Screen = Dolphin3DS::BottomScreen;
+  namespace Menu = Dolphin3DS::Menu;
   auto& system = Core::System::GetInstance();
-
-  consoleSelect(&s_bottom_console);
-  consoleClear();
-  std::printf("Booting %s\n%s\n\n", entry.title.c_str(), entry.path.c_str());
 
   std::unique_ptr<BootParameters> boot = BootParameters::GenerateFromFile(entry.path);
   if (!boot)
   {
-    std::printf("\x1b[31mCould not read this file.\x1b[0m\nPress B.\n");
-    WaitForKeys(KEY_B);
+    Menu::ShowError("This file can't be read", Dolphin3DS::Storage::GetVisiblePath(entry.path),
+                    {"B", "Back"}, KEY_B);
     return;
   }
 
-  // Bottom screen while the game runs: a fixed panel (game, speed, memory), and Dolphin's
-  // warnings and errors scrolling underneath it.
-  const bool is_wii = entry.platform == "Wii";
-  Screen::EnterGameLayout();
-  Screen::SetPanelLine(0, entry.title, "\x1b[36m");
-  Screen::SetPanelLine(1, std::string(is_wii ? "Wii" : "GameCube") + "   Hold SELECT to stop");
-  Screen::SetPanelLine(2, "Starting...");
-  Screen::Print("Tap SELECT to switch Boost on or off.\n"
-                "With it, the game is faster, but stands\nstill for some seconds now and then.\n\n"
-                "Hold buttons a bit longer than usual:\nthe slower the game runs, the less\n"
-                "often it reads them.\n\n");
-  if (is_wii)
-  {
-    Screen::Print("Wii Remote: touch screen = pointer,\nX/Y = 1/2, ZL/ZR = -/HOME, START = +,\n"
-                  "C-Stick = shake, Circle Pad/L/R =\nNunchuk stick/Z/C.\n\n");
-  }
-  else
-  {
-    Screen::Print("GameCube pad: same buttons, ZL/ZR = Z.\n\n");
-  }
+  Dolphin3DS::Messages::Clear();
+  Dolphin3DS::Present::EnterEmulationMode([&entry](Dolphin3DS::UI::Canvas& canvas) {
+    Dolphin3DS::UI::DrawGamePage(canvas, entry, "Starting…");
+  });
+  std::optional<GameMonitor> monitor(std::in_place, system, entry);
 
-  const u32 code_checksum = GetCodeChecksum();
   NOTICE_LOG_FMT(
       COMMON,
       "Dolphin3DS, code {:08x}: video on core {}, sound, disc reads and the like on core "
@@ -622,7 +645,6 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       std::max(Common::CTR::GetHelperCore(), 0));
   Dolphin3DS::LogCpuSpeed();
 
-  Dolphin3DS::Present::EnterEmulationMode();
   s_stop_requested = false;
   // Draw at least every fourth frame.
   FrameSkip::s_max_skip = 3;
@@ -633,16 +655,17 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   if (!BootManager::BootCore(system, std::move(boot), wsi))
   {
     Common::CTR::BackgroundLog::Stop();
-    Screen::Print("\x1b[31mBoot failed.\x1b[0m\nPress B.\n");
-    WaitForKeys(KEY_B);
+    monitor.reset();
     Dolphin3DS::Present::LeaveEmulationMode();
-    Screen::LeaveGameLayout();
+    Menu::ShowGame(entry);
+    Menu::ShowError("The game didn't start", Dolphin3DS::Messages::GetNewestProblem(),
+                    {"B", "Back"}, KEY_B);
     return;
   }
 
   // Speed is measured from emulated CPU time here rather than from Dolphin's own speed meter,
   // which needs two samples within one second and so goes blank below ~0.1% speed.
-  constexpr u64 PANEL_INTERVAL_MS = 1000;
+  constexpr u64 STATUS_INTERVAL_MS = 1000;
   // Reports of the speed and of what takes the time, in dolphin.log: the first after a minute, in
   // case the game doesn't get much further.
   constexpr u64 FIRST_PROFILE_MS = 60'000;
@@ -650,7 +673,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   constexpr size_t NUM_TRACE_ENTRIES = 200;
   static_assert(FrameSkip::NUM_PHASES <= CpuProfile::MAX_VIDEO_PHASES);
   CpuProfile::Start(&FrameSkip::s_phase);
-  const auto get_progress = [&system]() -> LoadPanel::Progress {
+  const auto get_progress = [&system]() -> LoadReport::Progress {
     return {.seconds = double(osGetTime()) / 1000.0,
             .game_seconds = double(system.GetCoreTiming().GetTicks()) /
                             double(system.GetSystemTimers().GetTicksPerSecond()),
@@ -658,18 +681,16 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   };
   u64 next_profile = osGetTime() + FIRST_PROFILE_MS;
   u64 last_tick = osGetTime();
-  LoadPanel::Progress last_progress = get_progress();
-  LoadPanel load_panel(last_progress);
+  LoadReport load_report(get_progress());
   SelectButton select_button;
   const auto log_profile = [&](size_t num_trace_entries) {
     const auto trace = Dolphin3DS::TraceReport::Take(num_trace_entries);
     JitArm11::RequestProfile();
-    load_panel.Log(get_progress());
+    load_report.Log(get_progress());
     Dolphin3DS::TraceReport::Log(trace);
     next_profile = osGetTime() + PROFILE_INTERVAL_MS;
   };
   size_t logged_heap_use = 0;
-  bool first_sample = true;
   std::array<u32, 3> last_input_counts{
       Common::CTR::InputDebug::s_device_reads.load(std::memory_order_relaxed),
       Common::CTR::InputDebug::s_gc_polls.load(std::memory_order_relaxed),
@@ -702,60 +723,12 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     Dolphin3DS::Present::PresentPendingFrame();
 
     const u64 now = osGetTime();
-    if (now - last_tick >= PANEL_INTERVAL_MS)
+    if (now - last_tick >= STATUS_INTERVAL_MS)
     {
-      const LoadPanel::Progress progress = get_progress();
-      const double seconds = std::max(progress.seconds - last_progress.seconds, 0.001);
-      const double game_seconds = progress.game_seconds;
-      const double speed = (game_seconds - last_progress.game_seconds) / seconds * 100.0;
-      char line[64];
-      if (first_sample)
-      {
-        std::snprintf(line, sizeof(line), "Speed --   Game time %u:%04.1f",
-                      unsigned(game_seconds / 60), std::fmod(game_seconds, 60.0));
-      }
-      else
-      {
-        std::snprintf(line, sizeof(line), "Speed %.2f%%   Game time %u:%04.1f", speed,
-                      unsigned(game_seconds / 60), std::fmod(game_seconds, 60.0));
-      }
-      Screen::SetPanelLine(2, line);
-
-      const char* cpu = "interp";
-      if (system.GetPowerPC().GetMode() == PowerPC::CoreMode::JIT)
-        cpu = IsJitRunning(system) ? "JIT" : "cached";
-      const char* video = "SW";
-      if (SW::CTRGPU::IsRunning())
-        video = SW::CTRGPU::IsDrawingVertices() ? "GPU" : "compat";
-      Screen::SetPanelLine(
-          1, fmt::format("{}  {}  {}  Hold SELECT to stop", is_wii ? "Wii" : "GC", cpu, video));
-      ShowBoost(system);
-
-      std::snprintf(line, sizeof(line), "Frames %lu (%.2f/s) Free %lu Heap %lu MB",
-                    static_cast<unsigned long>(progress.frames),
-                    double(progress.frames - last_progress.frames) / seconds,
-                    static_cast<unsigned long>(osGetMemRegionFree(MEMREGION_APPLICATION) >> 20),
-                    static_cast<unsigned long>(__ctru_heap_size >> 20));
-      Screen::SetPanelLine(3, line);
+      const LoadReport::Progress progress = get_progress();
+      monitor->Update(progress, load_report.Update(progress));
       LogMemoryUse(&logged_heap_use);
-
-      if (!first_sample)
-      {
-        load_panel.Update(progress);
-      }
-      else
-      {
-        std::string status;
-        {
-          std::lock_guard lk(s_status_lock);
-          status = s_status_line;
-        }
-        Screen::SetPanelLine(4, status);
-      }
-      LogInput(is_wii, seconds, &last_input_counts);
-
-      first_sample = false;
-      last_progress = progress;
+      LogInput(entry.platform == "Wii", double(now - last_tick) / 1000.0, &last_input_counts);
       last_tick = now;
     }
     if (now >= next_profile)
@@ -763,7 +736,9 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     gspWaitForVBlank();
   }
 
-  Screen::SetPanelLine(2, "Stopping...");
+  const bool has_stopped_by_itself = !s_stop_requested && !aptShouldClose();
+  // (Compiled code may take a few seconds.)
+  monitor->ShowActivity("Saving…");
   if (s_stop_requested && !Core::IsUninitialized(system))
   {
     // For the log: what has taken the time since the last report, what happened in the last frames,
@@ -780,197 +755,94 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       gspWaitForVBlank();
     }
   }
-  // (Compiled code may take a few seconds.)
-  Screen::SetPanelLine(2, "Stopping and saving, please wait...");
   Core::Stop(system);
   Core::Shutdown(system);
   CpuProfile::Stop();
   Common::CTR::BackgroundLog::Stop();
   FrameSkip::s_max_skip = 0;
+  monitor.reset();
   Dolphin3DS::Present::LeaveEmulationMode();
-  Screen::LeaveGameLayout();
+
+  if (const std::string problem = Dolphin3DS::Messages::GetNewestProblem();
+      has_stopped_by_itself && !problem.empty())
+  {
+    Menu::ShowGame(entry);
+    Menu::ShowError("The game has stopped", problem, {"B", "Back"}, KEY_B);
+  }
 }
 
-void DrawGameList(const std::vector<Dolphin3DS::GameList::Entry>& games, size_t cursor)
+// Returns false (with an error message on the screen) if Dolphin can't run.
+bool StartDolphin(const WindowSystemInfo& wsi)
 {
-  consoleSelect(&s_bottom_console);
-  consoleClear();
-  std::printf("\x1b[36mGames in %s\x1b[0m\n\n", Dolphin3DS::Settings::GamesDir().c_str());
-  if (games.empty())
+  namespace Menu = Dolphin3DS::Menu;
+  namespace Settings = Dolphin3DS::Settings;
+  Menu::ShowBusy("Starting", "");
+  PrepareStorage();
+  if (std::string error; !Settings::EnsureDirectories(&error))
   {
-    std::printf(
-        "No games found.\nCopy GameCube or Wii .iso/.rvz/.wbfs\nfiles to the folder above.\n");
+    Menu::ShowError("Dolphin3DS can't start", error, {"START", "Exit"}, KEY_START);
+    return false;
   }
-  constexpr size_t VISIBLE = 21;
-  const size_t first = cursor >= VISIBLE ? cursor - VISIBLE + 1 : 0;
-  for (size_t i = first; i < games.size() && i < first + VISIBLE; ++i)
-  {
-    const auto& game = games[i];
-    std::printf("%s%-3s %.33s\x1b[0m\n", i == cursor ? "\x1b[47;30m" : "", game.platform.c_str(),
-                game.title.c_str());
-  }
-  std::printf("\x1b[27;0HY: CPU %s   R: video %s", Dolphin3DS::Settings::CPUCoreName(),
-              Dolphin3DS::Settings::RendererName());
-  std::printf("\x1b[28;0HL: dual core %s", Dolphin3DS::Settings::DualCoreName());
-  std::printf("\x1b[29;0HA: boot  X: rescan  START: exit");
+
+  Dolphin3DS::ThreadHooks::Initialize();
+  UICommon::SetUserDirectory(Settings::UserDir());
+  Settings::ApplyUserLayout();
+  Settings::PrepareLogFile();
+  UICommon::Init();
+  Settings::EnableLogFile();
+  Dolphin3DS::Messages::ListenToLog();
+  Settings::ApplyDefaultsOnce();
+  UICommon::InitControllers(wsi);
+  Dolphin3DS::Present::Initialize();
+  return true;
 }
 
-void ShowTopScreenInfo(const Dolphin3DS::MemoryMode::MemoryInfo& memory)
+void StopDolphin()
 {
-  consoleSelect(&s_top_console);
-  consoleClear();
-  std::printf("\x1b[36m%s\x1b[0m\n%s\n\n", VERSION_STRING, Dolphin3DS::Settings::RootDir().c_str());
-  std::printf("%s\n\n", Dolphin3DS::MemoryMode::Describe(memory).c_str());
-  std::printf("Free memory: %lu MiB\n\n",
-              static_cast<unsigned long>(osGetMemRegionFree(MEMREGION_APPLICATION) >> 20));
-  std::printf("What to expect:\n"
-              " - GameCube and Wii games start and run, but\n"
-              "   well below full speed.\n"
-              " - The bottom screen shows the speed.\n"
-              " - Tap SELECT while a game runs to switch Boost\n"
-              "   on, which makes it faster.\n\n"
-              "If a game hangs or looks wrong, try the other\n"
-              "settings below its name: dual core first, then\n"
-              "the CPU and the video renderer.\n");
+  Dolphin3DS::Present::Shutdown();
+  UICommon::ShutdownControllers();
+  UICommon::Shutdown();
+  Dolphin3DS::Storage::UnmountBundledFiles();
 }
 }  // namespace
 
 namespace Dolphin3DS::Frontend
 {
-bool IsMenuOpen()
-{
-  return s_menu_open.load();
-}
-
 void RequestStop()
 {
   s_stop_requested = true;
-}
-
-void SetStatusLine(const std::string& line)
-{
-  std::lock_guard lk(s_status_lock);
-  s_status_line = line;
 }
 }  // namespace Dolphin3DS::Frontend
 
 int main()
 {
-  gfxInitDefault();
-  consoleInit(GFX_TOP, &s_top_console);
-  consoleInit(GFX_BOTTOM, &s_bottom_console);
-  Dolphin3DS::Fatal::Install(&s_bottom_console);
+  Dolphin3DS::Display::Initialize();
+  Dolphin3DS::Fatal::Install();
+  Dolphin3DS::Menu::ShowWelcome();
 
   // New 3DS: 804 MHz and the L2 cache.
   osSetSpeedupEnable(true);
 
   const Dolphin3DS::MemoryMode::MemoryInfo memory = Dolphin3DS::MemoryMode::Query();
-  ShowTopScreenInfo(memory);
-
-  if (CheckMemoryMode(memory))
-  {
-    gfxExit();
-    Dolphin3DS::Fatal::MarkCleanExit();
-    return 0;
-  }
-
-  PrepareStorage();
-
-  std::string error;
-  if (!Dolphin3DS::Settings::EnsureDirectories(&error))
-  {
-    PrintStatus("\x1b[31m%s\x1b[0m\n\nPress START to exit.\n", error);
-    WaitForKeys(KEY_START);
-    gfxExit();
-    Dolphin3DS::Fatal::MarkCleanExit();
-    return 1;
-  }
-
-  Dolphin3DS::ThreadHooks::Initialize();
-
-  PrintStatus("Starting Dolphin...\n");
-  UICommon::SetUserDirectory(Dolphin3DS::Settings::UserDir());
-  Dolphin3DS::Settings::ApplyUserLayout();
-  Dolphin3DS::Settings::PrepareLogFile();
-  UICommon::Init();
-  Dolphin3DS::Settings::EnableLogFile();
-  Dolphin3DS::BottomScreen::InstallLogListener();
-  Dolphin3DS::Settings::ApplyFirstRunDefaults();
-
   WindowSystemInfo wsi;
   wsi.type = WindowSystemType::Headless;
-  UICommon::InitControllers(wsi);
-  Dolphin3DS::Present::Initialize();
-
-  std::vector<Dolphin3DS::GameList::Entry> games =
-      Dolphin3DS::GameList::Scan(Dolphin3DS::Settings::GamesDir());
-  size_t cursor = 0;
-  DrawGameList(games, cursor);
-
-  while (aptMainLoop())
+  if (CheckMemoryMode(memory) && StartDolphin(wsi))
   {
-    if (Dolphin3DS::Fatal::InProgress())
+    const u32 code_checksum = GetCodeChecksum();
+    const std::string about =
+        fmt::format("GameCube and Wii games on the New 3DS, made from the emulator Dolphin.\n\n"
+                    "Build {:08x}\n{} MB of memory\n\ngithub.com/adh64/Dolphin3DS\n"
+                    "discord.gg/BSwpVhjmMV",
+                    code_checksum, memory.app_region_size >> 20);
+    while (const std::optional<Dolphin3DS::GameList::Entry> game =
+               Dolphin3DS::Menu::ChooseGame(about))
     {
-      svcSleepThread(50'000'000LL);
-      continue;
+      RunGame(*game, wsi, code_checksum);
     }
-    hidScanInput();
-    const u32 down = hidKeysDown();
-    if (down & KEY_START)
-      break;
-
-    bool redraw = false;
-    if ((down & KEY_DOWN) && cursor + 1 < games.size())
-    {
-      ++cursor;
-      redraw = true;
-    }
-    if ((down & KEY_UP) && cursor > 0)
-    {
-      --cursor;
-      redraw = true;
-    }
-    if (down & KEY_Y)
-    {
-      Dolphin3DS::Settings::CycleCPUCore();
-      redraw = true;
-    }
-    if (down & KEY_R)
-    {
-      Dolphin3DS::Settings::CycleRenderer();
-      redraw = true;
-    }
-    if (down & KEY_L)
-    {
-      Dolphin3DS::Settings::CycleDualCore();
-      redraw = true;
-    }
-    if (down & KEY_X)
-    {
-      games = Dolphin3DS::GameList::Scan(Dolphin3DS::Settings::GamesDir());
-      cursor = 0;
-      redraw = true;
-    }
-    if ((down & KEY_A) && cursor < games.size())
-    {
-      RunGame(games[cursor], wsi);
-      consoleInit(GFX_TOP, &s_top_console);
-      ShowTopScreenInfo(memory);
-      redraw = true;
-    }
-    if (redraw)
-      DrawGameList(games, cursor);
-
-    gfxFlushBuffers();
-    gfxSwapBuffers();
-    gspWaitForVBlank();
+    StopDolphin();
   }
 
-  Dolphin3DS::Present::Shutdown();
-  UICommon::ShutdownControllers();
-  UICommon::Shutdown();
-  Dolphin3DS::Storage::UnmountBundledFiles();
-  gfxExit();
+  Dolphin3DS::Display::Shutdown();
   Dolphin3DS::Fatal::MarkCleanExit();
   return 0;
 }

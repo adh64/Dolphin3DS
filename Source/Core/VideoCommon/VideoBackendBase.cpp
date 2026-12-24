@@ -370,7 +370,11 @@ bool VideoBackendBase::InitializeShared(std::unique_ptr<AbstractGfx> gfx,
   }
 
   g_shader_cache->InitializeShaderCache();
+#ifndef __3DS__
+  // Dolphin3DS doesn't draw anything with custom textures, materials, or shaders, and the four
+  // threads for these need 1 MiB of memory.
   system.GetCustomResourceManager().Initialize();
+#endif
 
   return true;
 }
@@ -378,7 +382,9 @@ bool VideoBackendBase::InitializeShared(std::unique_ptr<AbstractGfx> gfx,
 void VideoBackendBase::ShutdownShared()
 {
   auto& system = Core::System::GetInstance();
+#ifndef __3DS__
   system.GetCustomResourceManager().Shutdown();
+#endif
 
   g_frame_dumper.reset();
   g_presenter.reset();

@@ -177,6 +177,8 @@ def tests(programs, guests, elf, scale, seed):
     yield "voices", [program("voices", count(20000), seeds[0])]
     yield "voices-arm11", [program("voices-arm11", count(20000), seeds[0])]
 
+    yield "app", [program("app", programs.parent / "sd-card")]
+
     # This one needs a build for the 3DS.
     yield "buttons", [program("buttons", elf)] if elf.exists() else []
 
