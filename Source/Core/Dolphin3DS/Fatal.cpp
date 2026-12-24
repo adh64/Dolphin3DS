@@ -136,7 +136,10 @@ bool AlertHandler(const char* caption, const char* text, bool yes_no, Common::Ms
 
   std::string text(reason);
   if (const std::string& log = File::GetUserPath(F_MAINLOG_IDX); !log.empty())
-    text += fmt::format("\nThere's more about it in {}", Storage::GetVisiblePath(log));
+  {
+    text += fmt::format("\nTo report it, copy {} before you start Dolphin3DS again.",
+                        Storage::GetVisiblePath(log));
+  }
   ShowPageAndExit(text, details);
 }
 

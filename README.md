@@ -204,8 +204,9 @@ Press **X** in the game list. Dolphin3DS remembers your choices.
 
 **Reporting a problem:** hold SELECT while you can see it. That stops the game and writes a report
 into `sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log`: what the game drew, what the time went into, what Boost
-found, and, after a crash or a freeze, in which piece of the game's code it happened. Then open an
-[issue](https://github.com/adh64/Dolphin3DS/issues) with that file, the name of the game, and a photo
+found, and, after a crash or a freeze, in which piece of the game's code it happened. Copy that file
+before you open Dolphin3DS again, because each start deletes the old one. Then open an
+[issue](https://github.com/adh64/Dolphin3DS/issues) with it, the name of the game, and a photo
 if something looks wrong. If the console is stuck, hold the POWER button, and get the file afterwards.
 
 **Questions, or just want to talk about it?** Join the [Discord server](https://discord.gg/BSwpVhjmMV).
