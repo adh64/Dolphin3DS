@@ -80,6 +80,9 @@ public:
   void RescheduleVI(u64 ticks);
   void RescheduleDSP(u64 ticks);
   void RescheduleAudioDMA(u64 ticks);
+  // IOS' devices have something to do from this time on. (Updates in which nothing would happen are
+  // left out.)
+  void BringForwardIOSUpdate(u64 ticks);
 
   void TimeBaseSet();
   u64 GetFakeTimeBase() const;

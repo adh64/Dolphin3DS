@@ -6,3 +6,4 @@
 void Trace(const char* what, u32 a, u32 b);
 void AddBlock(u32 address);
 extern u32 g_poll_lines;
+extern bool g_has_disc;

@@ -771,6 +771,64 @@ bool JitArm11::MaySetSummaryOverflow(UGeckoInstruction inst)
   }
 }
 
+// Whether the block, or what comes after it, may still read what the guest register has after this
+// instruction. Only once it's known what's needed at the block's exits.
+bool JitArm11::IsReadAfter(u32 index, u32 guest) const
+{
+  const u64 bit = LiveGuest(guest);
+  for (u32 i = index + 1; i < code_block.m_num_instructions; ++i)
+  {
+    const OpInfo& info = m_op_info[i];
+    if (info.hooked || info.loops || ((info.effects.in.regs | info.live_target.regs) & bit) != 0)
+      return true;
+    if (!info.conditional && (info.effects.out.regs & bit) != 0)
+      return false;
+  }
+  return m_loops_at_end || (m_live_at_end.regs & bit) != 0;
+}
+
+// mfcr and a rlwinm that takes one bit of it: how compilers make a number of a comparison. Only
+// that bit is read then.
+void JitArm11::FindCRBitRead(u32 index)
+{
+  constexpr u32 MAX_DISTANCE = 4;
+  const UGeckoInstruction inst = m_code_buffer[index].inst;
+  if (inst.OPCD != 31 || inst.SUBOP10 != 19 || m_code_buffer[index].skip ||
+      m_op_info[index].hooked || bJITOff || bJITIntegerOff)
+  {
+    return;
+  }
+  const u64 copy = LiveGuest(inst.RD);
+  const u32 end = std::min(code_block.m_num_instructions, index + 1 + MAX_DISTANCE);
+  for (u32 i = index + 1; i < end; ++i)
+  {
+    const PPCAnalyst::CodeOp& op = m_code_buffer[i];
+    OpInfo& info = m_op_info[i];
+    if (op.skip || info.hooked || info.conditional)
+      return;
+    if (op.inst.OPCD == 21 && op.inst.RS == inst.RD)
+    {
+      if (op.inst.MB != 31 || op.inst.ME != 31)
+        return;
+      if (op.inst.RA != inst.RD && IsReadAfter(i, inst.RD))
+        return;
+      info.cr_bit = static_cast<s8>((op.inst.SH + 31) & 31);
+      info.effects.in.regs = LiveCR(static_cast<u32>(info.cr_bit) / 4);
+      m_op_info[index].merged = true;
+      m_op_info[index].effects = {};
+      return;
+    }
+    // Whatever is in between must neither leave the block, where the whole CR would be missing, nor
+    // change the CR.
+    if (op.opinfo->type != OpType::Integer || MaySetSummaryOverflow(op.inst) ||
+        ((info.effects.in.regs | info.effects.out.regs) & copy) != 0 ||
+        (info.effects.out.regs & (LiveCR(0) * 0xFF | STEADY_GUEST_MASK)) != 0)
+    {
+      return;
+    }
+  }
+}
+
 // If the next use of the compare's result is a conditional branch, and its operands stay as they
 // are until then, the compare is left to the branch: it then costs one instruction, and the CR
 // field is only stored where something else reads it.
@@ -1328,7 +1386,8 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
         info.effects.in.regs = LiveGuest(GUEST_LR);
       continue;
     }
-    info.effects = GetEffects(op.inst, op.opinfo);
+    info.effects =
+        op.inst.OPCD == 17 ? GetSystemCallEffects(!op.canEndBlock) : GetEffects(op.inst, op.opinfo);
     m_changes |= info.effects.out;
     if (op.branchAction == PPCAnalyst::BranchAction::Skip ||
         op.branchAction == PPCAnalyst::BranchAction::SkipElse)
@@ -1379,6 +1438,8 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
 
   if (!jo.memcheck && !IsDebuggingEnabled())
   {
+    for (u32 i = 0; i + 1 < count; ++i)
+      FindCRBitRead(i);
     for (u32 i = 0; i + 1 < count; ++i)
     {
       if (!m_code_buffer[i].skip)

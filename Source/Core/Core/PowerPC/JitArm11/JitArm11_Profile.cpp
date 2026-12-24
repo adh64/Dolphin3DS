@@ -405,6 +405,7 @@ void JitArm11::LogProfile()
     LogReport(fmt::format("came to known loops {} times, and its own code did {} of their rounds",
                           std::exchange(m_num_known_loops, 0), std::exchange(m_num_own_rounds, 0)));
   }
+  LogSystemCallHandler();
   LogReport(m_system.GetCoreTiming().DescribeEventCounts());
   LogFormatRepairs();
   LogBusyBlocks();

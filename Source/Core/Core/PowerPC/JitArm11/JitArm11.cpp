@@ -121,8 +121,9 @@ bool IsPureComputation(const GekkoOPInfo* info)
   }
 }
 
-// mtspr, mtsr and mtsrin may change the address translation, which generated code relies on.
-bool MayChangeTranslation(UGeckoInstruction inst)
+// Generated code relies on the address translation, which mtspr, mtsr and mtsrin may change, and on
+// what it knows about the time base.
+bool MayChangeAssumptions(UGeckoInstruction inst)
 {
   if (inst.OPCD != 31)
     return false;
@@ -133,7 +134,7 @@ bool MayChangeTranslation(UGeckoInstruction inst)
   const u32 spr = GetSPR(inst);
   return (spr >= SPR_IBAT0U && spr <= SPR_DBAT3L) || (spr >= SPR_IBAT4U && spr <= SPR_DBAT7L) ||
          spr == SPR_SDR || spr == SPR_HID0 || spr == SPR_HID2 || spr == SPR_HID4 ||
-         spr == SPR_MMCR0 || spr == SPR_MMCR1;
+         spr == SPR_MMCR0 || spr == SPR_MMCR1 || spr == SPR_TL_W || spr == SPR_TU_W;
 }
 }  // namespace
 
@@ -234,6 +235,8 @@ bool JitArm11::Init()
   m_context.core_timing = &m_system.GetCoreTiming();
   m_context.gpfifo = &m_system.GetGPFifo();
   m_context.system = &m_system;
+  m_context.exceptions = &m_system.GetPowerPC().GetExceptionHistory();
+  InitTimeBase();
   m_cpu_state = m_system.GetCPU().GetStatePtr();
   m_context.globals = {};
   m_context.mark = {};
@@ -500,6 +503,9 @@ void JitArm11::GenerateAsmRoutines()
   REV(R0, R0);
   B(m_dispatch_r0);
 
+  GenerateReturnFromException();
+  GenerateReadCR();
+
   // The FPRs don't have the formats that the block is compiled for. Called with BL, after which
   // there is a FormatCheck, with nothing in the registers yet.
   m_repair_formats = GetCodePtr();
@@ -529,7 +535,7 @@ void JitArm11::GenerateAsmRoutines()
   constexpr u32 STATE = (1U << PPC_REG) | (1U << DOWNCOUNT_REG);
   constexpr u32 ADDRESS = 1U << R0;
   constexpr u32 RETURN_TAG = 1U << R1;
-  m_scheduler.SetWaysOut(std::array<Scheduler::WayOut, 10>{{
+  m_scheduler.SetWaysOut(std::array<Scheduler::WayOut, 11>{{
       {m_dispatcher, STATE},
       {m_dispatch_r0, STATE | ADDRESS},
       {m_dispatch_npc, STATE},
@@ -540,6 +546,7 @@ void JitArm11::GenerateAsmRoutines()
       {m_dispatcher_exit, STATE},
       {m_end_idle_slice, STATE | ADDRESS},
       {m_speculation_failed, STATE},
+      {m_return_from_exception, STATE | ADDRESS},
   }});
 }
 
@@ -556,6 +563,7 @@ void JitArm11::PrepareToRun()
     m_dce_snapshot = dce;
     m_clear_requested = true;
   }
+  UpdateTimeBase();
   if (m_clear_requested)
     SetBlocksAside(false);
   if (m_assumptions_changed)
@@ -921,6 +929,9 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
   const bool allows_skips = !m_is_compatible && !IsDebuggingEnabled() && !IsBranchWatchEnabled() &&
                             !bJITOff && !bJITIntegerOff && !bJITBranchOff;
   analyzer.SetShortSkips(allows_skips ? &CanRunConditionally : nullptr);
+  analyzer.SetPassesSystemCalls(!m_is_compatible && !IsDebuggingEnabled() && !bJITOff &&
+                                !bJITSystemRegistersOff && IsSupervisorMode() &&
+                                HasUsualSystemCallHandler());
   const u32 next_pc =
       m_is_hot && !IsDebuggingEnabled() ?
           analyzer.AnalyzeUsualPath(address, &code_block, &m_code_buffer,
@@ -991,6 +1002,7 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
   m_exit_formats.clear();
   m_unchecked_guests = 0;
   m_block_ended = false;
+  m_time_base_end = nullptr;
 
   AnalyzeBlock(next_pc);
   b->undefined_after_returns = GetUndefinedMask(m_changes & m_undefined);
@@ -1052,14 +1064,15 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
     // by an exception check.
     const bool check_exceptions = (jo.memcheck && (op.opinfo->flags & FL_LOADSTORE) != 0) ||
                                   (!op.canEndBlock && ShouldHandleFPExceptionForInstruction(&op));
-    if (check_exceptions || !CompileNative(op))
+    const bool is_native = !check_exceptions && CompileNative(op);
+    if (!is_native)
       FallBackToInterpreter(op, check_exceptions);
     if (m_block_ended)
       break;
 
     if (m_steady_written != 0)
       EmitSteadyGuestUpdates(op.address + 4, js.downcountAmount);
-    if (MayChangeTranslation(op.inst))
+    if (!is_native && MayChangeAssumptions(op.inst))
     {
       EmitPendingCompares(m_compares, m_regs);
       EmitSlowExit(m_regs, op.address + 4, js.downcountAmount);
@@ -1587,6 +1600,13 @@ bool JitArm11::HandleFunctionHooking(u32 address)
   return true;
 }
 
+// When the code finds XER[SO] set for the first time. All registers are in PowerPCState.
+void JitArm11::EmitSummaryOverflowCall()
+{
+  LDR(R0, PPC_REG, CTX_OFF(jit));
+  EmitCall(reinterpret_cast<const void*>(&SummaryOverflowHelper));
+}
+
 void JitArm11::EmitInterpreterCall(UGeckoInstruction inst, const GekkoOPInfo* info)
 {
   const bool needs_downcount = !IsPureComputation(info);
@@ -1636,8 +1656,7 @@ void JitArm11::FallBackToInterpreter(const PPCAnalyst::CodeOp& op, bool check_ex
     AddFarCode(overflow.branch, [this, regs = overflow.regs, compares = m_compares, pc, cycles] {
       EmitPendingCompares(compares, regs);
       EmitExitStores(regs, LIVE_ALL);  // before the call, which doesn't keep all registers
-      LDR(R0, PPC_REG, CTX_OFF(jit));
-      EmitCall(reinterpret_cast<const void*>(&SummaryOverflowHelper));
+      EmitSummaryOverflowCall();
       EmitSubtractCycles(cycles);
       EmitJumpWithAddress(pc + 4, m_exit_to_r0);
     });
@@ -1679,6 +1698,8 @@ bool JitArm11::CompileNative(const PPCAnalyst::CodeOp& op)
     return false;
 
   const UGeckoInstruction inst = op.inst;
+  if (m_info->cr_bit >= 0)
+    return CompileReadCRBit(inst);
   switch (inst.OPCD)
   {
   case 7:   // mulli
@@ -1704,12 +1725,17 @@ bool JitArm11::CompileNative(const PPCAnalyst::CodeOp& op)
   case 18:  // b
     return !bJITBranchOff && !IsBranchWatchEnabled() && CompileBranch(inst);
 
+  case 17:  // sc
+    return !bJITSystemRegistersOff && CompileSystemCall();
+
   case 19:
     switch (inst.SUBOP10)
     {
     case 16:   // bclr
     case 528:  // bcctr
       return !bJITBranchOff && !IsBranchWatchEnabled() && CompileBranch(inst);
+    case 50:  // rfi
+      return !bJITSystemRegistersOff && CompileRfi();
     case 150:  // isync: nothing to do
       return !bJITSystemRegistersOff;
     case 0:    // mcrf
@@ -1730,8 +1756,13 @@ bool JitArm11::CompileNative(const PPCAnalyst::CodeOp& op)
     switch (inst.SUBOP10)
     {
     case 339:  // mfspr
+    case 371:  // mftb
     case 467:  // mtspr
       return !bJITSystemRegistersOff && CompileSystemRegister(inst);
+    case 19:  // mfcr
+      return !bJITSystemRegistersOff && CompileMfcr(inst);
+    case 144:  // mtcrf
+      return !bJITSystemRegistersOff && CompileMtcrf(inst);
     case 83:  // mfmsr
       return !bJITSystemRegistersOff && CompileMfmsr(inst);
     case 146:  // mtmsr

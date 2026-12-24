@@ -40,6 +40,7 @@ public:
 
 protected:
   Expression& GetArg(u32 number);
+  const Expression& GetArg(u32 number) const;
   u32 GetArgCount() const;
 
 private:

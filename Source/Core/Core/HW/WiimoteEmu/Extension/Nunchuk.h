@@ -156,6 +156,7 @@ public:
   Nunchuk();
 
   void BuildDesiredExtensionState(DesiredExtensionState* target_state) override;
+  bool IsAtRest() const override { return m_acceleration_at_rest.has_value(); }
   void Update(const DesiredExtensionState& target_state) override;
   void Reset() override;
   void DoState(PointerWrap& p) override;

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include "Common/Common.h"
@@ -10,8 +11,7 @@
 #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
 #include "InputCommon/ControllerEmu/ControllerEmu.h"
 #include "InputCommon/ControllerEmu/Setting/NumericSetting.h"
-
-struct GCPadStatus;
+#include "InputCommon/GCPadStatus.h"
 
 namespace ControllerEmu
 {
@@ -86,6 +86,8 @@ public:
   static constexpr const char* R_ANALOG = _trans("R-Analog");
 
 private:
+  GCPadStatus ReadInput() const;
+
   ControllerEmu::Buttons* m_buttons;
   ControllerEmu::AnalogStick* m_main_stick;
   ControllerEmu::AnalogStick* m_c_stick;
@@ -99,4 +101,8 @@ private:
   ControllerEmu::SettingValue<bool> m_always_connected_setting;
 
   const unsigned int m_index;
+
+  // What GetInput() has returned the last time, and the inputs of that.
+  mutable GCPadStatus m_last_status;
+  mutable std::optional<InputVersion> m_last_inputs;
 };

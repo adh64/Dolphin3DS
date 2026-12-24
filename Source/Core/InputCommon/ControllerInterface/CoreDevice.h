@@ -131,6 +131,9 @@ public:
   virtual std::string GetSource() const = 0;
   std::string GetQualifiedName() const;
   virtual DeviceRemoval UpdateInput() { return DeviceRemoval::Keep; }
+  // Whether the last UpdateInput() may have changed an input. While no device says so, emulated
+  // controllers can use their last state again.
+  virtual bool MayHaveChangedInputs() const { return true; }
 
   // May be overridden to implement hotplug removal.
   // Currently handled on a per-backend basis but this could change.

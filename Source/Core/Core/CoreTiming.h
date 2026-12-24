@@ -130,6 +130,11 @@ public:
   void RemoveEvent(EventType* event_type);
   void RemoveAllEvents(EventType* event_type);
 
+  // For something that happens once per period, but was planned for a later one of its times as
+  // there was nothing to do until then. Now there is, from the given time on: moves the event to
+  // the first of these times that isn't over.
+  void BringForward(const EventType* event_type, s64 period, u64 ticks, u64 userdata = 0);
+
   // Advance must be called at the beginning of dispatcher loops, not the end. Advance() ends
   // the previous timing slice and begins the next one, you must Advance from the previous
   // slice to the current one before executing any cycles. CoreTiming starts in slice -1 so an
@@ -225,6 +230,8 @@ private:
 
   // Are we in a function that has been called from Advance()
   bool m_is_global_timer_sane = false;
+  // If so, the time of the event that it has been called for. (It may have been called late.)
+  s64 m_current_event_time = 0;
 
   EventType* m_ev_lost = nullptr;
 

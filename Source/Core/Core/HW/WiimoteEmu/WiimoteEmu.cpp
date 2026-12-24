@@ -9,6 +9,7 @@
 #include <optional>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 
 #include <fmt/format.h>
 
@@ -499,9 +500,7 @@ void Wiimote::BuildDesiredWiimoteState(DesiredWiimoteState* target_state,
   // Build Extension state.
   // This also allows the extension to perform any regular duties it may need.
   // (e.g. Nunchuk motion simulation step)
-  static_cast<Extension*>(
-      m_attachments->GetAttachmentList()[m_attachments->GetSelectedAttachment()].get())
-      ->BuildDesiredExtensionState(&target_state->extension);
+  GetSelectedExtension()->BuildDesiredExtensionState(&target_state->extension);
 }
 
 void Wiimote::BuildDesiredMotion(DesiredWiimoteState* target_state, SensorBarState sensor_bar_state)
@@ -572,12 +571,40 @@ void Wiimote::SetWiimoteDeviceIndex(u8 index)
   m_bt_device_index = index;
 }
 
+// An assignment, which the bit fields inside of the state don't allow.
+static void CopyState(DesiredWiimoteState* destination, const DesiredWiimoteState& source)
+{
+  static_assert(std::is_trivially_destructible_v<DesiredWiimoteState>);
+  std::construct_at(destination, source);
+}
+
 // This is called every ::Wiimote::UPDATE_FREQ (200hz)
 void Wiimote::PrepareInput(WiimoteEmu::DesiredWiimoteState* target_state,
                            SensorBarState sensor_bar_state)
 {
   const auto lock = GetStateLock();
+
+  // Most of the time, nobody has moved or pressed anything since the last time.
+  const std::optional<InputVersion> inputs = GetInputVersion();
+  if (inputs && inputs == m_inputs_at_rest && sensor_bar_state == m_sensor_bar_at_rest &&
+      m_state_at_rest && GetSelectedExtension()->IsAtRest())
+  {
+    CopyState(target_state, *m_state_at_rest);
+    return;
+  }
+
   BuildDesiredWiimoteState(target_state, sensor_bar_state);
+
+  if (m_state_at_rest && GetSelectedExtension()->IsAtRest())
+  {
+    CopyState(m_state_at_rest.get(), *target_state);
+    m_inputs_at_rest = inputs;
+    m_sensor_bar_at_rest = sensor_bar_state;
+  }
+  else
+  {
+    m_inputs_at_rest.reset();
+  }
 }
 
 void Wiimote::Update(const WiimoteEmu::DesiredWiimoteState& target_state)
@@ -835,6 +862,12 @@ Extension* Wiimote::GetNoneExtension() const
 Extension* Wiimote::GetActiveExtension() const
 {
   return static_cast<Extension*>(m_attachments->GetAttachmentList()[m_active_extension].get());
+}
+
+Extension* Wiimote::GetSelectedExtension() const
+{
+  return static_cast<Extension*>(
+      m_attachments->GetAttachmentList()[m_attachments->GetSelectedAttachment()].get());
 }
 
 bool Wiimote::IsSideways() const

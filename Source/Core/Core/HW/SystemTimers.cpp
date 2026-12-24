@@ -44,6 +44,8 @@ IPC_HLE_PERIOD: For the Wii Remote this is the call schedule:
 
 #include "Core/HW/SystemTimers.h"
 
+#include <algorithm>
+
 #include "AudioCommon/Mixer.h"
 #include "Common/CommonTypes.h"
 #include "Common/Timer.h"
@@ -100,11 +102,24 @@ void SystemTimersManager::IPC_HLE_UpdateCallback(Core::System& system, u64 userd
 {
   if (system.IsWii())
   {
-    system.GetIOS()->UpdateDevices();
+    const u64 next_ticks = system.GetIOS()->UpdateDevices();
+
+    // In most periods, nothing would happen in an update. The next one is in the first period with
+    // something to do, if BringForwardIOSUpdate() isn't called before.
+    constexpr u64 MAX_PERIODS = 150;
+    auto& core_timing = system.GetCoreTiming();
     auto& system_timers = system.GetSystemTimers();
-    system.GetCoreTiming().ScheduleEvent(system_timers.m_ipc_hle_period - cycles_late,
-                                         system_timers.m_event_type_ipc_hle);
+    const u64 period = system_timers.m_ipc_hle_period;
+    const u64 ticks = core_timing.GetTicks() - cycles_late;
+    const u64 periods =
+        next_ticks > ticks ? std::min((next_ticks - ticks - 1) / period + 1, MAX_PERIODS) : 1;
+    core_timing.ScheduleEvent(periods * period - cycles_late, system_timers.m_event_type_ipc_hle);
   }
+}
+
+void SystemTimersManager::BringForwardIOSUpdate(u64 ticks)
+{
+  m_system.GetCoreTiming().BringForward(m_event_type_ipc_hle, m_ipc_hle_period, ticks);
 }
 
 void SystemTimersManager::GPUSleepCallback(Core::System& system, u64 userdata, s64 cycles_late)

@@ -335,6 +335,7 @@ namespace DrawCode
 {
 std::string Skipper::s_file;
 std::atomic<bool> Skipper::s_is_toggled = false;
+std::atomic<bool> Skipper::s_is_frozen = false;
 std::atomic<State> Skipper::s_state = State::Off;
 std::atomic<float> Skipper::s_percent = 0;
 }  // namespace DrawCode

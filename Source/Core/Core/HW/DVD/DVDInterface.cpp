@@ -63,6 +63,9 @@ constexpr u64 DVD_SECTOR_SIZE = 0x800;
 // The minimum amount that a drive will read
 constexpr u64 DVD_ECC_BLOCK_SIZE = 16 * DVD_SECTOR_SIZE;
 
+// The most blocks of streamed audio (DTK) that are read at once
+constexpr u32 MAX_POSSIBLE_DTK_BLOCKS = 6;
+
 // Rate the drive can transfer data to main memory, given the data
 // is already buffered. Measured in bytes per second.
 constexpr u64 BUFFER_TRANSFER_RATE = 32 * 1024 * 1024;
@@ -191,39 +194,75 @@ u32 DVDInterface::AdvanceDTK(u32 maximum_blocks, u32* blocks_to_process)
   return bytes_to_process;
 }
 
+bool DVDInterface::IsDTKPlaying() const
+{
+  return m_stream && m_system.GetAudioInterface().IsPlaying();
+}
+
+u32 DVDInterface::GetMaximumDTKBlocks() const
+{
+  // 3.5 ms of samples. Actual games always set this to 48 KHz.
+  const auto sample_rate = m_system.GetAudioInterface().GetAISSampleRate();
+  return sample_rate == AudioInterface::SampleRate::AI32KHz ? 4 : MAX_POSSIBLE_DTK_BLOCKS;
+}
+
+s64 DVDInterface::GetDTKTicks(u32 blocks) const
+{
+  return m_system.GetSystemTimers().GetTicksPerSecond() * s64(blocks) *
+         StreamADPCM::SAMPLES_PER_BLOCK * m_system.GetAudioInterface().GetAISSampleRateDivisor() /
+         Mixer::FIXED_SAMPLE_RATE_DIVIDEND;
+}
+
+void DVDInterface::ResumeDTK()
+{
+  // (With either sample rate, all periods without audio are equally long.)
+  if (IsDTKPlaying())
+  {
+    m_system.GetCoreTiming().BringForward(
+        m_finish_executing_command, GetDTKTicks(GetMaximumDTKBlocks()), 0,
+        PackFinishExecutingCommandUserdata(ReplyType::DTK, DIInterruptType::TCINT));
+  }
+}
+
 void DVDInterface::DTKStreamingCallback(DIInterruptType interrupt_type,
                                         std::span<const u8> audio_data, s64 cycles_late)
 {
-  auto& ai = m_system.GetAudioInterface();
-
-  // Actual games always set this to 48 KHz
-  // but let's make sure to use GetAISSampleRateDivisor()
-  // just in case it changes to 32 KHz
-  const auto sample_rate = ai.GetAISSampleRate();
-  const u32 sample_rate_divisor = ai.GetAISSampleRateDivisor();
-
   // Determine which audio data to read next.
 
-  // 3.5 ms of samples
-  constexpr u32 MAX_POSSIBLE_BLOCKS = 6;
-  constexpr u32 MAX_POSSIBLE_SAMPLES = MAX_POSSIBLE_BLOCKS * StreamADPCM::SAMPLES_PER_BLOCK;
-  const u32 maximum_blocks = sample_rate == AudioInterface::SampleRate::AI32KHz ? 4 : 6;
+  constexpr u32 MAX_POSSIBLE_SAMPLES = MAX_POSSIBLE_DTK_BLOCKS * StreamADPCM::SAMPLES_PER_BLOCK;
+  // After this many periods without audio, all that the mixer still has is silence. As long as no
+  // audio plays then, nothing happens in here, so the next period is planned for much later.
+  constexpr u32 MAX_SILENT_PERIODS = 100;
+  constexpr u32 MAX_SKIPPED_PERIODS = 1000;
+  const u32 maximum_blocks = GetMaximumDTKBlocks();
+  const bool is_playing = IsDTKPlaying();
   u64 read_offset = 0;
   u32 read_length = 0;
+  s64 skipped_ticks = 0;
 
   if (interrupt_type == DIInterruptType::TCINT)
   {
-    // Send audio to the mixer.
-    std::array<s16, MAX_POSSIBLE_SAMPLES * 2> temp_pcm{};
-    ASSERT(m_pending_blocks <= MAX_POSSIBLE_BLOCKS);
-    const u32 pending_blocks = std::min(m_pending_blocks, MAX_POSSIBLE_BLOCKS);
-    ProcessDTKSamples(temp_pcm.data(), pending_blocks, audio_data);
+    if (!audio_data.empty())
+      m_silent_dtk_periods = 0;
+    else if (m_silent_dtk_periods < MAX_SILENT_PERIODS)
+      ++m_silent_dtk_periods;
+    else if (!is_playing)
+      skipped_ticks = MAX_SKIPPED_PERIODS * GetDTKTicks(maximum_blocks);
 
-    SoundStream* sound_stream = m_system.GetSoundStream();
-    sound_stream->GetMixer()->PushStreamingSamples(temp_pcm.data(),
-                                                   pending_blocks * StreamADPCM::SAMPLES_PER_BLOCK);
+    if (m_silent_dtk_periods < MAX_SILENT_PERIODS)
+    {
+      // Send audio to the mixer.
+      std::array<s16, MAX_POSSIBLE_SAMPLES * 2> temp_pcm{};
+      ASSERT(m_pending_blocks <= MAX_POSSIBLE_DTK_BLOCKS);
+      const u32 pending_blocks = std::min(m_pending_blocks, MAX_POSSIBLE_DTK_BLOCKS);
+      ProcessDTKSamples(temp_pcm.data(), pending_blocks, audio_data);
 
-    if (m_stream && ai.IsPlaying())
+      SoundStream* sound_stream = m_system.GetSoundStream();
+      sound_stream->GetMixer()->PushStreamingSamples(
+          temp_pcm.data(), pending_blocks * StreamADPCM::SAMPLES_PER_BLOCK);
+    }
+
+    if (is_playing)
     {
       read_offset = m_audio_position;
       read_length = AdvanceDTK(maximum_blocks, &m_pending_blocks);
@@ -241,10 +280,7 @@ void DVDInterface::DTKStreamingCallback(DIInterruptType interrupt_type,
   }
 
   // Read the next chunk of audio data asynchronously.
-  s64 ticks_to_dtk = m_system.GetSystemTimers().GetTicksPerSecond() * s64(m_pending_blocks) *
-                     StreamADPCM::SAMPLES_PER_BLOCK * sample_rate_divisor /
-                     Mixer::FIXED_SAMPLE_RATE_DIVIDEND;
-  ticks_to_dtk -= cycles_late;
+  const s64 ticks_to_dtk = GetDTKTicks(m_pending_blocks) + skipped_ticks - cycles_late;
   if (read_length > 0)
   {
     m_system.GetDVDThread().StartRead(read_offset, read_length, DiscIO::PARTITION_NONE,
@@ -313,6 +349,7 @@ void DVDInterface::ResetDrive(bool spinup)
   m_current_start = 0;
   m_current_length = 0;
   m_pending_blocks = 0;
+  m_silent_dtk_periods = 0;
   m_enable_dtk = false;
   m_dtk_buffer_length = 0;
 
@@ -1044,6 +1081,7 @@ void DVDInterface::ExecuteCommand(ReplyType reply_type)
           m_audio_position = m_current_start;
           m_adpcm_decoder.ResetFilter();
           m_stream = true;
+          ResumeDTK();
         }
       }
       break;

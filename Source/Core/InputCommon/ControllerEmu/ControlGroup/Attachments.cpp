@@ -3,6 +3,8 @@
 
 #include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
 
+#include <algorithm>
+
 namespace ControllerEmu
 {
 
@@ -102,6 +104,14 @@ void Attachments::UpdateReferences(ciface::ExpressionParser::ControlEnvironment&
 
   for (auto& attachment : GetAttachmentList())
     attachment->UpdateGroupsReferences(env);
+}
+
+bool Attachments::DependsOnlyOnInputs() const
+{
+  return ControlGroup::DependsOnlyOnInputs() && m_selection_setting.IsSimpleValue() &&
+         std::ranges::all_of(m_attachments, [](const auto& attachment) {
+           return attachment->DependsOnlyOnInputs();
+         });
 }
 
 }  // namespace ControllerEmu

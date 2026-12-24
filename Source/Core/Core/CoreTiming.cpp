@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -115,6 +116,7 @@ void CoreTimingManager::Init()
   // executing the first PPC cycle of each slice to prepare the slice length and downcount for
   // that slice.
   m_is_global_timer_sane = true;
+  m_current_event_time = 0;
 
   // Reset data used by the throttling system
   ResetThrottle(0);
@@ -338,6 +340,30 @@ void CoreTimingManager::RemoveAllEvents(EventType* event_type)
   RemoveEvent(event_type);
 }
 
+void CoreTimingManager::BringForward(const EventType* event_type, s64 period, u64 ticks,
+                                     u64 userdata)
+{
+  const auto event = std::ranges::find_if(m_event_queue, [&](const Event& e) {
+    return e.type == event_type && e.userdata == userdata;
+  });
+  if (event == m_event_queue.end())
+    return;
+
+  // Times until this one are over. (An event that is called late doesn't change what others see.)
+  const u64 time_done = m_is_global_timer_sane ? m_current_event_time : GetTicks();
+  const s64 earliest = static_cast<s64>(
+      std::min<u64>(std::max(ticks, time_done + 1), std::numeric_limits<s64>::max()));
+  const s64 periods = event->time > earliest ? (event->time - earliest) / period : 0;
+  if (periods == 0)
+    return;
+
+  const s64 time = event->time - periods * period;
+  event->time = time;
+  std::ranges::make_heap(m_event_queue, std::ranges::greater{});
+  if (!m_is_global_timer_sane)
+    ForceExceptionCheck(time - static_cast<s64>(GetTicks()));
+}
+
 void CoreTimingManager::ForceExceptionCheck(s64 cycles)
 {
   cycles = std::max<s64>(0, cycles);
@@ -396,6 +422,7 @@ void CoreTimingManager::Advance()
     const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Events,
                                                reinterpret_cast<uintptr_t>(evt.type));
 #endif
+    m_current_event_time = evt.time;
     evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
   }
 

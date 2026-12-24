@@ -503,6 +503,7 @@ private:
     u32 steady_guests = 0;
     bool is_data_cache_on = false;
     bool is_so_possible = false;
+    bool is_clock_usual = false;
     bool operator==(const Assumptions&) const = default;
   };
   void UpdateAssumptions();
@@ -554,6 +555,7 @@ private:
   void LogBusyBlocks();
   void LogPaths();
   void LogCalls();
+  void LogSystemCallHandler() const;
   void LogProfile();
   void LogGameState(bool is_frozen);
 
@@ -594,6 +596,8 @@ private:
     // For an fcmpu or fcmpo that's left to the branch: a cror on the way there that adds this bit
     // of the CR field (0: less, 1: greater) to its EQ bit; -1: none.
     s8 compare_or = -1;
+    // For a rlwinm that takes one bit of what a mfcr has read: that bit of the CR; -1: none.
+    s8 cr_bit = -1;
     // Where a load or store goes.
     Target target = Target::Anywhere;
     bool loads_double = false;  // lfd: the value most likely isn't a single's
@@ -632,6 +636,8 @@ private:
   void AnalyzeCalls();
   OpInfo* FindReturnAddressLoad(u32 mtlr);
   void FindCompareBranch(u32 index);
+  void FindCRBitRead(u32 index);
+  bool IsReadAfter(u32 index, u32 guest) const;
   bool IsWayBackUsual(const PPCAnalyst::CodeOp& op) const;
   void AnalyzeLoop(u32 next_pc);
   static u32 ExitAddress(const PPCAnalyst::CodeOp& op);
@@ -1252,6 +1258,7 @@ private:
   void EmitFunctionCheck(u32 function, u32 cycles);
   void FallBackToInterpreter(const PPCAnalyst::CodeOp& op, bool check_exceptions);
   void EmitInterpreterCall(UGeckoInstruction inst, const GekkoOPInfo* info);
+  void EmitSummaryOverflowCall();
   void StorePC(u32 pc, u32 npc);
 
   // Code placed after the block's main code (slow paths), reached by a branch.
@@ -1290,10 +1297,6 @@ private:
   bool CompileDcbf(UGeckoInstruction inst);
   bool CompileBranch(UGeckoInstruction inst);
   bool CompileConditionLogic(UGeckoInstruction inst);  // crand and friends, mcrf
-  bool CompileSystemRegister(UGeckoInstruction inst);
-  bool CompileMfmsr(UGeckoInstruction inst);
-  bool CompileMtmsr(UGeckoInstruction inst);
-  void EmitInterruptSwitch(UGeckoInstruction inst);
   bool CompileFloatLoadStore(UGeckoInstruction inst);
   bool CompileFloat(UGeckoInstruction inst);            // opcodes 59 and 63
   bool CompilePaired(UGeckoInstruction inst);           // opcode 4 arithmetic and moves
@@ -1301,6 +1304,41 @@ private:
 
   bool CompileShiftRightAlgebraic(UGeckoInstruction inst);
   bool CompileDivideByPowerOf2(UGeckoInstruction inst);
+
+  // --- System instructions (JitArm11_System.cpp) ---
+
+  bool IsSupervisorMode() const;
+  bool CanPassInterruptSwitches() const;
+  bool CompileSystemRegister(UGeckoInstruction inst);  // mfspr, mtspr, mftb
+  bool CompileReadXER(UGeckoInstruction inst);
+  bool CompileWriteXER(UGeckoInstruction inst);
+  bool CompileWriteHID0(UGeckoInstruction inst);
+  void EmitLoadSPR(Reg dest, u32 spr);
+  bool CompileMfmsr(UGeckoInstruction inst);
+  bool CompileMtmsr(UGeckoInstruction inst);
+  void EmitInterruptSwitch(UGeckoInstruction inst);
+  bool CompileRfi();
+  void GenerateReturnFromException();
+  bool HasUsualSystemCallHandler() const;
+  Effects GetSystemCallEffects(bool is_passed);
+  bool CompileSystemCall();
+  void InitTimeBase();
+  void SetTimeBase();
+  void UpdateTimeBase();
+  void EmitReadTimeBase();
+  bool CompileReadTimeBase(UGeckoInstruction inst);
+  void GenerateReadCR();
+  bool CompileMfcr(UGeckoInstruction inst);
+  bool CompileMtcrf(UGeckoInstruction inst);
+  bool CompileReadCRBit(UGeckoInstruction inst);
+  // Where the block goes on after the interpreter has done what the code can't.
+  enum class AfterInterpreter
+  {
+    Recheck,   // at the next instruction, by way of C++
+    SetsSO,    // the same, and XER[SO] is set now
+    Dispatch,  // at npc
+  };
+  void AddInterpreterExit(const SlowBranch& slow, AfterInterpreter after);
 
   // Integer helpers.
   void FinishResult(u32 guest, Reg reg, bool rc);  // FinishGuest, and CR0 for the Rc forms
@@ -1319,8 +1357,6 @@ private:
   Arm11Gen::Cond EmitTestCRBit(u32 bit);
   void EmitReadCRBit(u32 bit, Reg dest);
   void EmitWriteCRBit(u32 bit, Reg value, int known);
-  bool IsSupervisorMode() const;
-  bool CanPassInterruptSwitches() const;
   void EmitTakenBranch(const PPCAnalyst::CodeOp& op, u32 cycles);
   void EmitBranchToRegister(RegState* regs, u32 guest, bool link, u32 pc, u32 cycles,
                             const LiveSet& live);
@@ -1381,6 +1417,9 @@ private:
       AddAccessExit();
   }
   bool CanUseFastMemory() const;
+  bool CanUseRealAddresses() const;
+  // For a known address of a load or store: its host address, or 0 if it isn't in RAM.
+  u32 GetKnownHostAddress(u32 address) const;
   // Whether the block cache's bit set of lines with blocks can be used with the game's addresses.
   bool CanCheckForBlocks() const;
   Arm11Gen::Indexing PrepareBaseAccess(const Address& address, u32 size, Reg* base, s32* offset);
@@ -1388,6 +1427,7 @@ private:
   void LimitPlaceOffset(const Address& address, s32 limit, s32* offset);
   Reg FoldOffset(Reg base, s32* offset, s32 limit, Reg scratch);
   Reg EmitPageLookup(Reg reg, s32 offset);
+  Arm11Gen::FixupBranch EmitBranchIfNotRam(Reg guest_address);
   void EmitPrefetch(Reg base, s32 offset);
 
   // Loads leave the value in dest. byte_reverse is for lwbrx and lhbrx.
@@ -1562,6 +1602,8 @@ private:
   };
   std::vector<FarCode> m_far_code;
   const u8* m_return_point = nullptr;
+  // The end of the code that has put the time base into R2 and R3, or of a move from there.
+  const u8* m_time_base_end = nullptr;
 
   // The loads and stores of the block that may raise a data abort, and where to go on then.
   struct AccessExit
@@ -1772,6 +1814,12 @@ private:
   bool m_so_possible = false;
   bool m_clear_requested = false;
 
+  // Code only reads the time base by itself while this is 1.
+  float m_clock_factor = 1.0f;
+  // When the game set the time base, in ticks, and to what.
+  std::pair<u64, u64> m_time_base_start;
+  u64 m_known_ticks = 0;  // see JitArm11Context
+
   const u8* m_enter_code = nullptr;
   const u8* m_dispatcher = nullptr;          // goes on at pc
   const u8* m_dispatch_r0 = nullptr;         // goes on at R0
@@ -1784,6 +1832,8 @@ private:
   const u8* m_dispatcher_exit = nullptr;     // back to C++
   const u8* m_speculation_failed = nullptr;  // called with BL in front of a SpeculationExit
   const u8* m_send_gather_pipe = nullptr;    // called with BL when a block is left; keeps R0
+  const u8* m_return_from_exception = nullptr;  // called with BL at the address in R0
+  const u8* m_read_cr = nullptr;                // called with BL; R0 = the CR
   // Where a block's check goes if it fails: called with BL in front of a FormatCheck.
   const u8* m_repair_formats = nullptr;
   u8* m_full_region = nullptr;

@@ -191,8 +191,12 @@ void JitArm11::ReadCodeAhead(u16 index, int* instructions_left)
       break;
     const UGeckoInstruction inst = result.hex;
     const GekkoOPInfo* const info = PPCTables::GetOpInfo(inst, address);
-    if (info->type == OpType::Unknown || (!HasKnownSuccessor(inst, info) && !IsReturn(inst)))
+    const bool is_system_call = analyzer.IsPassedSystemCall(inst);
+    if (info->type == OpType::Unknown ||
+        (!HasKnownSuccessor(inst, info) && !IsReturn(inst) && !is_system_call))
+    {
       break;
+    }
     // This is where a program ends. Somebody may want to look at its registers.
     if (inst.OPCD == 18 && GetBranchTarget(inst, address) == address)
       break;
@@ -204,7 +208,7 @@ void JitArm11::ReadCodeAhead(u16 index, int* instructions_left)
     else
       m_looked_at.push_back({result.physical_address, end});
 
-    const Effects e = GetEffects(inst, info);
+    const Effects e = is_system_call ? GetSystemCallEffects(true) : GetEffects(inst, info);
     live |= e.in & ~decided;
     decided |= e.in | e.out;
     address += 4;

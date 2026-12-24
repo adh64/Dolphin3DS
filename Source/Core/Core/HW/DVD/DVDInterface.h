@@ -169,6 +169,10 @@ public:
   void SetDriveState(DriveState state);
   void SetDriveError(DriveError error);
 
+  // To be called when something that disc audio (DTK) needs has been switched on. While none plays,
+  // nothing is done for it.
+  void ResumeDTK();
+
   // Used by DVDThread
   void FinishExecutingCommand(ReplyType reply_type, DIInterruptType interrupt_type, s64 cycles_late,
                               std::span<const u8> data = {});
@@ -183,6 +187,9 @@ private:
   size_t ProcessDTKSamples(s16* target_samples, size_t target_block_count,
                            const std::span<const u8> audio_data);
   u32 AdvanceDTK(u32 maximum_blocks, u32* blocks_to_process);
+  bool IsDTKPlaying() const;
+  u32 GetMaximumDTKBlocks() const;
+  s64 GetDTKTicks(u32 blocks) const;
 
   void SetLidOpen();
   void UpdateInterrupts();
@@ -277,6 +284,7 @@ private:
   u64 m_next_start = 0;
   u32 m_next_length = 0;
   u32 m_pending_blocks = 0;
+  u32 m_silent_dtk_periods = 0;
   bool m_enable_dtk = false;
   u8 m_dtk_buffer_length = 0;  // TODO: figure out how this affects the regular buffer
 

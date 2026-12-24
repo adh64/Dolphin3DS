@@ -74,6 +74,10 @@ public:
 
   virtual void UpdateReferences(ciface::ExpressionParser::ControlEnvironment& env);
 
+  // Whether all inputs and settings are free of expressions that remember something or that know
+  // the time. (See ciface::ExpressionParser::Expression.)
+  virtual bool DependsOnlyOnInputs() const;
+
   void SetControlExpression(int index, const std::string& expression);
 
   void AddInput(Translatability translate, std::string name);

@@ -207,9 +207,12 @@ public:
   {
     return Unsupported(ioctlv);
   }
-  // Called about 1500 times per second while the device is open, if it overrides this.
+  // Called up to 1500 times per second while the device is open, if it overrides this.
   virtual void Update() { m_has_updates = false; }
   bool HasUpdates() const { return m_has_updates; }
+  // The time in ticks from which on Update() has something to do again, as long as the emulated
+  // software doesn't use the device before. Earlier updates may be left out.
+  virtual u64 GetNextUpdateTime() const { return 0; }
   virtual void UpdateWantDeterminism(bool new_want_determinism) {}
   virtual DeviceType GetDeviceType() const { return m_device_type; }
   virtual bool IsOpened() const { return m_is_active; }

@@ -36,6 +36,7 @@ public:
 
   std::optional<IPCReply> IOCtl(const IOCtlRequest& request) override;
   void Update() override;
+  u64 GetNextUpdateTime() const override;
 
 private:
   struct AsyncTask
@@ -53,6 +54,7 @@ private:
   template <typename Method, typename Request>
   std::optional<IPCReply> LaunchAsyncTask(Method method, const Request& request)
   {
+    ++m_num_async_tasks;
     m_work_queue.EmplaceItem(AsyncTask{request, std::bind(method, this, request)});
     return std::nullopt;
   }
@@ -114,6 +116,8 @@ private:
   std::mutex m_async_reply_lock;
   std::mutex m_scheduler_buffer_lock;
   std::queue<AsyncReply> m_async_replies;
+  // Tasks whose replies haven't been sent yet. (Only the CPU thread uses this.)
+  u32 m_num_async_tasks = 0;
   u32 m_error_count = 0;
   std::array<u32, 256> m_scheduler_buffer{};
   std::shared_ptr<NetKDTimeDevice> m_time_device;

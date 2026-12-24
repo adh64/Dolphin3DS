@@ -28,6 +28,8 @@ constexpr ControlState TOUCH_RANGE_Y = 120.0;
 
 struct State
 {
+  bool operator==(const State&) const = default;
+
   u32 held = 0;
   s16 circle_x = 0;
   s16 circle_y = 0;
@@ -140,6 +142,11 @@ public:
       state.touch_y = static_cast<s16>(120 - touch.py);
     }
 
+    // A game asks far more often than somebody presses a button.
+    m_has_changed_inputs = state != m_state;
+    if (!m_has_changed_inputs)
+      return Core::DeviceRemoval::Keep;
+
     m_state = state;
     m_neg.circle_x = static_cast<s16>(-m_state.circle_x);
     m_neg.circle_y = static_cast<s16>(-m_state.circle_y);
@@ -150,6 +157,7 @@ public:
 
     return Core::DeviceRemoval::Keep;
   }
+  bool MayHaveChangedInputs() const override { return m_has_changed_inputs; }
 
 private:
   // The position of a stick is never quite still. Without these small changes, an emulated Wii
@@ -165,6 +173,7 @@ private:
 
   State m_state;
   State m_neg;  // Negated axes, so each direction is a separate 0..1 input.
+  bool m_has_changed_inputs = false;
 };
 
 class InputBackend final : public ciface::InputBackend

@@ -180,14 +180,17 @@ $(eval $(call program,ahead,$(COMMAND_READER) $(addprefix VideoCommon/, AsyncReq
 
 $(eval $(call program,frameskip,./frameskip/test_frameskip,$(FLAGS_64),))
 
-# ---- Timed events and the FIFO, against the code from before the port ----
+# ---- Timed events, IOS and the FIFO, against the code from before the port ----
 
 ORIGINAL_FILES := AudioCommon/Mixer.cpp AudioCommon/Mixer.h \
   $(addprefix Core/, CoreTiming.cpp CoreTiming.h DSP/DSPAccelerator.cpp \
     DSP/DSPAccelerator.h) \
-  $(foreach name, AudioInterface DSP GPFifo ProcessorInterface SystemTimers VideoInterface, \
-    Core/HW/$(name).cpp Core/HW/$(name).h) \
-  Core/HW/DSPHLE/UCodes/AXVoice.h VideoCommon/CommandProcessor.cpp VideoCommon/CommandProcessor.h
+  $(foreach name, AudioInterface DSP DVD/DVDInterface GPFifo ProcessorInterface SystemTimers \
+      VideoInterface, Core/HW/$(name).cpp Core/HW/$(name).h) \
+  Core/HW/DSPHLE/UCodes/AXVoice.h Core/IOS/Device.h Core/IOS/IOS.cpp Core/IOS/IOS.h \
+  Core/IOS/Network/KD/NetKDRequest.h \
+  $(foreach name, BTEmu WiimoteDevice, $(addprefix Core/IOS/USB/Bluetooth/$(name), .cpp .h)) \
+  VideoCommon/CommandProcessor.cpp VideoCommon/CommandProcessor.h
 # (This file has the list of them.)
 $(ORIGINAL)/done: $(HERE)/original.patch $(HERE)/Makefile
 	@mkdir -p $(sort $(dir $(addprefix $(ORIGINAL)/,$(ORIGINAL_FILES))))
@@ -202,11 +205,22 @@ TIMING := $(addprefix Core/, CoreTiming HW/AudioInterface HW/DSP HW/ProcessorInt
   HW/SystemTimers HW/VideoInterface)
 TIMING_REST := $(addprefix Core/, CPUThreadConfigCallback Config/GraphicsSettings \
   Config/MainSettings HW/MMIO) $(addprefix ./timing/, active_config stubs sysconf test_timing)
-$(eval $(call program,timing,$(TIMING) $(TIMING_REST),$(FLAGS_32) $(ON_3DS) -DNEW_CODE, \
-  $(LINK_32),$(COMMON_OBJECTS)))
-$(eval $(call program,timing-original,$(addprefix original/,$(TIMING)) $(TIMING_REST), \
-  -I$(ORIGINAL) $(FLAGS_32) $(ON_3DS),$(LINK_32),$(COMMON_OBJECTS)))
+TIMING_DISC := Core/HW/DVD/DVDInterface
+$(eval $(call program,timing,$(TIMING) $(TIMING_DISC) Core/HW/StreamADPCM $(TIMING_REST), \
+  $(FLAGS_32) $(ON_3DS) -DNEW_CODE,$(LINK_32),$(COMMON_OBJECTS)))
+$(eval $(call program,timing-original,$(addprefix original/,$(TIMING) $(TIMING_DISC)) \
+  Core/HW/StreamADPCM $(TIMING_REST),-I$(ORIGINAL) $(FLAGS_32) $(ON_3DS),$(LINK_32), \
+  $(COMMON_OBJECTS)))
 $(objects-timing-original): | $(ORIGINAL)/done
+
+IOS := $(TIMING) $(addprefix Core/IOS/USB/Bluetooth/, BTEmu WiimoteDevice)
+IOS_REST := $(filter-out ./timing/test_timing,$(TIMING_REST)) ./ios/kernel ./ios/test_ios \
+  $(addprefix Core/, HW/WII_IPC IOS/Device IOS/USB/Common IOS/USB/USBV0 IOS/VersionInfo)
+$(eval $(call program,ios,$(IOS) $(IOS_REST),$(FLAGS_32) $(ON_3DS) -DWITH_IOS, \
+  $(LINK_32),$(COMMON_OBJECTS)))
+$(eval $(call program,ios-original,$(addprefix original/,$(IOS)) $(IOS_REST), \
+  -I$(ORIGINAL) $(FLAGS_32) $(ON_3DS) -DWITH_IOS,$(LINK_32),$(COMMON_OBJECTS)))
+$(objects-ios-original): | $(ORIGINAL)/done
 
 FIFO := Core/HW/GPFifo VideoCommon/CommandProcessor
 FIFO_REST := Core/HW/MMIO Core/HW/ProcessorInterface ./fifo/stubs ./fifo/test_fifo

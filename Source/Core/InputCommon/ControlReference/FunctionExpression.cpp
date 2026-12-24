@@ -65,6 +65,7 @@ private:
 
   ControlState GetValue() override { return 1.0 - GetArg(0).GetValue(); }
   void SetValue(ControlState value) override { GetArg(0).SetValue(1.0 - value); }
+  bool DependsOnlyOnInputs() const override { return GetArg(0).DependsOnlyOnInputs(); }
 };
 
 // usage: abs(expression)
@@ -780,6 +781,11 @@ void FunctionExpression::SetArguments(std::vector<std::unique_ptr<Expression>>&&
 }
 
 Expression& FunctionExpression::GetArg(u32 number)
+{
+  return *m_args[number];
+}
+
+const Expression& FunctionExpression::GetArg(u32 number) const
 {
   return *m_args[number];
 }

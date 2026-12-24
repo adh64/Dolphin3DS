@@ -45,6 +45,7 @@ This file mainly deals with the [Drive I/F], however [AIDFR] controls
 #include "Common/CommonTypes.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/DSP.h"
+#include "Core/HW/DVD/DVDInterface.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/HW/SystemTimers.h"
@@ -259,6 +260,8 @@ void AudioInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
 
           core_timing.RemoveEvent(ai.m_event_type_ai);
           core_timing.ScheduleEvent(ai.GetAIPeriod(), ai.m_event_type_ai);
+
+          system.GetDVDInterface().ResumeDTK();
         }
 
         // AI Interrupt

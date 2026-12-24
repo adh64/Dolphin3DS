@@ -95,9 +95,8 @@ int main(int argc, char** argv)
                   Guest::Demangle(names[order[i]].second).substr(0, 130).c_str());
   };
   cpu.Call(g.Find("ControllerInterface::UpdateInput()"), {ci});
-  cpu.Call(g.Find("WiimoteEmu::Wiimote::BuildDesiredWiimoteState("), {remote, state, 1});
+  cpu.Call(g.Find("WiimoteEmu::Wiimote::PrepareInput("), {remote, state, 1});
   measure("UpdateInput", g.Find("ControllerInterface::UpdateInput()"), {ci}, 4);
-  measure("BuildDesiredWiimoteState", g.Find("WiimoteEmu::Wiimote::BuildDesiredWiimoteState("),
-          {remote, state, 1}, 4);
+  measure("PrepareInput", g.Find("WiimoteEmu::Wiimote::PrepareInput("), {remote, state, 1}, 4);
   return 0;
 }

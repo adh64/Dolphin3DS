@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 
+#include "Common/CommonTypes.h"
 #include "InputCommon/ControllerInterface/CoreDevice.h"
 
 namespace ciface::ExpressionParser
@@ -177,9 +178,19 @@ public:
   virtual int CountNumControls() const = 0;
   virtual void UpdateReferences(ControlEnvironment& finder) = 0;
 
+  // Whether the value stays the same as long as no input of a device changes, and GetChangeCount()
+  // neither. That isn't so for expressions that remember something, or that know the time.
+  virtual bool DependsOnlyOnInputs() const { return false; }
+
   // Perform any side effects and return Expression to be SetValue'd.
   virtual Expression* GetLValue();
 };
+
+// Goes up whenever a control or setting may have another value although no input of a device has
+// changed: with each new expression and setting, with other devices, and when a hotkey begins or
+// stops to suppress other controls.
+u32 GetChangeCount();
+void CountChange();
 
 class ParseResult
 {

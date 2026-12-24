@@ -22,13 +22,15 @@ class System;
 namespace CoreTiming
 {
 class CoreTimingManager;
-}
+struct Globals;
+}  // namespace CoreTiming
 namespace GPFifo
 {
 class GPFifoManager;
 }
 namespace PowerPC
 {
+class ExceptionHistory;
 class MMU;
 class PowerPCManager;
 }  // namespace PowerPC
@@ -39,13 +41,20 @@ struct alignas(32) JitArm11Context
   template <typename T>
   using BigEndian = PowerPC::BigEndian<T>;
 
+  // For the time base (see JitArm11_System.cpp): what it was at a time that's not too long ago (the
+  // low word comes first), and the low word of that time, in ticks.
+  BigEndian<const CoreTiming::Globals*> timing{};
+  BigEndian<u32> known_ticks{};
+  BigEndian<u32> time_scale{};
+  std::array<BigEndian<u32>, 2> known_time{};
+  BigEndian<PowerPC::ExceptionHistory*> exceptions{};
   // r2 and r13 point at up to 64 KiB of global variables each, from 32 KiB before them on. While
   // they point at MEM1, these are the host addresses of every 2 KiB of that. So there's one for
   // each variable from where all loads and stores but those of halfwords reach it.
   static constexpr u32 GLOBALS_STEP = 0x800;
   static constexpr u32 GLOBALS_START = 0x8000;
   using Globals = std::array<BigEndian<u32>, 2 * GLOBALS_START / GLOBALS_STEP>;
-  std::array<Globals, 2> globals{};
+  alignas(32) std::array<Globals, 2> globals{};
   BigEndian<const void*> dispatch_table{};
   BigEndian<const void*> host_page_table{};
   // JitBaseBlockCache::GetBlockBitSet()

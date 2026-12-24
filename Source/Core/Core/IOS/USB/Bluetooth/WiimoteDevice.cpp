@@ -3,6 +3,7 @@
 
 #include "Core/IOS/USB/Bluetooth/WiimoteDevice.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -300,6 +301,17 @@ void WiimoteDevice::Reset()
   SetBasebandState(BasebandState::Inactive);
   m_hid_state = HIDState::Inactive;
   m_channels = {};
+}
+
+bool WiimoteDevice::NeedsUpdate(bool can_connect) const
+{
+  if (m_baseband_state == BasebandState::RequestConnection)
+    return can_connect;
+  if (!IsConnected())
+    return false;
+  return m_hid_state == HIDState::Linking || std::ranges::any_of(m_channels, [](const auto& entry) {
+           return entry.second.IsAccepted() && entry.second.state == SChannel::State::Inactive;
+         });
 }
 
 void WiimoteDevice::Update()

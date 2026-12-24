@@ -136,9 +136,21 @@ ControllerEmu::ControlGroup* GCPad::GetGroup(PadGroup group)
 
 GCPadStatus GCPad::GetInput() const
 {
+  const auto lock = GetStateLock();
+
+  const std::optional<InputVersion> inputs = GetInputVersion();
+  if (!inputs || inputs != m_last_inputs)
+  {
+    m_last_status = ReadInput();
+    m_last_inputs = inputs;
+  }
+  return m_last_status;
+}
+
+GCPadStatus GCPad::ReadInput() const
+{
   using ControllerEmu::MapFloat;
 
-  const auto lock = GetStateLock();
   GCPadStatus pad = {};
 
   if (!(m_always_connected_setting.GetValue() || IsDefaultDeviceConnected() ||

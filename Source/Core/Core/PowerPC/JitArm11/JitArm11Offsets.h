@@ -40,6 +40,12 @@ constexpr s32 SPROffset(u32 spr)
   return PPCSTATE_OFF(spr) + static_cast<s32>(spr * 4);
 }
 
+// The bits of a CR field's 64-bit value (see ConditionRegister.h) in its high word.
+constexpr u32 CR_HIGH_SO = 1U << (PowerPC::CR_EMU_SO_BIT - 32);
+constexpr u32 CR_HIGH_NOT_GT = 1U << (63 - 32);
+constexpr u32 CR_HIGH_LT = 1U << (PowerPC::CR_EMU_LT_BIT - 32);
+constexpr u32 CR_HIGH_NOT_ZERO = 1;  // means nothing by itself, but keeps the value from being 0
+
 // The guest registers of the register cache: r0-r31, CTR, LR.
 constexpr s32 GuestOffset(u32 guest)
 {
@@ -67,7 +73,7 @@ constexpr s32 SingleOffset(u32 fpr, u32 half)
 static_assert(CROffset(0) == 0 && CROffset(7) < 256);
 static_assert(FPROffset(0) >= -1020 && FPROffset(32) <= 1020);
 static_assert(SingleOffset(0, 1) == SingleOffset(0, 0) + 4, "VLDR.64 has to get both singles");
-static_assert(CTX_OFF(integer_high_word) >= -1020 && CTX_OFF(globals) > -4096);
+static_assert(CTX_OFF(integer_high_word) >= -1020 && CTX_OFF(timing) > -4096);
 static_assert(GuestOffset(0) >= -255 && GuestOffset(0) % 8 == 0, "for LDRD and STRD");
 static_assert(GuestOffset(32) < 4096 && GuestOffset(33) < 4096);
 static_assert(PPCSTATE_OFF(pc) > -4096 && PPCSTATE_OFF(downcount) < 4096);

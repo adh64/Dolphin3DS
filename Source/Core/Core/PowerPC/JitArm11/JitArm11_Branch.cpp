@@ -1,8 +1,8 @@
 // Copyright 2026 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Compares, branches, condition register logic and system registers. Everything here must give
-// exactly the results of Interpreter_Branch.cpp, Interpreter_Integer.cpp (the compares) and
+// Compares, branches and condition register logic. Everything here must give exactly the results of
+// Interpreter_Branch.cpp, Interpreter_Integer.cpp (the compares) and
 // Interpreter_SystemRegisters.cpp; what isn't handled returns false and runs through the
 // interpreter instead.
 
@@ -22,12 +22,6 @@ using namespace JitArm11Offsets;
 
 namespace
 {
-// The bits of a CR field's 64-bit value (see ConditionRegister.h) in its high word.
-constexpr u32 CR_HIGH_SO = 1U << (PowerPC::CR_EMU_SO_BIT - 32);
-constexpr u32 CR_HIGH_NOT_GT = 1U << (63 - 32);
-constexpr u32 CR_HIGH_LT = 1U << (PowerPC::CR_EMU_LT_BIT - 32);
-constexpr u32 CR_HIGH_NOT_ZERO = 1;  // means nothing by itself, but keeps the value from being 0
-
 // What a bit of the CR field means for the flags of an FP compare. or_bit: a bit that a cror added
 // to the EQ bit, or -1.
 constexpr Cond FloatCondition(u32 bit, s8 or_bit)
@@ -657,161 +651,5 @@ bool JitArm11::CompileConditionLogic(UGeckoInstruction inst)
     return false;
   }
   EmitWriteCRBit(inst.CRBD, R0, -1);
-  return true;
-}
-
-// --- System registers ---
-
-namespace
-{
-// SPRs that are plain memory for mtspr: nothing happens when they change.
-bool IsPlainSPRToWrite(u32 spr)
-{
-  return spr == SPR_SRR0 || spr == SPR_SRR1 || (spr >= SPR_SPRG0 && spr <= SPR_SPRG3) ||
-         spr == SPR_DSISR || spr == SPR_DAR || (spr >= SPR_GQR0 && spr < SPR_GQR0 + 8) ||
-         spr == SPR_DMAU;
-}
-
-// SPRs that mfspr just reads.
-bool IsPlainSPRToRead(u32 spr)
-{
-  return IsPlainSPRToWrite(spr) || spr == SPR_HID0 || spr == SPR_HID1 || spr == SPR_HID2 ||
-         spr == SPR_HID4 || spr == SPR_PVR || spr == SPR_L2CR || spr == SPR_DMAL ||
-         (spr >= SPR_IBAT0U && spr <= SPR_DBAT3L) || spr == SPR_SDR;
-}
-}  // namespace
-
-bool JitArm11::CompileSystemRegister(UGeckoInstruction inst)
-{
-  const u32 spr = GetSPR(inst);
-  const bool read = inst.SUBOP10 == 339;  // mfspr
-  if (spr == SPR_LR || spr == SPR_CTR)
-  {
-    const u32 guest = spr == SPR_LR ? GUEST_LR : GUEST_CTR;
-    if (m_info->restores_return_address)
-      FinishConstant(GUEST_LR, m_followed_calls[m_info->call].return_address);
-    else
-      CopyGuest(read ? inst.RD : guest, read ? guest : inst.RD);
-    return true;
-  }
-  if (spr > 1023 || SPROffset(spr) >= 4096)
-    return false;
-  if (read)
-  {
-    if (!IsPlainSPRToRead(spr) || !IsSupervisorMode())
-      return false;
-    const Reg d = DestGuest(inst.RD, R0);
-    LDR(d, PPC_REG, SPROffset(spr));
-    REV(d, d);
-    FinishGuest(inst.RD, d);
-    return true;
-  }
-  if (!IsPlainSPRToWrite(spr) || !IsSupervisorMode())
-    return false;
-  REV(R3, ReadGuest(inst.RD, R0));
-  STR(R3, PPC_REG, SPROffset(spr));
-  if (spr >= SPR_GQR0 && spr < SPR_GQR0 + 8)
-  {
-    const u32 gqr = spr - SPR_GQR0;
-    m_gqr_checked &= ~(1U << gqr);
-    if (IsConstant(inst.RD))
-    {
-      m_gqr_checked |= 1U << gqr;
-      m_gqr_value[gqr] = ConstantValue(inst.RD);
-    }
-  }
-  return true;
-}
-
-// In user mode the interpreter raises an exception for these instructions. Games never leave
-// supervisor mode, so generated code only checks when compiling.
-bool JitArm11::IsSupervisorMode() const
-{
-  return m_ppc_state.msr.PR == 0;
-}
-
-// Whether blocks may go on after an mtmsr that changes nothing but EE. CompileMtmsr mustn't refuse
-// it then.
-bool JitArm11::CanPassInterruptSwitches() const
-{
-  return !bJITOff && !bJITSystemRegistersOff && IsSupervisorMode();
-}
-
-bool JitArm11::CompileMfmsr(UGeckoInstruction inst)
-{
-  if (!IsSupervisorMode())
-    return false;
-  const Reg d = DestGuest(inst.RD, R0);
-  LDR(d, PPC_REG, PPCSTATE_OFF(msr));
-  REV(d, d);
-  FinishGuest(inst.RD, d);
-  return true;
-}
-
-// OSDisableInterrupts and OSRestoreInterrupts, called all the time, change nothing but EE.
-void JitArm11::EmitInterruptSwitch(UGeckoInstruction inst)
-{
-  const u32 next_pc = js.op->address + 4;
-  const u32 cycles = js.downcountAmount;
-  const Reg value = ReadGuest(inst.RS, R0);
-  REV(R3, value);
-  STR(R3, PPC_REG, PPCSTATE_OFF(msr));
-  if (js.op->turnsInterruptsOff)
-    return;
-
-  // With interrupts on, pending exceptions are taken here.
-  UReg_MSR ee{};
-  ee.EE = 1;
-  TST(value, Operand2::Imm(ee.Hex));
-  LDR(R2, PPC_REG, PPCSTATE_OFF(Exceptions), CC_NE);
-  CMP(R2, Operand2::Imm(0), CC_NE);
-  const SlowBranch pending = BranchToSlow(CC_NE);
-  AddFarCode(pending.branch, [this, regs = pending.regs, compares = m_compares, next_pc, cycles] {
-    EmitPendingCompares(compares, regs);
-    EmitExceptionExit(regs, next_pc, cycles);
-  });
-}
-
-bool JitArm11::CompileMtmsr(UGeckoInstruction inst)
-{
-  if (!js.op->canEndBlock)
-  {
-    EmitInterruptSwitch(inst);
-    return true;
-  }
-  if (!IsSupervisorMode() || js.op->branchAction != PPCAnalyst::BranchAction::Normal)
-    return false;
-
-  UReg_MSR ee{};
-  ee.EE = 1;
-  const u32 pc = js.op->address;
-  const u32 cycles = js.downcountAmount;
-  FlushRegs();
-  const Reg value = ReadGuest(inst.RS, R0);
-  LDR(R1, PPC_REG, PPCSTATE_OFF(msr));
-  REV(R1, R1);
-  EOR(R2, value, Op(R1));
-  BICS(R2, R2, Operand2::Imm(ee.Hex));
-  const SlowBranch other_bits = BranchToSlow(CC_NE);
-  // With interrupts on, pending exceptions are taken here.
-  LDR(R2, PPC_REG, PPCSTATE_OFF(Exceptions));
-  TST(value, Operand2::Imm(ee.Hex));
-  MOV(R2, Operand2::Imm(0), CC_EQ);
-  CMP(R2, Operand2::Imm(0));
-  const SlowBranch pending = BranchToSlow(CC_NE);
-  REV(R3, value);
-  STR(R3, PPC_REG, PPCSTATE_OFF(msr));
-
-  const auto interpret = [this, inst, info = js.op->opinfo, pc, cycles](const RegState& regs) {
-    EmitExitStores(regs, LIVE_ALL);  // before the call, which doesn't keep all registers
-    StorePC(pc, pc + 4);
-    EmitInterpreterCall(inst, info);
-    EmitSubtractCycles(cycles);
-    BL(m_dispatch_npc);
-  };
-  AddFarCode(other_bits.branch, [interpret, regs = other_bits.regs] { interpret(regs); });
-  AddFarCode(pending.branch, [interpret, regs = pending.regs] { interpret(regs); });
-  EmitExit(m_regs, pc + 4, cycles, LIVE_ALL);
-  m_block_ended = true;
   return true;
 }

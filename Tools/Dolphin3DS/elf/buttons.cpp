@@ -148,7 +148,7 @@ int main(int argc, char** argv)
       cpu.Call(g.Find("ControllerInterface::UpdateInput()"), {ci});
       const u32 state = g.Allocate(512);
       std::memset(cpu.mem + state, 0, 512);
-      cpu.Call(g.Find("WiimoteEmu::Wiimote::BuildDesiredWiimoteState("), {remote, state, 1});
+      cpu.Call(g.Find("WiimoteEmu::Wiimote::PrepareInput("), {remote, state, 1});
       if (cpu.failed)
         std::exit(1);
       const u32 seen = cpu.Read<u16>(state);

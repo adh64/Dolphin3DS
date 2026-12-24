@@ -41,6 +41,8 @@ public:
 
   // Called every BluetoothEmu::Update.
   void Update();
+  // Whether Update() has something to do.
+  bool NeedsUpdate(bool can_connect) const;
 
   // Called every ~200hz.
   enum class NextUpdateInputCall

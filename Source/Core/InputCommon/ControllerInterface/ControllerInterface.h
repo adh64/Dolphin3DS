@@ -103,6 +103,8 @@ public:
   void PlatformPopulateDevices(const std::function<void()>& callback);
   bool IsInit() const { return m_is_init; }
   void UpdateInput();
+  // Goes up with each UpdateInput() that may have changed an input.
+  u32 GetInputChangeCount() const { return m_input_change_count.load(std::memory_order_acquire); }
 
   // Set adjustment from the full render window aspect-ratio to the drawn aspect-ratio.
   // Used to fit mouse cursor inputs to the relevant region of the render window.
@@ -141,6 +143,7 @@ private:
   WindowSystemInfo m_wsi;
   std::atomic<float> m_aspect_ratio_adjustment = 1;
   std::atomic<bool> m_requested_mouse_centering = false;
+  std::atomic<u32> m_input_change_count = 0;
 
   std::vector<std::unique_ptr<ciface::InputBackend>> m_input_backends;
 };

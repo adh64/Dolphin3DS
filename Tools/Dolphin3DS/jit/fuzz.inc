@@ -1210,7 +1210,7 @@ struct Gen
     u32 g[4];
     distinct(g);
     const u32 some = r.P(60) ? 0 : r.R(1, 3);
-    switch (r.U(20))
+    switch (r.U(21))
     {
     case 0:
     case 1:
@@ -1414,7 +1414,7 @@ struct Gen
       constant(g[0], D(24, 9, 10, r.P(50) ? 8 : r.U(3)));
       E(D(15, g[1], 0, 0x8000));
       E(D(36, g[0], g[1], 0xC04));
-      E(D(14, g[1], g[1], 0xC04));
+      Needed(D(14, g[1], g[1], 0xC04));  // (Without it, another line of the cache is cleared.)
       E(X(31, 0, 0, g[1], 54));
       E(X(31, 0, 0, g[1], 982));
       E(X(19, 0, 0, 0, 150));
@@ -1424,7 +1424,68 @@ struct Gen
         call();
       break;
     }
+    case 20:  // real addresses for a moment
+    {
+      const u32 old = g[0], pointer = g[1] != 0 ? g[1] : g[3], off = g[2];
+      static constexpr u32 bases[] = {1, 14, 16, 16, 17, 19, 31};
+      const u32 base = r.Pick(bases);
+      rlwinm(pointer, base, 0, 2, 31);
+      E(X(31, old, 0, 0, 83));
+      rlwinm(off, old, 0, 28, 26);
+      E(X(31, off, 0, 0, 146));
+      E(X(19, 0, 0, 0, 150));
+      for (u32 n = r.R(1, 6); n > 0; --n)
+        RealAccess(base, pointer, old);
+      E(X(31, old, 0, 0, 146));
+      E(X(19, 0, 0, 0, 150));
+      break;
     }
+    }
+  }
+
+  // A load or store with data translation off. The pointer's real address is in a register, and
+  // another one has the old MSR.
+  void RealAccess(u32 base, u32 pointer, u32 old)
+  {
+    u32 dest;
+    do
+      dest = Free();
+    while (dest == pointer || dest == old);
+    if (r.P(20))  // the places that interrupt handlers use
+    {
+      const u32 address = 0x80 + r.U(16) * 4;
+      E(r.P(50) ? D(32, dest, 0, address) : D(36, Src(), 0, address));
+      return;
+    }
+    const bool is_pipe = base == 31;  // only for stores
+    if (r.P(15) && !int_only && !is_pipe)
+    {
+      const u32 size = r.P(50) ? 4 : 8;
+      E(D((size == 4 ? 48 : 50) + (r.P(50) ? 0 : 4), F(), pointer, Disp(base, size)));
+      return;
+    }
+    static constexpr u32 pipe_stores[] = {36, 38, 44};
+    static constexpr u32 stores[] = {36, 36, 38, 44, 37, 39, 45};
+    static constexpr u32 loads[] = {32, 32, 34, 40, 42, 33, 35, 41, 43};
+    static constexpr u32 indexed_stores[] = {151, 215, 407, 662, 918};
+    static constexpr u32 indexed_loads[] = {23, 87, 279, 343, 534, 790};
+    if (is_pipe)
+    {
+      E(D(r.Pick(pipe_stores), Src(), pointer, 0));
+      return;
+    }
+    const bool is_store = r.P(50);
+    if (r.P(20))
+    {
+      E(X(31, is_store ? Src() : dest, pointer, 21,
+          is_store ? r.Pick(indexed_stores) : r.Pick(indexed_loads)));
+      return;
+    }
+    const u32 op = is_store ? r.Pick(stores) : r.Pick(loads);
+    // (Pointers move by whole words: the rest goes on working with them.)
+    const bool moves = (op & 1) != 0;
+    const s32 offset = moves ? (r.U(64) - 32) * 4 : Disp(base, r.P(75) ? 4 : 1);
+    E(D(op, is_store ? Src() : dest, pointer, offset));
   }
 
   void Items(u32 count, u32 depth)

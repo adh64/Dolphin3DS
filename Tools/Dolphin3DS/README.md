@@ -39,7 +39,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | --- | --- |
 | `jit-programs-*` | C and C++ programs from GCC and Clang with different settings, and random ones from [Csmith](https://github.com/csmith-project/csmith). They run with Dolphin's interpreter and with the real JIT, whose ARM11 code runs in a small simulator. Registers and memory have to be the same |
 | `jit-system-*` | A small operating system with threads, interrupts, timers and exceptions, written the way the GameCube's is, and a player for made-up sounds that's written the way games' sound libraries are. Both check themselves |
-| `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers. Some programs have many accesses to arrays, with addresses that come from an index or from pointers that move. In others, functions with stack frames call each other, and some use global variables |
+| `jit-random-*` | Random instructions, also those that compilers never use, with difficult numbers. Some programs have many accesses to arrays, with addresses that come from an index or from pointers that move. In others, functions with stack frames call each other, some use global variables, and some do what operating systems do: exceptions, system calls, special registers, interrupts switched off and on |
 | `jit-frames` | [Boost](../../docs/How-It-Works.md#boost) with three small games that draw the way real ones do. The functions that only draw have to be skipped, and those that only prepare a picture, but none of the others, and everything else in the games has to stay as it was. In one of them, with several scenes, Boost also has to notice the objects that it doesn't know yet. Another one prepares each picture while it draws the one before. They run again and again: when Boost already knows them, while it's switched off and on, and with addresses that don't exist |
 | `jit-waits` | Loops in which a game waits for an interrupt, in different ways. The JIT has to skip that time, but not in loops that do something meanwhile |
 | `jit-formats` | Loops with matrices and vectors that get NaNs, tiny numbers or doubles at first, where single floats are usual. The JIT must never leave them to the interpreter, and has to be as fast as ever once the numbers are usual again |
@@ -59,6 +59,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `commands`, `commands-ahead` | The fast reader for the game's graphics commands does the same as Dolphin's, in the same order |
 | `ahead` | Made-up games and the video core on two real threads, with the games running ahead of the video, also past the places where they make the GPU stop. Some of them don't like that |
 | `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port |
+| `ios` | A made-up game that finds Wii Remotes through the emulated IOS, reads their input and sends them reports, with pauses and mistakes. IOS leaves out the updates in which nothing would happen, but has to give the same answers at the same times as with the code from before the port |
 | `mixer` | A made-up game with sound: mixing on another core has to give the same memory, mails and interrupts as mixing right away |
 | `output` | What goes to the 3DS's speakers. Made-up sounds of all sources come and go, at times too slowly. The mixer has to make the same of them as Dolphin's, but silent sources may not take any time |
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
@@ -89,7 +90,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | `vertices` | The third argument is how many failures it shows |
 | `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |
 | `app FOLDER PICTURES` | Saves pictures of all screens in the folder `PICTURES`. `FOLDER` is the SD card. It gets deleted first |
-| `timing`, `fifo` | `CASE=n` with `OPS=1` (`timing`), `DUMP=n` with `OPS=1` (`fifo`) |
+| `timing`, `fifo`, `ios` | `CASE=n` with `OPS=1` (`timing`) or `SHOW=1` (`ios`), `DUMP=n` with `OPS=1` (`fifo`) |
 | `start ELF CIA SD_CARD` | When the time is up, it prints what each thread is waiting for, and the functions on its stack. The SD card stays in the folder `dolphin3ds-tests` for temporary files, with the app's `dolphin.log` |
 
 One more test needs the log of a real game: `jit game SEED COUNT dolphin.log` calls each function that the
@@ -134,7 +135,8 @@ env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost
 ```
 
 The last two run functions of the finished 3DS build, so they need one. `wii-remote ELF` prints what the
-emulated Wii Remote reports for a random sequence of buttons, to compare two builds.
+emulated Wii Remote and GameCube controller report for a random sequence of buttons and settings, to compare
+two builds.
 
 ## Tools
 
@@ -174,6 +176,6 @@ Three differences are known and allowed for:
 | `vertices`, `copies`, `commands`, `ahead`, `frameskip` | Video |
 | `mixer`, `output`, `voices` | Sound |
 | `app` | The app's own screens, with stand-ins for libctru and for the parts of Dolphin that run a game |
-| `timing`, `fifo`, `original.patch` | Tests against the code from before the port. The patch makes that compile in here |
+| `timing`, `fifo`, `ios`, `original.patch` | Tests against the code from before the port. The patch makes that compile in here |
 | `elf` | Runs functions of the finished 3DS build, or the app until it shows the list of games, one ARM instruction at a time. `kernel.h` stands in for the 3DS's system |
 | `libraries` | Stand-ins for the few things that the tests need from other libraries |

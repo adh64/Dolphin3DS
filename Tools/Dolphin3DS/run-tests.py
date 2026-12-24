@@ -33,14 +33,15 @@ JIT_SETTINGS = {
 }
 
 # What there's more of in random programs, in percent: accesses to arrays and loops with pointers,
-# or short branches, or functions with a stack frame, which call others. The last ones keep to the
-# rules for function calls, start in the interpreter, and only sometimes take the usual path of their
-# hot blocks.
+# or short branches, or functions with a stack frame, which call others, or what operating systems
+# do, such as exceptions and special registers. The fourth ones keep to the rules for function calls,
+# start in the interpreter, and only sometimes take the usual path of their hot blocks.
 RANDOM_PROGRAMS = [
     {"FRAMES": "80"},
     {"ARRAYS": "50"},
     {"ARRAYS": "40", "SKIPS": "20"},
     {"ABI": "1", "FIRSTRUNS": "1", "FRAMES": "50", "HISTORY": "60"},
+    {"SYSTEM": "35", "SKIPS": "10"},
 ]
 
 # After LEARN percent of the frames, it finds out what can be skipped.
@@ -126,11 +127,11 @@ def tests(programs, guests, elf, scale, seed):
             program(
                 "jit",
                 "fuzz",
-                str(seed + 1000 * (4 * i + k)),
+                str(seed + 1000 * (len(JIT_SETTINGS) * k + i)),
                 count(250),
-                settings=settings | RANDOM_PROGRAMS[k],
+                settings=settings | more,
             )
-            for k in range(4)
+            for k, more in enumerate(RANDOM_PROGRAMS)
         ]
 
     # (Unoptimized code is too slow for so many interrupts.)
@@ -190,11 +191,11 @@ def tests(programs, guests, elf, scale, seed):
         program("commands", "check", count(100), s, settings={"AHEAD": "1"}) for s in seeds
     ]
     yield "ahead", [program("ahead", s, count(60), "500") for s in seeds]
-    for name in ("fifo", "timing"):
+    for name, *length in (("fifo", "300"), ("timing", "300"), ("ios",)):
         yield name, [
             Run(
-                [programs / name, s, count(500), "300"],
-                same_as=[programs / f"{name}-original", s, count(500), "300"],
+                [programs / name, s, count(500), *length],
+                same_as=[programs / f"{name}-original", s, count(500), *length],
             )
             for s in seeds
         ]

@@ -246,6 +246,8 @@ private:
   bool IsUpright() const;
 
   Extension* GetActiveExtension() const;
+  // The one that the user wants. It becomes the active one with the next Update().
+  Extension* GetSelectedExtension() const;
   Extension* GetNoneExtension() const;
 
   struct ReadRequest
@@ -354,5 +356,8 @@ private:
   MotionInputs m_motion_inputs;
   // The result while the remote is at rest, otherwise nothing.
   std::unique_ptr<DesiredWiimoteState> m_state_at_rest;
+  // The inputs of that result, if it is complete: with the buttons and the extension.
+  std::optional<InputVersion> m_inputs_at_rest;
+  SensorBarState m_sensor_bar_at_rest{};
 };
 }  // namespace WiimoteEmu

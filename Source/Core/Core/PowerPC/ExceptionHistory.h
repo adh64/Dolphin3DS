@@ -7,13 +7,17 @@
 #include <string>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/BigEndianState.h"
+
+class JitArm11;
 
 namespace PowerPC
 {
 struct PowerPCState;
 
 // The last exceptions and the returns from them, for the log of a game that has crashed: many
-// things that can go wrong do so there.
+// things that can go wrong do so there. JitArm11's code adds returns by itself, so everything in
+// here has the same byte order as in PowerPCState.
 class ExceptionHistory
 {
 public:
@@ -25,16 +29,20 @@ public:
   std::string Describe() const;
 
 private:
+  friend class ::JitArm11;
+
+  static constexpr u32 SIZE = 16;
+  static constexpr u32 IS_RETURN = 1;
   struct Entry
   {
-    bool is_return;
-    u32 pc;  // the exception's vector, or where the return is
+    // The exception's vector, or where the return is. In that case, it has IS_RETURN set.
+    BigEndian<u32> pc_and_kind;
     u32 srr0;
     u32 srr1;
-    u32 lr;
-    std::array<u32, 5> gprs;
+    BigEndian<u32> lr;
+    std::array<BigEndian<u32>, 5> gprs;
   };
-  std::array<Entry, 16> m_entries{};
-  u32 m_count = 0;
+  std::array<Entry, SIZE> m_entries{};
+  BigEndian<u32> m_count{};
 };
 }  // namespace PowerPC

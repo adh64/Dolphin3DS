@@ -4,10 +4,13 @@
 #pragma once
 
 #include <initializer_list>
+#include <optional>
 #include <vector>
 
 #include "Common/CommonTypes.h"
 #include "InputCommon/ControllerInterface/CoreDevice.h"
+
+class ControlReference;
 
 namespace ControllerEmu
 {
@@ -22,7 +25,6 @@ namespace WiimoteEmu
 class MotionInputs
 {
 public:
-  // Settings are only read again after a Reset().
   void Reset(std::initializer_list<const ControllerEmu::ControlGroup*> groups);
 
   // Reads the controls. Returns whether all of them, and the other inputs that the caller knows,
@@ -30,8 +32,18 @@ public:
   bool AreUnchanged(u32 other_inputs);
 
 private:
+  void FindControls();
+
   std::vector<const ControllerEmu::ControlGroup*> m_groups;
-  std::vector<ControlState> m_states;
+  struct Control
+  {
+    ControlReference* reference;
+    ControlState state;
+  };
+  // Without those that aren't set to anything, which is most of them.
+  std::vector<Control> m_controls;
+  // The expressions that m_controls is about (see ciface::ExpressionParser::GetChangeCount).
+  std::optional<u32> m_expressions;
   u32 m_other_inputs = 0;
   // Settings may be expressions that read controls too. That is rare: such a controller never
   // rests.

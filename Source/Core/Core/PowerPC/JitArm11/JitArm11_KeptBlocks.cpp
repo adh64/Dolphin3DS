@@ -63,6 +63,7 @@ void JitArm11::UpdateAssumptions()
   assumptions.steady_guests = m_steady;
   assumptions.is_data_cache_on = m_dce_snapshot;
   assumptions.is_so_possible = m_so_possible;
+  assumptions.is_clock_usual = m_clock_factor == 1.0f;
 
   auto it = std::ranges::find(m_known_assumptions, assumptions);
   if (it == m_known_assumptions.end())

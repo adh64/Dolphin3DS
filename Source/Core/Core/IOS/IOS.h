@@ -163,7 +163,8 @@ public:
   std::shared_ptr<ESDevice> GetESDevice();
 
   void DoState(PointerWrap& p);
-  void UpdateDevices();
+  // Returns the time from which on there is something to do again.
+  u64 UpdateDevices();
   void UpdateWantDeterminism(bool new_want_determinism);
 
   std::shared_ptr<WiiSockMan> GetSocketManager();
@@ -190,6 +191,8 @@ public:
 private:
   void ExecuteIPCCommand(u32 address);
   std::optional<IPCReply> HandleIPCCommand(const Request& request);
+  // After a request to this device: it may have something to do earlier than expected.
+  void PlanUpdate(const Device& device);
 
   void AddDevice(std::unique_ptr<Device> device);
 

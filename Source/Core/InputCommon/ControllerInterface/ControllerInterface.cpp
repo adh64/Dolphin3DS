@@ -350,13 +350,18 @@ void ControllerInterface::UpdateInput()
     for (auto& backend : m_input_backends)
       backend->UpdateInput(devices_to_remove);
 
+    bool may_have_changed_inputs = false;
     for (const auto& d : m_devices)
     {
       // Theoretically we could avoid updating input on devices that don't have any references to
       // them, but in practice a few devices types could break in different ways, so we don't
       if (d->UpdateInput() == ciface::Core::DeviceRemoval::Remove)
         devices_to_remove.push_back(d);
+      may_have_changed_inputs |= d->MayHaveChangedInputs();
     }
+    // (After the change: whoever reads the old count will look at the inputs once more.)
+    if (may_have_changed_inputs)
+      m_input_change_count.fetch_add(1, std::memory_order_release);
 
     tls_is_updating_devices = false;
   }

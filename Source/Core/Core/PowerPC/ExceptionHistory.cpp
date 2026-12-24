@@ -16,9 +16,9 @@ namespace PowerPC
 {
 void ExceptionHistory::Add(const PowerPCState& state, bool is_return)
 {
-  Entry& entry = m_entries[m_count++ % m_entries.size()];
-  entry.is_return = is_return;
-  entry.pc = state.pc;
+  Entry& entry = m_entries[m_count % SIZE];
+  m_count += 1;
+  entry.pc_and_kind = state.pc | (is_return ? IS_RETURN : 0);
   entry.srr0 = SRR0(state);
   entry.srr1 = SRR1(state);
   entry.lr = LR(state);
@@ -29,13 +29,15 @@ void ExceptionHistory::Add(const PowerPCState& state, bool is_return)
 std::string ExceptionHistory::Describe() const
 {
   std::string text = "PC, SRR0, SRR1, LR, r0-r4:";
-  const u32 size = static_cast<u32>(m_entries.size());
-  for (u32 i = m_count - std::min(m_count, size); i != m_count; ++i)
+  const u32 count = m_count;
+  for (u32 i = count - std::min(count, SIZE); i != count; ++i)
   {
-    const Entry& entry = m_entries[i % size];
+    const Entry& entry = m_entries[i % SIZE];
+    const u32 pc_and_kind = entry.pc_and_kind;
+    const u32 lr = entry.lr;
     fmt::format_to(std::back_inserter(text), "\n {}: {} {:08x} {:08x} {:08x} {:08x}", i + 1,
-                   entry.is_return ? "return" : "exception", entry.pc, entry.srr0, entry.srr1,
-                   entry.lr);
+                   (pc_and_kind & IS_RETURN) != 0 ? "return" : "exception",
+                   pc_and_kind & ~IS_RETURN, entry.srr0, entry.srr1, lr);
     for (const u32 gpr : entry.gprs)
       fmt::format_to(std::back_inserter(text), " {:08x}", gpr);
   }

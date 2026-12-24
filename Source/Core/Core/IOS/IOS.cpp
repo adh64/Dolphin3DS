@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -25,6 +26,7 @@
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/SystemTimers.h"
 #include "Core/HW/WII_IPC.h"
 #include "Core/IOS/Crypto/AesDevice.h"
 #include "Core/IOS/Crypto/Sha.h"
@@ -710,6 +712,7 @@ std::optional<IPCReply> EmulationKernel::OpenDevice(OpenRequest& request)
     m_fdmap[new_fd] = device;
     result->return_value = new_fd;
   }
+  PlanUpdate(*device);
   return result;
 }
 
@@ -773,6 +776,7 @@ std::optional<IPCReply> EmulationKernel::HandleIPCCommand(const Request& request
                  device->GetDeviceName(), wall_time_after - wall_time_before);
   }
 
+  PlanUpdate(*device);
   return ret;
 }
 
@@ -853,16 +857,32 @@ void EmulationKernel::UpdateIPC()
   }
 }
 
-void EmulationKernel::UpdateDevices()
+u64 EmulationKernel::UpdateDevices()
 {
+  u64 next_time = std::numeric_limits<u64>::max();
   // Check if a hardware device must be updated
   for (auto it = m_updated_devices.begin(); it != m_updated_devices.end();)
   {
     Device& device = **it;
     if (device.IsOpened())
+    {
       device.Update();
-    it = device.HasUpdates() ? it + 1 : m_updated_devices.erase(it);
+      if (!device.HasUpdates())
+      {
+        it = m_updated_devices.erase(it);
+        continue;
+      }
+      next_time = std::min(next_time, device.GetNextUpdateTime());
+    }
+    ++it;
   }
+  return next_time;
+}
+
+void EmulationKernel::PlanUpdate(const Device& device)
+{
+  if (device.IsOpened() && device.HasUpdates())
+    m_system.GetSystemTimers().BringForwardIOSUpdate(device.GetNextUpdateTime());
 }
 
 void EmulationKernel::UpdateWantDeterminism(const bool new_want_determinism)

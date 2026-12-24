@@ -181,6 +181,7 @@ public:
   Classic();
 
   void BuildDesiredExtensionState(DesiredExtensionState* target_state) override;
+  bool IsAtRest() const override { return true; }
   void Update(const DesiredExtensionState& target_state) override;
   void Reset() override;
 

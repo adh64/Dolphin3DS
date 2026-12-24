@@ -310,6 +310,28 @@ void BluetoothEmuDevice::AddEventToQueue(const SQueuedEvent& event)
   }
 }
 
+u64 BluetoothEmuDevice::GetInputInterval() const
+{
+  return GetSystem().GetSystemTimers().GetTicksPerSecond() / Wiimote::UPDATE_FREQ;
+}
+
+u64 BluetoothEmuDevice::GetNextUpdateTime() const
+{
+  const bool can_send_event = m_hci_endpoint && !m_event_queue.empty();
+  const bool can_send_packet = m_acl_endpoint && !m_acl_pool.IsEmpty() && m_event_queue.empty();
+  const bool are_packets_completed =
+      std::ranges::any_of(m_packet_count, [](u32 count) { return count != 0; });
+  const bool can_connect = (m_scan_enable & HCI_PAGE_SCAN_ENABLE) != 0;
+  if (can_send_event || can_send_packet || are_packets_completed ||
+      std::ranges::any_of(m_wiimotes, [can_connect](const auto& wiimote) {
+        return wiimote->NeedsUpdate(can_connect);
+      }))
+  {
+    return 0;
+  }
+  return m_last_ticks + GetInputInterval() + 1;
+}
+
 void BluetoothEmuDevice::Update()
 {
   // check HCI queue
@@ -338,11 +360,10 @@ void BluetoothEmuDevice::Update()
   for (auto& wiimote : m_wiimotes)
     wiimote->Update();
 
-  const u64 interval = GetSystem().GetSystemTimers().GetTicksPerSecond() / Wiimote::UPDATE_FREQ;
   auto& core_timing = GetSystem().GetCoreTiming();
   const u64 now = core_timing.GetTicks();
 
-  if (now - m_last_ticks > interval)
+  if (now - m_last_ticks > GetInputInterval())
   {
     // Throttle before Wii Remote update so input is taken just before needed. (lower input latency)
     core_timing.Throttle(now);

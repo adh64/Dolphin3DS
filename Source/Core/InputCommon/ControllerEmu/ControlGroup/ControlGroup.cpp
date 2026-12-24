@@ -3,6 +3,8 @@
 
 #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
 
+#include <algorithm>
+
 #include "Common/IniFile.h"
 
 #include "InputCommon/ControlReference/ControlReference.h"
@@ -115,6 +117,16 @@ void ControlGroup::UpdateReferences(ciface::ExpressionParser::ControlEnvironment
 
   for (auto& setting : numeric_settings)
     setting->GetInputReference().UpdateReference(env);
+}
+
+bool ControlGroup::DependsOnlyOnInputs() const
+{
+  return enabled.IsSimpleValue() &&
+         std::ranges::all_of(numeric_settings,
+                             [](const auto& setting) { return setting->IsSimpleValue(); }) &&
+         std::ranges::all_of(controls, [](const auto& control) {
+           return !control->control_ref->IsInput() || control->control_ref->DependsOnlyOnInputs();
+         });
 }
 
 void ControlGroup::SetControlExpression(int index, const std::string& expression)

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -223,6 +224,9 @@ public:
 
   void UpdateGroupsReferences(ciface::ExpressionParser::ControlEnvironment& env);
 
+  // See ControlGroup.
+  bool DependsOnlyOnInputs() const;
+
   void SetInputOverrideFunction(InputOverrideFunction override_func);
   void ClearInputOverrideFunction();
 
@@ -264,10 +268,28 @@ public:
   void ResetExpressionVariables();
 
 protected:
+  // Stands for the values of all inputs and settings.
+  struct InputVersion
+  {
+    bool operator==(const InputVersion&) const = default;
+
+    u32 devices;
+    u32 expressions;
+    bool input_gate;
+  };
+
+  // While this returns the same version again, no input and no setting has another value. Returns
+  // nothing if that can't be known. Hold the state lock.
+  std::optional<InputVersion> GetInputVersion() const;
+
   ciface::ExpressionParser::ControlEnvironment::VariableContainer m_expression_vars;
 
 private:
   ciface::Core::DeviceQualifier m_default_device;
   bool m_default_device_is_connected{false};
+
+  // For GetInputVersion(): what DependsOnlyOnInputs() has said for these expressions.
+  mutable std::optional<u32> m_checked_expressions;
+  mutable bool m_depends_only_on_inputs = false;
 };
 }  // namespace ControllerEmu

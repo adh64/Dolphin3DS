@@ -272,6 +272,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Interrupts:** games switch interrupts off and back on thousands of times a second, around
     whatever an interrupt must not see half done. The block of a busy function goes on after that. It
     only leaves for an interrupt that has been waiting when they come back on.
+  * **Instructions of an operating system:** with each interrupt, and with each change to another thread,
+    a game saves and loads the CPU's special registers, reads the clock, makes a system call or
+    returns from an interrupt (`JitArm11_System.cpp`). The JIT has its own code for nearly all of that,
+    so the game's code hardly ever leaves for the interpreter. An interrupt begins with the CPU's address
+    translation turned off, so its first instructions are compiled for the RAM's real addresses.
   * **Short loops:** a busy loop of up to 16 instructions that usually goes around many times gets up
     to four rounds in one block, one behind the other. That saves most of the jumps, and the JIT can
     reorder the instructions of different rounds (see below).
@@ -361,7 +366,10 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
 * **Timed events:** Dolphin's emulated TV output and sound transfer wake up about 36,000 times a
   second, mostly to count. Here they wake up when something happens that the game can see, and
   catch up on the counting when it looks. The sound chip's program would be asked a thousand times a
-  second whether it has something to say. Now that's only done while it may have. Dolphin also stops
+  second whether it has something to say. Now that's only done while it may have. The Wii's second
+  processor (IOS) looked 1,500 times a second whether one of its devices has something to do. Now each
+  device says when that's the case the next time, which is about 190 times a second while a Wii Remote
+  is on. And a disc drive that plays no music sends no silence to the mixer any more. Dolphin also stops
   the game's code after 50,000 cycles at the latest, and the JIT needs a few more stops to find busy
   code. The game's code doesn't leave for Dolphin's main loop then: it calls what there is to do like
   a function, and goes on right behind that. After 16 stops, it's the main loop's turn once.
@@ -375,10 +383,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   four Wii Remotes, GBAs and so on. It resamples and mixes all of them all the time, which took an
   estimated third of core 3, and made the game's own sound start late. Now sources that have been
   silent for a second only keep their place, and the game's sound goes first.
-* **Wii Remote at rest:** the emulated Wii Remote sends its movements to the game 200 times a second.
+* **Controllers at rest:** the emulated Wii Remote tells the game 200 times a second what it's doing.
   In Mario Galaxy 2, working out how it moves, tilts and points took half of all the time that the
-  console's timed events need. Now that's only done again when the Circle Pad, the C-Stick or the
-  touch screen has changed something, or while a movement goes on.
+  console's timed events need. Now that's only done while something moves it: the C-Stick, the touch
+  screen, or a movement that goes on. And as long as nothing at all has changed on the 3DS since the
+  last time, the game gets the same state again. GameCube controllers do that, too.
 * **Disc reads:** Wii discs (.iso, .wbfs) are read up to eight 32 KB blocks per SD card request,
   and read-only files skip newlib's 1 KB stdio buffer. RVZ Wii images skip decryption entirely,
   so a zstd RVZ (`dolphin-tool convert -f rvz -c zstd -l 5`) is a good choice for Wii games.

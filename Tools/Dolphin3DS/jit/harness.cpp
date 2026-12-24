@@ -1235,6 +1235,8 @@ static void InitSystem()
       range(&g_test_fifo, sizeof(g_test_fifo), "FIFO"),
       range(system.GetMemory().GetL1Cache(), system.GetMemory().GetL1CacheSize(), "L1"),
   };
+  auto& exceptions = system.GetPowerPC().GetExceptionHistory();
+  g_sim.writable.push_back(range(&exceptions, sizeof(exceptions), "exceptions"));
   g_sim.readable = {range(g_region, g_region_size, "code")};
   auto& timing = system.GetCoreTiming().GetGlobals();
   timing.last_OC_factor_inverted = 1.0f;

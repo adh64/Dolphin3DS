@@ -327,6 +327,14 @@ public:
   // For JITs that find out by themselves which registers and flags the instructions use, and don't
   // need to know anything about them but where they lead: that saves a good part of the time.
   void SetRegisterUse(bool enabled) { m_finds_register_use = enabled; }
+  // For JITs that do a system call themselves if its handler only changes these registers and comes
+  // back: whether blocks go on after one.
+  static constexpr u32 SYSTEM_CALL_GPRS = (1U << 9) | (1U << 10);
+  void SetPassesSystemCalls(bool enabled) { m_passes_system_calls = enabled; }
+  bool IsPassedSystemCall(UGeckoInstruction inst) const
+  {
+    return m_passes_system_calls && inst.OPCD == 17;
+  }
   u32 Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer, std::size_t block_size) const;
   // For code that runs often: the block is the way that the program usually goes from there, as far
   // as the history of its branches tells. That includes the functions it calls, if they're short
@@ -361,6 +369,7 @@ private:
     CROR
   };
 
+  bool CanEndBlock(UGeckoInstruction inst, const GekkoOPInfo* opinfo) const;
   bool CanSwapAdjacentOps(const CodeOp& a, const CodeOp& b) const;
   void ReorderInstructionsCore(u32 instructions, CodeOp* code, bool reverse,
                                ReorderType type) const;
@@ -441,6 +450,7 @@ private:
   bool m_finds_loops = true;
   IsOwnLoop m_is_own_loop;
   bool m_finds_register_use = true;
+  bool m_passes_system_calls = false;
 
   mutable InstructionReader m_reader;
 };

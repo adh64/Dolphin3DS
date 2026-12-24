@@ -117,6 +117,23 @@ bool JitArm11::CanUseFastMemory() const
   return m_ppc_state.msr.DR && !m_ppc_state.m_enable_dcache && !jo.memcheck;
 }
 
+// With data translation off, as at the start of interrupt handlers, MEM1 is at 0. Integer loads and
+// stores go there without the MMU, too.
+bool JitArm11::CanUseRealAddresses() const
+{
+  return !m_ppc_state.msr.DR && !m_ppc_state.m_enable_dcache && !jo.memcheck &&
+         GetRamArea(Target::MEM1).usable;
+}
+
+u32 JitArm11::GetKnownHostAddress(u32 address) const
+{
+  if (CanUseFastMemory())
+    return HostAddress(address);
+  if (CanUseRealAddresses() && address < m_system.GetMemory().GetRamSizeReal())
+    return HostAddress(MEM1_ADDRESS + address);
+  return 0;
+}
+
 JitArm11::Target JitArm11::GetAccessArea(u32 guest)
 {
   if (!CanUseFastMemory())
@@ -397,16 +414,35 @@ Indexing JitArm11::PrepareBaseAccess(const Address& address, u32 size, Reg* base
 }
 
 // First part of an access to an address that isn't known to be in RAM: R1 = (host address) - (guest
-// address), or 0. Returns the register with the guest address: reg, or R0. Uses R3.
+// address). Returns the register with the guest address: reg, or R0. Uses R3.
 Reg JitArm11::EmitPageLookup(Reg reg, s32 offset)
 {
-  LDR(R3, PPC_REG, CTX_OFF(host_page_table));
-  LSR(R1, reg, PowerPC::BAT_INDEX_SHIFT);
-  LDR(R1, R3, R1, 2);
+  if (CanUseRealAddresses())
+  {
+    MOVI2R(R1, HostAddress(MEM1_ADDRESS));
+  }
+  else
+  {
+    LDR(R3, PPC_REG, CTX_OFF(host_page_table));
+    LSR(R1, reg, PowerPC::BAT_INDEX_SHIFT);
+    LDR(R1, R3, R1, 2);
+  }
   if (offset == 0)
     return reg;
   ADDI2R(R0, reg, static_cast<u32>(offset), R3);
   return R0;
+}
+
+// Second part: the access itself may follow. The branch is for everything that isn't RAM.
+FixupBranch JitArm11::EmitBranchIfNotRam(Reg guest_address)
+{
+  if (CanUseRealAddresses())
+  {
+    CMP(guest_address, Operand2::Imm(m_system.GetMemory().GetRamSizeReal()));
+    return B(CC_HS);
+  }
+  CMP(R1, Operand2::Imm(0));
+  return B(CC_EQ);
 }
 
 // --- Loads ---
@@ -486,7 +522,7 @@ void JitArm11::EmitLoad(const Address& address, u32 size, bool sign_extend, bool
 
   if (address.kind == Address::Kind::Constant)
   {
-    if (const u32 host = CanUseFastMemory() ? HostAddress(address.value) : 0; host != 0)
+    if (const u32 host = GetKnownHostAddress(address.value); host != 0)
     {
       const u32 low = host & static_cast<u32>(OffsetLimit(size));
       MOVI2R(R1, host - low);
@@ -502,7 +538,7 @@ void JitArm11::EmitLoad(const Address& address, u32 size, bool sign_extend, bool
     return;
   }
 
-  if (!CanUseFastMemory())
+  if (!CanUseFastMemory() && !CanUseRealAddresses())
   {
     ADDI2R(R1, address.reg, static_cast<u32>(address.offset), R1);
     ForgetUnusedBases();
@@ -512,8 +548,7 @@ void JitArm11::EmitLoad(const Address& address, u32 size, bool sign_extend, bool
   }
 
   const Reg guest_address = EmitPageLookup(address.reg, address.offset);
-  CMP(R1, Operand2::Imm(0));
-  const FixupBranch not_ram = B(CC_EQ);
+  const FixupBranch not_ram = EmitBranchIfNotRam(guest_address);
   load(R1, guest_address);
   finish();
   AddFarCode(not_ram, [this, guest_address, size, sign_extend, byte_reverse, dest,
@@ -645,7 +680,7 @@ void JitArm11::EmitStore(const Address& address, u32 size, const StoreValue& val
 
   if (address.kind == Address::Kind::Constant)
   {
-    if (const u32 host = CanUseFastMemory() ? HostAddress(address.value) : 0; host != 0)
+    if (const u32 host = GetKnownHostAddress(address.value); host != 0)
     {
       const Reg reg = EmitStoreOperand(value, size);
       const u32 low = host & static_cast<u32>(OffsetLimit(size));
@@ -669,7 +704,7 @@ void JitArm11::EmitStore(const Address& address, u32 size, const StoreValue& val
     return;
   }
 
-  if (!CanUseFastMemory())
+  if (!CanUseFastMemory() && !CanUseRealAddresses())
   {
     ForgetUnusedBases();
     ForgetUnusedFPRs();
@@ -680,8 +715,7 @@ void JitArm11::EmitStore(const Address& address, u32 size, const StoreValue& val
 
   const Reg guest_address = EmitPageLookup(address.reg, address.offset);
   const Reg reg = EmitStoreOperand(value, size);
-  CMP(R1, Operand2::Imm(0));
-  const FixupBranch not_ram = B(CC_EQ);
+  const FixupBranch not_ram = EmitBranchIfNotRam(guest_address);
   store(reg, R1, guest_address);
   AddFarCode(not_ram, [this, guest_address, size, value, kept = GetKeptRegs(), pc = js.compilerPC,
                        done = MarkReturnPoint()] {

@@ -41,6 +41,7 @@ public:
   void SaveConfig(Common::IniFile::Section* sec, const std::string& base) override;
 
   void UpdateReferences(ciface::ExpressionParser::ControlEnvironment& env) override;
+  bool DependsOnlyOnInputs() const override;
 
 private:
   SubscribableSettingValue<int> m_selection_value;

@@ -47,6 +47,7 @@ public:
   std::optional<IPCReply> IOCtlV(const IOCtlVRequest& request) override;
 
   void Update() override;
+  u64 GetNextUpdateTime() const override;
 
   // Send ACL data back to Bluetooth stack
   void SendACLPacket(const bdaddr_t& source, const u8* data, u32 size);
@@ -100,6 +101,9 @@ private:
   u64 m_last_ticks = 0;
 
   static u16 GetConnectionHandle(const bdaddr_t&);
+
+  // Time between two updates of the Wii Remotes' input
+  u64 GetInputInterval() const;
 
   WiimoteDevice* AccessWiimote(const bdaddr_t& address);
   WiimoteDevice* AccessWiimote(u16 connection_handle);

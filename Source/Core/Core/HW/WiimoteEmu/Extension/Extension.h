@@ -33,6 +33,9 @@ public:
   virtual void Reset() = 0;
   virtual void DoState(PointerWrap& p) = 0;
   virtual void BuildDesiredExtensionState(DesiredExtensionState* target_state) = 0;
+  // Whether BuildDesiredExtensionState() comes to the same state again as long as the controls and
+  // settings stay as they are.
+  virtual bool IsAtRest() const { return false; }
   virtual void Update(const DesiredExtensionState& target_state) = 0;
 
 private:
@@ -48,6 +51,7 @@ public:
 private:
   bool ReadDeviceDetectPin() const override;
   void BuildDesiredExtensionState(DesiredExtensionState* target_state) override;
+  bool IsAtRest() const override { return true; }
   void Update(const DesiredExtensionState& target_state) override;
   void Reset() override;
   void DoState(PointerWrap& p) override;

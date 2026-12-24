@@ -4,6 +4,7 @@
 #include "InputCommon/ControlReference/ExpressionParser.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <functional>
@@ -24,6 +25,18 @@ namespace ciface::ExpressionParser
 using namespace ciface::Core;
 
 class ControlExpression;
+
+static std::atomic<u32> s_change_count = 0;
+
+u32 GetChangeCount()
+{
+  return s_change_count.load(std::memory_order_acquire);
+}
+
+void CountChange()
+{
+  s_change_count.fetch_add(1, std::memory_order_release);
+}
 
 // Check if operator is usable with assignment, e.g. += -= *=
 static bool IsCompoundAssignmentUsableBinaryOperator(TokenType type)
@@ -104,6 +117,7 @@ private:
     auto it = m_suppressions.find({final_input, modifier});
     if (it != m_suppressions.end() && (--it->second) == 0)
       m_suppressions.erase(it);
+    CountChange();
   }
 
   // Holds counts of suppressions for each input/modifier pair.
@@ -317,6 +331,7 @@ public:
     m_input = env.FindInput(m_qualifier);
     m_output = env.FindOutput(m_qualifier);
   }
+  bool DependsOnlyOnInputs() const override { return true; }
 
   Device::Input* GetInput() const { return m_input; }
 
@@ -359,6 +374,7 @@ HotkeySuppressions::MakeSuppressor(const Modifiers* modifiers,
       ++m_suppressions[{(*final_input)->GetInput(), modifier->GetInput()}];
     }
   }
+  CountChange();
 
   return Suppressor(std::make_unique<std::function<void()>>([this, modifiers, final_input] {
                       for (auto& modifier : *modifiers)
@@ -467,6 +483,12 @@ public:
     lhs->UpdateReferences(env);
     rhs->UpdateReferences(env);
   }
+
+  bool DependsOnlyOnInputs() const override
+  {
+    return op != TOK_ASSIGN && op != TOK_COMMA && lhs->DependsOnlyOnInputs() &&
+           rhs->DependsOnlyOnInputs();
+  }
 };
 
 class CompoundAssignmentExpression : public BinaryExpression
@@ -484,6 +506,8 @@ public:
     lvalue->SetValue(CalculateValue(op, lhs_value, rhs_value));
     return lvalue;
   }
+
+  bool DependsOnlyOnInputs() const override { return false; }
 };
 
 class LiteralExpression : public Expression
@@ -500,6 +524,8 @@ public:
   {
     // Nothing needed.
   }
+
+  bool DependsOnlyOnInputs() const override { return true; }
 
 protected:
   virtual std::string GetName() const = 0;
@@ -658,6 +684,7 @@ public:
     m_lhs->UpdateReferences(env);
     m_rhs->UpdateReferences(env);
   }
+  bool DependsOnlyOnInputs() const override { return GetActiveChild()->DependsOnlyOnInputs(); }
 
 private:
   const std::unique_ptr<Expression>& GetActiveChild() const

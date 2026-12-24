@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -207,8 +208,14 @@ void NetKDRequestDevice::Update()
       const auto& reply = m_async_replies.front();
       GetEmulationKernel().EnqueueIPCReply(reply.request, reply.return_value);
       m_async_replies.pop();
+      --m_num_async_tasks;
     }
   }
+}
+
+u64 NetKDRequestDevice::GetNextUpdateTime() const
+{
+  return m_num_async_tasks != 0 ? 0 : std::numeric_limits<u64>::max();
 }
 
 void NetKDRequestDevice::SchedulerTimer()

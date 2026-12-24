@@ -4,9 +4,10 @@
 #include "Core/HW/WiimoteEmu/MotionInputs.h"
 
 #include <algorithm>
-#include <cstddef>
 #include <limits>
 
+#include "InputCommon/ControlReference/ControlReference.h"
+#include "InputCommon/ControlReference/ExpressionParser.h"
 #include "InputCommon/ControllerEmu/Control/Control.h"
 #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
 #include "InputCommon/ControllerEmu/Setting/NumericSetting.h"
@@ -16,38 +17,49 @@ namespace WiimoteEmu
 void MotionInputs::Reset(std::initializer_list<const ControllerEmu::ControlGroup*> groups)
 {
   m_groups = groups;
+  m_expressions.reset();
+}
 
-  size_t control_count = 0;
+void MotionInputs::FindControls()
+{
+  m_controls.clear();
   m_has_changing_settings = false;
   for (const auto* group : m_groups)
   {
-    control_count += group->controls.size();
+    for (const auto& control : group->controls)
+    {
+      ControlReference* const reference = control->control_ref.get();
+      // (Not equal to anything.)
+      if (!reference->GetExpression().empty())
+        m_controls.push_back({reference, std::numeric_limits<ControlState>::quiet_NaN()});
+    }
     m_has_changing_settings |=
         !group->enabled.IsSimpleValue() ||
         std::ranges::any_of(group->numeric_settings,
                             [](const auto& setting) { return !setting->IsSimpleValue(); });
   }
-  // Not equal to anything.
-  m_states.assign(control_count, std::numeric_limits<ControlState>::quiet_NaN());
 }
 
 bool MotionInputs::AreUnchanged(const u32 other_inputs)
 {
-  if (m_has_changing_settings)
-    return false;
-
   bool are_unchanged = other_inputs == m_other_inputs;
   m_other_inputs = other_inputs;
 
-  auto last_state = m_states.begin();
-  for (const auto* group : m_groups)
+  const u32 expressions = ciface::ExpressionParser::GetChangeCount();
+  if (m_expressions != expressions)
   {
-    for (const auto& control : group->controls)
-    {
-      const auto state = control->GetState<ControlState>();
-      are_unchanged &= state == *last_state;
-      *last_state++ = state;
-    }
+    m_expressions = expressions;
+    FindControls();
+    are_unchanged = false;
+  }
+  if (m_has_changing_settings)
+    return false;
+
+  for (Control& control : m_controls)
+  {
+    const ControlState state = control.reference->GetState<ControlState>();
+    are_unchanged &= state == control.state;
+    control.state = state;
   }
   return are_unchanged;
 }

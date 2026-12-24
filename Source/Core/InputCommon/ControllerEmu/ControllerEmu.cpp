@@ -3,6 +3,7 @@
 
 #include "InputCommon/ControllerEmu/ControllerEmu.h"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -56,6 +57,29 @@ void ControlGroupContainer::UpdateGroupsReferences(
 
   for (auto& group : groups)
     group->UpdateReferences(env);
+}
+
+bool ControlGroupContainer::DependsOnlyOnInputs() const
+{
+  return !m_input_override_function && std::ranges::all_of(groups, [](const auto& group) {
+    return group->DependsOnlyOnInputs();
+  });
+}
+
+std::optional<EmulatedController::InputVersion> EmulatedController::GetInputVersion() const
+{
+  const u32 expressions = ciface::ExpressionParser::GetChangeCount();
+  if (m_checked_expressions != expressions)
+  {
+    m_checked_expressions = expressions;
+    m_depends_only_on_inputs = DependsOnlyOnInputs();
+  }
+  if (!m_depends_only_on_inputs)
+    return std::nullopt;
+
+  return InputVersion{.devices = g_controller_interface.GetInputChangeCount(),
+                      .expressions = expressions,
+                      .input_gate = ControlReference::GetInputGate()};
 }
 
 void EmulatedController::UpdateSingleControlReference(const ControllerInterface& devi,
@@ -159,11 +183,13 @@ void EmulatedController::LoadDefaults(const ControllerInterface& ciface)
 void ControlGroupContainer::SetInputOverrideFunction(InputOverrideFunction override_func)
 {
   m_input_override_function = std::move(override_func);
+  ciface::ExpressionParser::CountChange();
 }
 
 void ControlGroupContainer::ClearInputOverrideFunction()
 {
   m_input_override_function = {};
+  ciface::ExpressionParser::CountChange();
 }
 
 }  // namespace ControllerEmu

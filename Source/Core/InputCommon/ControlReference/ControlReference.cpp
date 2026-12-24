@@ -29,6 +29,7 @@ void ControlReference::UpdateReference(ciface::ExpressionParser::ControlEnvironm
   {
     m_parsed_expression->UpdateReferences(env);
   }
+  CountChange();
 }
 
 int ControlReference::BoundCount() const
@@ -37,6 +38,11 @@ int ControlReference::BoundCount() const
     return m_parsed_expression->CountNumControls();
   else
     return 0;
+}
+
+bool ControlReference::DependsOnlyOnInputs() const
+{
+  return !m_parsed_expression || m_parsed_expression->DependsOnlyOnInputs();
 }
 
 ParseStatus ControlReference::GetParseStatus() const
@@ -55,6 +61,7 @@ std::optional<std::string> ControlReference::SetExpression(std::string expr)
   auto parse_result = ParseExpression(m_expression);
   m_parse_status = parse_result.status;
   m_parsed_expression = std::move(parse_result.expr);
+  CountChange();
   return parse_result.description;
 }
 
