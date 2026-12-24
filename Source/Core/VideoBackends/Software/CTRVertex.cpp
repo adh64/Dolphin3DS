@@ -1184,14 +1184,18 @@ bool VertexConverter::PlanShaderLights(const ChannelPlan& plan)
     const LightPass& pass = plan.passes[i];
     const PreparedLight& light = pass.light;
     // The shader's numbers go up to 2^64, and it needs the square of the distance.
-    if (!AreBelow(1e9f, light.position) || !AreBelow(1e9f, light.direction) ||
-        !AreBelow(1e18f, light.cos_attenuation) || !AreBelow(1e18f, light.distance_attenuation))
+    if (!AreBelow(1e9f, light.position))
+      return false;
+    // The others can have anything there: Super Mario Galaxy 2 has directions with a NaN.
+    if (pass.attenuation == Attenuation::Spot || pass.attenuation == Attenuation::Specular)
     {
-      return false;
+      const float(&d)[3] = light.distance_attenuation;
+      if (!AreBelow(1e9f, light.direction) || !AreBelow(1e18f, light.cos_attenuation) ||
+          !AreBelow(1e18f, d) || (d[0] == 0 && d[1] == 0 && d[2] == 0))
+      {
+        return false;
+      }
     }
-    const float(&d)[3] = light.distance_attenuation;
-    if (pass.attenuation >= Attenuation::Specular && d[0] == 0 && d[1] == 0 && d[2] == 0)
-      return false;
     if (pass.attenuation != Attenuation::Specular)
       ++num_spot;
   }

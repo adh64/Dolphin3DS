@@ -4,11 +4,13 @@
 // The 3DS GPU hangs on some things that other GPUs just draw wrong, and nothing on the 3DS notices:
 // programs and the system's GPU service (GSP) wait for the end of the command list forever. This
 // describes in the log what the GPU was drawing, resets it, and gets everything going again.
+// The HOME Menu uses the GPU, too, and then it also needs a new start.
 
 #include "VideoBackends/Software/CTRGPUInternal.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -45,8 +47,10 @@ constexpr u32 STATUS_DRAWING = 1u << 31;
 constexpr u32 INTERNAL_REGISTERS = 0x401000;
 constexpr u32 NUM_INTERNAL_REGISTERS = 0x300;
 
-// The command list that the GPU has, and how much of the vertex memory is for it.
-std::span<ctru_u32> s_list;
+// The commands of the frame that the GPU has, which lie one after the other in memory, and how much
+// of the vertex memory is for them.
+std::array<std::span<ctru_u32>, MAX_PARTS + 1> s_parts;
+u32 s_num_parts = 0;
 u32 s_vertex_bytes = 0;
 u32 s_num_indices = 0;
 
@@ -84,6 +88,13 @@ bool IsDrawing()
   ctru_u32 status = 0;
   ReadRegisters(STATUS, {&status, 1});
   return (status & STATUS_DRAWING) != 0;
+}
+
+// The number of the part that the GPU is at. They are the first things in the queue.
+u32 GetCurrentPart()
+{
+  const volatile gxCmdQueue_s& queue = __C3D_Context;
+  return std::min<u32>(queue.lastEntry, s_num_parts - 1);
 }
 
 // ---- Report ----
@@ -240,14 +251,20 @@ void DescribeDraw(u32 number, const CommandReader& reader)
                  last, stride, ToHex({words, num_words}));
 }
 
-void Report()
+void Report(u32 part)
 {
   std::array<ctru_u32, 16> states{};
   ReadRegisters(STATUS, std::span(states).first(1));
   ReadRegisters(INTERNAL_REGISTERS + GPUREG_CMDBUF_SIZE0 * sizeof(ctru_u32),
                 std::span(states).subspan(1, 6));
-  NOTICE_LOG_FMT(VIDEO, "GPU: {} words of commands, {} bytes of vertices, {} indices; status {}",
-                 s_list.size(), s_vertex_bytes, s_num_indices, ToHex(std::span(states).first(7)));
+  // Everything until it got stuck. The GPU keeps its state from one part to the next.
+  const std::span<const ctru_u32> list(s_parts.front().data(),
+                                       s_parts[part].data() + s_parts[part].size());
+  NOTICE_LOG_FMT(VIDEO,
+                 "GPU: part {} of {}, {} words of commands until its end, {} bytes of vertices, {} "
+                 "indices; status {}",
+                 part + 1, s_num_parts, list.size(), s_vertex_bytes, s_num_indices,
+                 ToHex(std::span(states).first(7)));
 
   // Where it is. (Should the registers not be readable, there's no such draw.)
   const auto registers = std::make_unique<std::array<ctru_u32, NUM_INTERNAL_REGISTERS>>();
@@ -260,7 +277,7 @@ void Report()
   }
 
   u32 num_draws = 0, current = 0;
-  for (auto reader = std::make_unique<CommandReader>(s_list); reader->ReadDraw();)
+  for (auto reader = std::make_unique<CommandReader>(list); reader->ReadDraw();)
   {
     ++num_draws;
     if (IsSameDraw(reader->GetRegisters(), *registers))
@@ -270,7 +287,7 @@ void Report()
 
   // It may be one or two draws ahead of the one that is to blame.
   const u32 end = current != 0 ? current : num_draws;
-  const auto reader = std::make_unique<CommandReader>(s_list);
+  const auto reader = std::make_unique<CommandReader>(list);
   for (u32 number = 1; number <= end && reader->ReadDraw(); ++number)
   {
     if (number + 3 > end)
@@ -312,29 +329,80 @@ void Reset()
     WriteInternalRegister(number, value);
 }
 
+// The parts from this one on have been made for a state that is gone, and the GPU could get stuck
+// in them, too. This leaves only their ends.
+void EmptyParts(u32 first)
+{
+  // A write to a register that just holds a number for the next draw.
+  constexpr std::array<ctru_u32, 2> COMMAND = {0, GPUCMD_HEADER(0, 0xF, GPUREG_VERTEX_OFFSET)};
+  for (const auto& part : std::span(s_parts).first(s_num_parts).subspan(first))
+  {
+    for (size_t i = 0; i < part.size(); ++i)
+      part[i] = COMMAND[i % COMMAND.size()];
+    GSPGPU_FlushDataCache(part.data(), part.size_bytes());
+  }
+}
+
 // GSP doesn't take any more lists before it gets the interrupt for the end of the last one, and
 // nobody else goes on before that. This gives it one.
 void RunEmptyList()
 {
+  // The GPU is done with the first part of the frame, or won't get back to it.
+  ctru_u32* const list = s_parts.front().data();
   constexpr std::array<ctru_u32, 4> COMMANDS = {
       0x12345678,
       GPUCMD_HEADER(0, 0xF, GPUREG_FINALIZE),
       0x12345678,
       GPUCMD_HEADER(0, 0xF, GPUREG_FINALIZE),
   };
-  std::ranges::copy(COMMANDS, s_list.begin());
-  GSPGPU_FlushDataCache(s_list.data(), sizeof(COMMANDS));
+  std::ranges::copy(COMMANDS, list);
+  GSPGPU_FlushDataCache(list, sizeof(COMMANDS));
   WriteInternalRegister(GPUREG_CMDBUF_SIZE0, sizeof(COMMANDS) >> 3);
-  WriteInternalRegister(GPUREG_CMDBUF_ADDR0, osConvertVirtToPhys(s_list.data()) >> 3);
+  WriteInternalRegister(GPUREG_CMDBUF_ADDR0, osConvertVirtToPhys(list) >> 3);
   WriteInternalRegister(GPUREG_CMDBUF_JUMP0, 1);
 }
+
+// ---- HOME Menu ----
+
+std::atomic<bool> s_is_suspended{false};
+std::atomic<u32> s_num_suspensions{0};
+// At the start of the frame.
+u32 s_frame_suspensions = 0;
+std::atomic<bool> s_is_locked{false};
+
+// On the main thread.
+void OnAptEvent(APT_HookType type, void*)
+{
+  if (type == APTHOOK_ONSUSPEND)
+  {
+    s_num_suspensions.fetch_add(1);
+    s_is_suspended.store(true);
+    // Next, citro3d waits until the GPU has done everything, and then empties the queue. If
+    // something new got into it between these two, libctru would stop the program.
+    while (s_is_locked.load())
+      svcSleepThread(100'000);
+  }
+  else if (type == APTHOOK_ONRESTORE)
+  {
+    s_is_suspended.store(false);
+  }
+}
+
+// citro3d sends all of its state again after this. It has given the function for that to libctru in
+// C3D_Init(), and the next one to add a hook gets the one before in its cookie.
+void ForgetState()
+{
+  s_hook.callback(APTHOOK_ONRESTORE, s_hook.param);
+}
+
+// ---- Frames ----
 
 // Returns false if it takes too long.
 bool Wait()
 {
   u64 waited = 0;
   u64 last = svcGetSystemTick();
-  while (!C3D_FrameBegin(C3D_FRAME_NONBLOCK))
+  while (!IsGpuIdle())
   {
     gspWaitForAnyEvent();
     const u64 now = svcGetSystemTick();
@@ -347,49 +415,30 @@ bool Wait()
   }
   return true;
 }
-}  // namespace
 
-void StartWatchdog()
-{
-  s_list = {};
-  s_num_hangs = 0;
-  s_num_reports = 0;
-  // The HOME Menu uses the GPU as well, so citro3d sends all of its state again after that. It has
-  // given the function for this to libctru in C3D_Init(), and the next one to add a hook gets the
-  // one before in its cookie.
-  aptHook(&s_hook, [](APT_HookType, void*) {}, nullptr);
-}
-
-void StopWatchdog()
-{
-  aptUnhook(&s_hook);
-}
-
-void OnFrameEnd()
-{
-  s_list = {gpuCmdBuf, gpuCmdBufOffset};
-  s_vertex_bytes = g_draw_memory.vertex_pos;
-  s_num_indices = g_draw_memory.index_pos;
-}
-
-FrameStart BeginFrame()
+// Waits for the GPU, and gets it going again if it's stuck.
+FrameStart WaitForGpu()
 {
   if (Wait()) [[likely]]
     return FrameStart::Good;
-  // The GPU belongs to the HOME Menu now.
-  if (aptShouldClose())
+  // The GPU belongs to the HOME Menu now, or it has got stuck before it had anything to do.
+  if (aptShouldClose() || s_num_parts == 0)
     return FrameStart::Dead;
 
   ERROR_LOG_FMT(VIDEO, "The 3DS GPU got stuck. Starting it again...");
   const bool is_drawing = IsDrawing();
+  const u32 part = GetCurrentPart();
   if (s_num_reports < MAX_REPORTS)
   {
     ++s_num_reports;
-    Report();
+    Report(part);
   }
   // If it isn't drawing, just the interrupt got lost.
   if (is_drawing)
+  {
+    EmptyParts(part + 1);
     Reset();
+  }
   RunEmptyList();
   if (!Wait())
   {
@@ -397,7 +446,7 @@ FrameStart BeginFrame()
                          "slowly, until you start Dolphin3DS again.");
     return FrameStart::Dead;
   }
-  s_hook.callback(APTHOOK_ONRESTORE, s_hook.param);
+  ForgetState();
   NOTICE_LOG_FMT(VIDEO, "The 3DS GPU works again");
   RequestReport();
 
@@ -411,5 +460,79 @@ FrameStart BeginFrame()
     return FrameStart::Good;
   s_num_hangs = 0;
   return FrameStart::StuckOften;
+}
+}  // namespace
+
+void StartWatchdog()
+{
+  s_num_parts = 0;
+  s_num_hangs = 0;
+  s_num_reports = 0;
+  // libctru calls the newest hook first.
+  aptHook(&s_hook, OnAptEvent, nullptr);
+  // citro3d still knows what it has sent in the last game, but the HOME Menu may have been open
+  // since then.
+  ForgetState();
+}
+
+void StopWatchdog()
+{
+  aptUnhook(&s_hook);
+}
+
+void OnPartEnd(bool is_first)
+{
+  if (is_first)
+    s_num_parts = 0;
+  s_parts[s_num_parts++] = {gpuCmdBuf, gpuCmdBufOffset};
+  s_vertex_bytes = g_draw_memory.vertex_pos;
+  s_num_indices = g_draw_memory.index_pos;
+}
+
+bool TryLockGpu()
+{
+  s_is_locked.store(true);
+  if (!s_is_suspended.load() && s_num_suspensions.load() == s_frame_suspensions)
+    return true;
+  UnlockGpu();
+  return false;
+}
+
+void LockGpu()
+{
+  s_is_locked.store(true);
+  while (s_is_suspended.load() && !aptShouldClose())
+  {
+    UnlockGpu();
+    // The HOME Menu only opens when the GPU is done.
+    WaitForGpu();
+    svcSleepThread(10'000'000);
+    s_is_locked.store(true);
+  }
+  if (s_num_suspensions.load() != s_frame_suspensions)
+    EmptyParts(s_num_parts - 1);
+}
+
+void UnlockGpu()
+{
+  s_is_locked.store(false);
+}
+
+FrameStart BeginFrame()
+{
+  const u32 suspensions = s_num_suspensions.load();
+  if (std::exchange(s_frame_suspensions, suspensions) != suspensions)
+    ForgetState();
+  const FrameStart start = WaitForGpu();
+  if (start != FrameStart::Dead)
+    C3D_FrameBegin(0);
+  return start;
+}
+
+bool IsGpuIdle()
+{
+  // The thread that gets the GPU's interrupts changes this.
+  const volatile gxCmdQueue_s& queue = __C3D_Context;
+  return queue.lastEntry == queue.numEntries;
 }
 }  // namespace SW::CTRGPU

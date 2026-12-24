@@ -105,7 +105,8 @@ inline std::atomic<std::uint64_t> s_cpu_waiting_since{0};
 // How much there was to do: bytes that the emulated CPU has put into the FIFO, and in how many
 // pieces, commands from the game (in the FIFO and in display lists), frames that were drawn and
 // skipped, textures converted for the 3DS GPU and how many tiles (8x8 texels) that were, the game's
-// draws, what they were merged into for the 3DS GPU, and the corners of all their triangles.
+// draws, what they were merged into for the 3DS GPU, in how many parts it got them, and the corners
+// of all their triangles.
 inline std::atomic<std::uint32_t> s_fifo_bytes{0};
 inline std::atomic<std::uint32_t> s_fifo_pieces{0};
 inline std::atomic<std::uint32_t> s_commands{0};
@@ -115,6 +116,7 @@ inline std::atomic<std::uint32_t> s_textures_converted{0};
 inline std::atomic<std::uint32_t> s_tiles_converted{0};
 inline std::atomic<std::uint32_t> s_draws{0};
 inline std::atomic<std::uint32_t> s_batches{0};
+inline std::atomic<std::uint32_t> s_gpu_parts{0};
 inline std::atomic<std::uint32_t> s_vertices{0};
 
 // For the counters that only one thread changes.

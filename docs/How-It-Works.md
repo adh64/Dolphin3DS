@@ -531,6 +531,11 @@ How it draws:
 * **Merged draws:** draws that follow each other with the same state go to the GPU as one. Matrices,
   colours and textures are only worked out again when the game has really changed them, and only what
   differs is sent to the GPU.
+* **Pictures in parts:** the 3DS GPU could wait until a whole picture is prepared, but then the video core
+  would have to wait for the GPU before it can prepare the next one. So as soon as the GPU has nothing to do
+  and there's enough for it, it gets what has been prepared so far. When the last draw of a picture is ready,
+  most of the picture has already been drawn. A part is a sixteenth of the last picture or more, because
+  each one costs a little time.
 * **Self test:** before the first game, the GPU draws a few test shapes and the result is read back.
   There are three tests, one for each vertex shader. The first is for positions, colours and textures: if
   those come out wrong, `3DS GPU, compatible` is used instead. The second is for lights, the third for models
@@ -541,8 +546,11 @@ How it draws:
   them that isn't a number. The GameCube doesn't mind, but the 3DS GPU can hang. So they are left out,
   as well as numbers that are so large that a calculation in the vertex shader could overflow.
 * **If the GPU gets stuck anyway**, Dolphin3DS notices after a second. It writes to `dolphin.log` what
-  the GPU was drawing, resets it (that takes Luma3DS) and goes on. If that happens three times within
-  15 seconds, the software renderer takes over.
+  the GPU was drawing, resets it (that takes Luma3DS) and goes on with the next picture. If that happens
+  three times within 15 seconds, the software renderer takes over.
+* **The HOME Menu** needs the GPU for itself, and can open at any time. It waits until the GPU has finished
+  what it was given. The rest of that picture is left out, and the next one sends the GPU everything again,
+  including the vertex shaders.
 * **Tests on a PC:** 2,200 random scenes give the same picture with and without merging, and 1,750
   random draws match Dolphin's software renderer, apart from single pixels at edges and five draws
   with textures that repeat very often across a triangle. This ran on a small model of the GPU, not
@@ -592,12 +600,11 @@ How it draws:
 * **Memory:** the linear heap (GPU-visible memory) is 15.75 MB: two command lists of 512 KB, 2 MB for
   vertices and indices, and the texture cache. If a picture has more vertices, the renderer waits for the
   GPU once and then makes more room for them. That size puts the emulated RAM at an address that the JIT can
-  work with best. Before the GPU starts, only the parts of it that are new are written from the CPU's
+  work with best. Before the GPU starts with a part of a picture, only what's new is written from the CPU's
   cache to the memory. (citro3d does that with the whole heap, which takes up to 9 ms.)
 
 ## Ideas for making it faster
 
 * Faster texture loading: convert each GameCube format straight to the closest 3DS one.
-* Preparing the next frame while the 3DS GPU still draws the last one.
 * More JIT: copies of short pieces of code where a game's paths join again, so that the busy blocks
   can go on past those, and native code for the remaining cache and system instructions.

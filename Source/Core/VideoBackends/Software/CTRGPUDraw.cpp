@@ -1324,7 +1324,8 @@ bool TestProgram(DrawProgram program, std::string_view purpose)
     return false;
   }
   File::CreateEmptyFile(test_file);
-  const bool ok = RunTest(program);
+  // The first picture is incomplete if the HOME Menu opens at that moment.
+  const bool ok = RunTest(program) || RunTest(program);
   File::Delete(test_file);
   if (ok)
     NOTICE_LOG_FMT(VIDEO, "3DS GPU test passed: {} on the GPU", purpose);

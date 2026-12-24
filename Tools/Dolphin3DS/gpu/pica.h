@@ -29,10 +29,9 @@ struct Triangle
 // The registers that say what happens to pixels.
 using PixelState = std::array<u32, 0x120>;
 
-extern bool g_exact;     // shader arithmetic in single precision instead of the GPU's 24 bits
-extern bool g_record;    // collect triangles
-extern bool g_draw;      // draw pixels
-extern bool g_run_late;  // run command lists when they are waited for, not when they are sent
+extern bool g_exact;   // shader arithmetic in single precision instead of the GPU's 24 bits
+extern bool g_record;  // collect triangles
+extern bool g_draw;    // draw pixels
 extern std::vector<Triangle> g_triangles;
 extern std::vector<PixelState> g_states;
 extern u32 g_draws, g_lists, g_command_words, g_errors;
@@ -43,9 +42,25 @@ extern u32 g_list_id;  // like g_lists, but never set back
 extern void (*g_filter_state)(PixelState& state);
 extern std::vector<u32> g_screen;  // 240x400, as the display transfer got it
 
+// When the GPU does what it has got. Whatever the renderer does, the pictures have to be the same.
+enum class Timing
+{
+  Late,    // when somebody waits for it
+  AtOnce,  // as early as possible
+  Random,  // at any time in between
+  Thread,  // on a thread of its own
+};
+void SetTiming(Timing timing, u32 seed = 0);
+// Between two draws of the test: a moment in which the GPU can get on with its work.
+void PassTime();
+// The user opens the HOME Menu and closes it again.
+void VisitHomeMenu();
+
 // The GPU gets stuck at this draw of a command list (the first one is 1; 0: never), until it's
 // reset.
 extern u32 g_hang_at_draw;
+// The same, but counted from now on, over all lists, and only once.
+extern u32 g_hang_after_draws;
 extern bool g_broken;          // a reset doesn't help
 extern bool g_lose_interrupt;  // the end of the next list doesn't get noticed
 extern u32 g_resets, g_restarts;

@@ -400,6 +400,31 @@ static void RandomMatrix34(float* m, float scale, float translation)
   }
 }
 
+// Games leave anything in what a light doesn't use. A quarter of the lights in Super Mario Galaxy 2
+// shine in all directions, and theirs isn't a number. (TransformUnit doesn't take that.)
+static void BreakUnusedDirections()
+{
+  for (int n = 0; n < 8; ++n)
+  {
+    Light& light = xfmem.lights[n];
+    bool is_used = false;
+    for (const auto* const channels : {&xfmem.color, &xfmem.alpha})
+    {
+      for (const LitChannel& channel : *channels)
+      {
+        if ((channel.GetFullLightMask() >> n & 1) == 0)
+          continue;
+        is_used |= channel.attnfunc == AttenuationFunc::Spec ||
+                   (channel.attnfunc == AttenuationFunc::Spot &&
+                    (light.cosatt[1] != 0 || light.cosatt[2] != 0 || light.distatt[1] != 0 ||
+                     light.distatt[2] != 0));
+      }
+    }
+    if (!is_used && Chance(50))
+      light.ddir[R(3)] = NAN;
+  }
+}
+
 static void MakeState(Case& c)
 {
   std::memset(static_cast<void*>(&xfmem), 0, sizeof(xfmem));
@@ -1546,6 +1571,7 @@ int main(int argc, char** argv)
     conv.SetShaderCanShade(shade);
     conv.SetShaderCanSkin(shade && R(8) != 0);
     conv.SetFormat(c.desc, c.vat);
+    BreakUnusedDirections();
     conv.Update(DirectDraw::DIRTY_ALL, c.needs, c.target, c.primitive);
     SetShader(conv, shade, exact);
     const u32 stride = conv.GetLayout().Stride();

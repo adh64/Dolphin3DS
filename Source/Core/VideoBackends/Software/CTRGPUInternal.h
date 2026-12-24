@@ -9,7 +9,7 @@
 //   CTRGPUReport.cpp    describes a picture in the log
 //   CTRGPUState.cpp     combiners, textures, depth, blending and scissor
 //   CTRGPUTextures.cpp  textures from emulated RAM
-//   CTRGPUWatchdog.cpp  gets the GPU going again when it's stuck
+//   CTRGPUWatchdog.cpp  gets the GPU going again when it's stuck, or the HOME Menu has had it
 // All of it runs on the video thread.
 
 #pragma once
@@ -28,6 +28,10 @@
 
 struct FramebufferCopyResolvedData;
 
+// The queue of what the GPU still has to do is the first thing in citro3d's context. citro3d has no
+// functions for it, because it only lets the GPU start at the end of a frame.
+extern "C" gxCmdQueue_s __C3D_Context;
+
 namespace SW::CTRGPU
 {
 // ---- Command lists and targets (CTRGPU.cpp) ----
@@ -45,7 +49,7 @@ enum class Target
   Copy,
 };
 
-// The memory for vertices and indices. Each command list fills it from the start.
+// The memory for vertices and indices. Each frame of citro3d's fills it from the start.
 struct DrawMemory
 {
   u8* vertices = nullptr;
@@ -61,8 +65,11 @@ inline DrawMemory g_draw_memory;
 // citro3d has been told something since its last draw.
 inline bool g_context_changed = true;
 
-// Starts a command list, or a new one when the current one is nearly full.
+// Starts a frame of citro3d's (the GPU is done with the last one then), or a new one when there's
+// hardly any room left for commands. Now and then, it lets the GPU have a part of the frame.
 void EnsureFrame();
+// In bytes of commands and vertices. A test has other ones.
+inline u32 g_min_part_size = 0x2000;
 // Runs everything queued so far and waits for it.
 void SyncGpu();
 // The same for when there's no room left in g_draw_memory. Makes more of it, if there's enough.
@@ -78,7 +85,7 @@ void SetCopyTarget(C3D_Tex* texture);
 void RetireTexture(const C3D_Tex& texture);
 // The GPU doesn't see what is only in the CPU's caches. This writes it to memory. To be called for
 // everything that the CPU writes for the GPU, except commands, vertices and indices: they are
-// written when their command list ends.
+// written when the GPU gets them.
 void FlushMemory(const void* data, u32 size);
 
 const C3D_Tex& GetWhiteTexture();
@@ -272,8 +279,19 @@ void ReleaseDraws();
 void StartWatchdog();
 void StopWatchdog();
 
-// To be called before each C3D_FrameEnd().
-void OnFrameEnd();
+// How many parts of a frame the GPU can get before C3D_FrameEnd().
+constexpr u32 MAX_PARTS = 24;
+// To be called before each C3D_FrameSplit() and C3D_FrameEnd(), and then one of the next two.
+void OnPartEnd(bool is_first);
+
+// The HOME Menu can't take the GPU away from the program between these and UnlockGpu(). It leaves
+// another state behind than the one that the rest of a frame was made for.
+// This returns false if it has the GPU, or has had it since the start of the frame.
+bool TryLockGpu();
+// This waits until the HOME Menu is closed. If it has had the GPU since the start of the frame, the
+// last part of the frame does nothing any more.
+void LockGpu();
+void UnlockGpu();
 
 enum class FrameStart
 {
@@ -286,6 +304,8 @@ enum class FrameStart
 };
 // Waits for the GPU and starts a frame, like C3D_FrameBegin(0).
 FrameStart BeginFrame();
+// Whether it's done with everything that it has got so far.
+bool IsGpuIdle();
 
 // ---- Report (CTRGPUReport.cpp) ----
 

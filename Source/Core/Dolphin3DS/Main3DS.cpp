@@ -220,8 +220,8 @@ public:
         "Profile: {:.2f}% speed for {:.0f} s, {:.2f} of {:.2f} frames/s drawn\n  Every {} "
         "seconds, in %:{}\n  Video {:.1f}%: "
         "commands {:.1f}% state {:.1f}% vertices {:.1f}% textures {:.1f}% copies {:.1f}% 3DS GPU "
-        "{:.1f}%\n  Each frame: {:.0f} draws in {:.0f} batches, {:.1f}k triangles, {:.1f} "
-        "textures ({:.0f} tiles)\n"
+        "{:.1f}%\n  Each frame: {:.0f} draws in {:.0f} batches and {:.1f} parts, {:.1f}k "
+        "triangles, {:.1f} textures ({:.0f} tiles)\n"
         "  {:.0f}k commands/s, FIFO {} KiB, {:.0f} KiB/s in {:.0f} pieces/s\n"
         "  The CPU waited {:.1f}% of the time:{}\n  Sound:{}\n  Video core events {}",
         interval.Speed(), interval.Seconds(), interval.PerSecond(&Counters::frames_drawn),
@@ -231,8 +231,9 @@ public:
         interval.VideoShare(Phase::Vertices), interval.VideoShare(Phase::Textures),
         interval.VideoShare(Phase::Copies), interval.VideoShare(Phase::GpuWait),
         interval.PerFrame(&Counters::draws), interval.PerFrame(&Counters::batches),
-        interval.PerFrame(&Counters::vertices) / 3000.0, interval.PerFrame(&Counters::textures),
-        interval.PerFrame(&Counters::tiles), interval.PerSecond(&Counters::commands) / 1000.0,
+        interval.PerFrame(&Counters::gpu_parts), interval.PerFrame(&Counters::vertices) / 3000.0,
+        interval.PerFrame(&Counters::textures), interval.PerFrame(&Counters::tiles),
+        interval.PerSecond(&Counters::commands) / 1000.0,
         (fifo.CPEnd.load(std::memory_order_relaxed) -
          fifo.CPBase.load(std::memory_order_relaxed)) >>
             10,
@@ -272,6 +273,7 @@ private:
 
     u32 draws;
     u32 batches;
+    u32 gpu_parts;
     u32 vertices;
     u32 textures;
     u32 tiles;
@@ -313,6 +315,7 @@ private:
             .jit_us = JitArm11::GetCompileTime(),
             .draws = get(FrameSkip::s_draws),
             .batches = get(FrameSkip::s_batches),
+            .gpu_parts = get(FrameSkip::s_gpu_parts),
             .vertices = get(FrameSkip::s_vertices),
             .textures = get(FrameSkip::s_textures_converted),
             .tiles = get(FrameSkip::s_tiles_converted),

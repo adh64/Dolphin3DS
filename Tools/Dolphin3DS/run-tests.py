@@ -172,6 +172,7 @@ def tests(programs, guests, elf, scale, seed):
         program("gpu", "watchdog"),
         program("gpu", "broken"),
     ]
+    yield "gpu-interruptions", [program("gpu", "interruptions", count(50), s) for s in seeds]
     yield "gpu-state", [program("gpu", "state", count(20), s) for s in seeds]
     yield "gpu-room", [program("gpu", "room", count(25), s) for s in seeds]
     yield "gpu-compare", [program("gpu", "compare", count(50), s) for s in seeds]

@@ -6,7 +6,8 @@
 //
 //   gpu self                          the renderer's own test at the first start of a game
 //   gpu watchdog                      what happens when the GPU gets stuck
-//   gpu broken                        the start-up test has to notice a GPU that draws wrong
+//   gpu broken                        the same if it can't be helped
+//   gpu interruptions CASES [SEED]    a stuck GPU and the HOME Menu in the middle of pictures
 //   gpu state CASES [SEED]            only sending what changed = sending everything for each draw
 //   gpu room CASES [SEED]             the same with hardly any memory for textures
 //   gpu compare CASES [SEED] [SHOW]   pictures with vertices from the GPU = with Dolphin's vertices
@@ -28,9 +29,14 @@
 #define DOLPHIN_CTR_WANT_CITRO3D
 #include "pica.h"
 
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <mutex>
+#include <random>
 #include <set>
 #include <string>
+#include <thread>
 
 #include "Common/FileUtil.h"
 #include "Common/Timer.h"
@@ -634,9 +640,8 @@ struct RunResult
 {
   std::vector<pica::Triangle> triangles;
   std::vector<pica::PixelState> states;
-  std::vector<u32> draws_at;  // triangles before each of the game's draws
   std::vector<u32> color, depth, screen;
-  u32 pica_draws, bending_draws, lists, words;
+  u32 pica_draws, bending_draws, lists, words, parts;
 };
 
 // The registers that must be the same, with the differences that don't matter taken out.
@@ -714,9 +719,34 @@ static void SpoilSomething(Case& c)
 // than for those it has thrown out.
 static u32 s_texture_room = 0;
 
-static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
+// When the GPU does its work, and how small the parts can be that it gets.
+struct GpuTiming
+{
+  pica::Timing timing = pica::Timing::Late;
+  u32 min_part_size = 0x2000;
+};
+// Another one each time.
+static GpuTiming GetTiming(u32 id)
+{
+  static constexpr u32 SIZES[] = {1, 0x100, 0x400, 0x2000, 0x40};
+  return {static_cast<pica::Timing>(id % 4), SIZES[id / 4 % 5]};
+}
+
+// How often the user opens the HOME Menu, in percent of the steps.
+static u32 s_visits = 0;
+static u32 s_num_visits = 0;
+// Where the GPU gets stuck (0: nowhere).
+static u32 s_hang_after_draws = 0;
+// When another thread may open the HOME Menu.
+static std::atomic<bool> s_is_playing = false;
+static std::mutex s_visit_mutex;
+
+static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result, GpuTiming timing = {})
 {
   g_rng.seed(seed);
+  pica::SetTiming(timing.timing, seed);
+  SW::CTRGPU::g_min_part_size = timing.min_part_size;
+  const u32 parts = FrameSkip::s_gpu_parts;
   pica::g_draw = true;
   pica::LimitLinearMemory(0);
   if (!Start(true))
@@ -724,8 +754,8 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
   if (!fresh)
   {
     pica::LimitLinearMemory(s_texture_room);
-    // Runs over soon. Then there's more, except with a limit.
-    SW::CTRGPU::g_draw_memory.vertex_size = 0x8000;
+    // Runs over soon. Then there's more, except with a limit: so that has to do for 300 lines.
+    SW::CTRGPU::g_draw_memory.vertex_size = s_texture_room != 0 ? 0x18000 : 0x8000;
   }
   pica::g_draw = pictures;
   pica::ResetStats();
@@ -752,6 +782,8 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
   ClearAll();
   // Describing pictures in the log mustn't change them.
   const bool reports = !fresh && getenv("REPORT");
+  s_is_playing = true;
+  pica::g_hang_after_draws = s_hang_after_draws;
   const int steps = 60;
   for (int step = 0; step < steps; ++step)
   {
@@ -817,8 +849,18 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
       DirectDraw::OnBPWrite(BPMEM_TX_SETMODE0);
     }
     DrawWithGpu(c);
+    pica::PassTime();
+    if (Chance(s_visits))
+    {
+      pica::VisitHomeMenu();
+      ++s_num_visits;
+    }
   }
   SW::CTRGPU::SyncGpu();
+  s_is_playing = false;
+  const std::lock_guard visit_lock(s_visit_mutex);
+  pica::SetTiming(pica::Timing::Late);
+  result->parts = FrameSkip::s_gpu_parts - parts;
   result->triangles = std::move(pica::g_triangles);
   result->pica_draws = pica::g_draws;
   result->bending_draws = pica::g_bending_draws;
@@ -836,6 +878,86 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
   return pica::g_errors == 0;
 }
 
+// The GPU gets stuck somewhere in a picture, or the user opens the HOME Menu, or both. What is
+// missing in that picture doesn't matter, but the next one has to be right.
+enum class Interruption
+{
+  Hang,
+  HomeMenu,          // between two draws
+  HomeMenuAnywhere,  // from another thread
+  HangAndHomeMenu,
+};
+static int TestInterruptions(u32 cases, u32 seed)
+{
+  const char* const only = getenv("ONLY");
+  u32 failed = 0, hangs = 0, visits = 0;
+  u64 parts = 0;
+  for (u32 id = only ? atoi(only) : 0; id < cases; ++id)
+  {
+    std::string what;
+    const auto check = [&what](bool ok, const char* mistake) {
+      if (!ok)
+        what += std::string(what.empty() ? "" : ", ") + mistake;
+    };
+    const auto kind = static_cast<Interruption>(id / 4 % 4);
+    GpuTiming timing = GetTiming(id / 2);
+    std::thread home_menu;
+    std::atomic<bool> stop = false;
+    s_num_visits = 0;
+    g_rng.seed(seed * 1000003 + id);
+    const bool can_hang = kind == Interruption::Hang || kind == Interruption::HangAndHomeMenu;
+    s_hang_after_draws = can_hang ? 1 + R(40) : 0;
+    if (kind == Interruption::HomeMenu)
+    {
+      s_visits = 5;
+    }
+    else if (kind != Interruption::Hang)
+    {
+      timing.timing = pica::Timing::Thread;
+      home_menu = std::thread([&stop, id] {
+        for (std::minstd_rand rng(id + 1); !stop;)
+        {
+          std::this_thread::sleep_for(std::chrono::microseconds(rng() % 2000));
+          const std::lock_guard lock(s_visit_mutex);
+          if (!s_is_playing)
+            continue;
+          pica::VisitHomeMenu();
+          ++s_num_visits;
+        }
+      });
+    }
+    const u32 resets = pica::g_resets;
+    RunResult r;
+    check(Play(seed * 1000003 + id, false, false, &r, timing), "errors");
+    stop = true;
+    if (home_menu.joinable())
+      home_menu.join();
+    const u32 num_resets = pica::g_resets - resets;
+    check(num_resets == (can_hang && pica::g_hang_after_draws == 0), "number of resets");
+    pica::g_hang_after_draws = s_hang_after_draws = 0;
+    s_visits = 0;
+    hangs += num_resets;
+    visits += s_num_visits;
+    parts += r.parts;
+    // The self test's picture. It compares pixels.
+    SW::CTRGPU::SyncGpu();
+    pica::g_draw = true;
+    SW::CTRGPU::g_min_part_size = 0x2000;
+    check(SW::CTRGPU::IsActive() && DirectDraw::s_draw, "not running any more");
+    const u32 logged_errors = g_logged_errors;
+    check(SW::CTRGPU::TestDraws() && g_logged_errors == logged_errors, "the next picture is wrong");
+    check(pica::g_errors == 0, "errors in the next picture");
+    // And before the next game.
+    SW::CTRGPU::Shutdown();
+    pica::VisitHomeMenu();
+    if (!what.empty() && failed++ < 8)
+      printf("case %u: %s\n", id, what.c_str());
+  }
+  printf("interruptions: %u cases, %llu parts, %u hangs, %u visits to the HOME Menu, %u failed\n",
+         cases, parts, hangs, visits, failed);
+  return failed != 0;
+}
+
 static int TestState(u32 cases, u32 seed)
 {
   const char* const only = getenv("ONLY");
@@ -844,9 +966,9 @@ static int TestState(u32 cases, u32 seed)
   for (u32 id = only ? atoi(only) : 0; id < cases; ++id)
   {
     RunResult r[2];
-    const bool pictures = id % 8 == 0;
+    const bool pictures = id % 40 < 4 || id % 40 == 24;
     bool ok = Play(seed * 1000003 + id, true, pictures, &r[0]);
-    ok &= Play(seed * 1000003 + id, false, pictures, &r[1]);
+    ok &= Play(seed * 1000003 + id, false, pictures, &r[1], GetTiming(id));
     if (!ok)
     {
       printf("case %u: errors\n", id);
@@ -859,7 +981,14 @@ static int TestState(u32 cases, u32 seed)
       draws[k] += r[k].pica_draws, words[k] += r[k].words, lists[k] += r[k].lists;
     std::string what;
     if (r[0].triangles.size() != r[1].triangles.size())
-      what = "number of triangles";
+    {
+      const auto difference = std::ranges::mismatch(
+          r[0].triangles, r[1].triangles, [](const pica::Triangle& a, const pica::Triangle& b) {
+            return std::memcmp(a.v, b.v, sizeof(a.v)) == 0;
+          });
+      what = fmt::format("number of triangles, another one from triangle {} on",
+                         difference.in1 - r[0].triangles.begin());
+    }
     for (size_t i = 0; i < r[0].triangles.size() && what.empty(); ++i)
     {
       const auto& a = r[0].triangles[i];
@@ -1370,6 +1499,8 @@ int main(int argc, char** argv)
     return TestWatchdog();
   if (what == "broken")
     return TestBrokenGpu();
+  if (what == "interruptions")
+    return TestInterruptions(cases, seed);
   if (what == "state")
     return TestState(cases, seed);
   if (what == "room")

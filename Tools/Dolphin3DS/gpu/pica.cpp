@@ -5,12 +5,19 @@
 #include "shader.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <mutex>
+#include <random>
+#include <thread>
 
 #include <sys/mman.h>
 
@@ -18,18 +25,22 @@
 #include <3ds.h>
 #include <citro3d.h>
 
+// libctru's part of the interrupts from GSP.
+extern "C" void gxCmdQueueInterrupt(GSPGPU_Event irq);
+
 namespace pica
 {
-bool g_exact = false, g_record = true, g_draw = true, g_run_late = true;
+bool g_exact = false, g_record = true, g_draw = true;
 std::vector<Triangle> g_triangles;
 std::vector<PixelState> g_states;
 u32 g_draws, g_bending_draws, g_lists, g_command_words, g_errors, g_list_id;
 std::vector<u32> g_screen(240 * 400);
 void (*g_filter_state)(PixelState& state) = nullptr;
-u32 g_hang_at_draw = 0, g_resets = 0, g_restarts = 0;
+u32 g_hang_at_draw = 0, g_hang_after_draws = 0, g_resets = 0, g_restarts = 0;
 bool g_broken = false, g_lose_interrupt = false, g_has_supervisor = true, g_is_active = true;
-static bool s_stuck = false;    // the GPU is
-static bool s_waiting = false;  // for an interrupt that doesn't come
+static std::atomic<bool> s_stuck = false;    // the GPU is
+static std::atomic<bool> s_waiting = false;  // for an interrupt that doesn't come
+static bool s_unwritten_pixels = false;      // are still in the GPU's caches
 static u32 s_draws_in_list = 0;
 static aptHookCookie s_first_hook{};
 
@@ -47,6 +58,8 @@ static u32 s_fixed_words[3], s_fixed_count;
 
 static void Error(const char* format, ...)
 {
+  static std::mutex s_mutex;
+  const std::lock_guard lock(s_mutex);
   if (g_errors++ < 20)
   {
     va_list args;
@@ -724,11 +737,12 @@ static void Draw(bool indexed)
     if (((s_regs[reg] >> 16) & 0x7F) == 0x7F)
       Error("register %03x is %g", reg, FromF24(s_regs[reg]));
   }
-  if (++s_draws_in_list == g_hang_at_draw)
+  if (++s_draws_in_list == g_hang_at_draw || (g_hang_after_draws != 0 && --g_hang_after_draws == 0))
   {
     s_stuck = true;
     return;
   }
+  s_unwritten_pixels = true;
   ++g_draws;
   if ((s_regs[GPUREG_ATTRIBBUFFERS_FORMAT_HIGH] >> 28) == 6)
     ++g_bending_draws;
@@ -795,8 +809,15 @@ static void WriteRegister(u32 reg, u32 value, u32 mask)
   u32 bits = 0;
   for (int i = 0; i < 4; ++i)
     bits |= (mask >> i & 1) * (0xFFu << (i * 8));
+  if ((reg == GPUREG_COLORBUFFER_LOC || reg == GPUREG_DEPTHBUFFER_LOC) && s_unwritten_pixels &&
+      s_regs[reg] != value)
+  {
+    Error("another target, but the last one's pixels haven't been written yet");
+  }
   s_regs[reg] = (s_regs[reg] & ~bits) | (value & bits);
 
+  if (reg == GPUREG_FRAMEBUFFER_FLUSH)
+    s_unwritten_pixels = false;
   if (reg == GPUREG_DRAWARRAYS || reg == GPUREG_DRAWELEMENTS)
   {
     Draw(reg == GPUREG_DRAWELEMENTS);
@@ -913,43 +934,215 @@ static void RunCommands(const u32* p, u32 words)
     Error("the command list ends in the wrong place");
 }
 
-// ---- libctru ----
+// ---- GSP ----
+// The 3DS's GPU service takes commands from libctru, and tells it when each of them is done.
 
-struct Queued
+static std::atomic<Timing> s_timing = Timing::Late;
+static std::minstd_rand s_timing_rng;
+
+struct GxCommand
 {
-  const u32* commands = nullptr;
-  u32 words = 0;
-  const u32* transfer = nullptr;
+  std::array<u32, 8> words;
+  std::vector<u32> list;  // what the command list was when GSP got it
 };
-static std::vector<Queued> s_queue;
-
-static void RunQueue()
+enum GxCommandId : u32
 {
-  while (!s_queue.empty() && !s_waiting)
+  GX_PROCESS_COMMAND_LIST = 1,
+  GX_DISPLAY_TRANSFER = 3,
+};
+// The first one is what the GPU is doing.
+static std::deque<GxCommand> s_commands;
+
+// For s_commands and the next few.
+static std::mutex s_mutex;
+static std::condition_variable s_new_command, s_new_event;
+static bool s_has_event = false;
+static bool s_has_gpu = true;  // the program (else the HOME Menu)
+static bool s_in_interrupt = false;
+
+static void SendInterrupt()
+{
+  u32 id;
   {
-    const Queued q = s_queue.front();
-    if (q.commands)
-    {
-      RunCommands(reinterpret_cast<const u32*>(
-                      FromPhys(osConvertVirtToPhys(q.commands), q.words * sizeof(u32))),
-                  q.words);
-      if (s_stuck || g_lose_interrupt)
-      {
-        g_lose_interrupt = false;
-        s_waiting = true;
-        return;
-      }
-    }
-    s_queue.erase(s_queue.begin());
-    if (q.transfer)
-    {
-      for (u32 y = 0; y < 400; ++y)
-      {
-        for (u32 x = 0; x < 240; ++x)
-          g_screen[y * 240 + x] = q.transfer[TileOffset(x, y, 240)];
-      }
-    }
+    const std::lock_guard lock(s_mutex);
+    id = s_commands.front().words[0] & 0xFF;
+    s_commands.pop_front();
+    s_has_event = true;
   }
+  s_in_interrupt = true;
+  gxCmdQueueInterrupt(id == GX_PROCESS_COMMAND_LIST ? GSPGPU_EVENT_P3D : GSPGPU_EVENT_PPF);
+  s_in_interrupt = false;
+  s_new_event.notify_all();
+}
+
+// The GPU does the next thing. Returns false if there is none.
+static bool DoCommand()
+{
+  GxCommand command;
+  {
+    const std::lock_guard lock(s_mutex);
+    if (s_commands.empty() || s_waiting)
+      return false;
+    if (!s_has_gpu)
+      Error("the GPU gets something to do while the HOME Menu has it");
+    command = s_commands.front();
+  }
+  const std::array<u32, 8>& w = command.words;
+  switch (w[0] & 0xFF)
+  {
+  case GX_PROCESS_COMMAND_LIST:
+  {
+    const u32* const list = reinterpret_cast<const u32*>(w[1]);
+    if (!std::equal(command.list.begin(), command.list.end(), list))
+      Error("a command list has changed since GSP got it");
+    if (w[7])
+      Flush(w[1], w[2]);
+    const u32 address = osConvertVirtToPhys(list);
+    s_regs[GPUREG_CMDBUF_SIZE0] = w[2] >> 3;
+    s_regs[GPUREG_CMDBUF_ADDR0] = address >> 3;
+    RunCommands(reinterpret_cast<const u32*>(FromPhys(address, w[2])), w[2] / sizeof(u32));
+    if (s_stuck || g_lose_interrupt)
+    {
+      g_lose_interrupt = false;
+      const std::lock_guard lock(s_mutex);
+      s_waiting = true;
+      return true;
+    }
+    break;
+  }
+  case GX_DISPLAY_TRANSFER:
+  {
+    if (s_unwritten_pixels)
+      Error("a display transfer, but the last pixels haven't been written yet");
+    const u32* const picture = reinterpret_cast<const u32*>(w[1]);
+    for (u32 y = 0; y < 400; ++y)
+    {
+      for (u32 x = 0; x < 240; ++x)
+        g_screen[y * 240 + x] = picture[TileOffset(x, y, 240)];
+    }
+    break;
+  }
+  default:
+    Error("GX command %08x", w[0]);
+  }
+  SendInterrupt();
+  return true;
+}
+
+void PassTime()
+{
+  if (s_in_interrupt || (s_timing != Timing::AtOnce && s_timing != Timing::Random))
+    return;
+  while ((s_timing == Timing::AtOnce || s_timing_rng() % 2 == 0) && DoCommand())
+    ;
+}
+
+// With threads, everything takes a little longer here and there, so that others get in between.
+static void Dawdle()
+{
+  static thread_local std::minstd_rand s_rng(
+      std::hash<std::thread::id>()(std::this_thread::get_id()));
+  if (s_timing == Timing::Thread && s_rng() % 4 == 0)
+    std::this_thread::sleep_for(std::chrono::microseconds(s_rng() % 100));
+}
+
+static std::thread s_thread;
+
+void SetTiming(Timing timing, u32 seed)
+{
+  if (s_thread.joinable())
+  {
+    {
+      const std::lock_guard lock(s_mutex);
+      s_timing = Timing::Late;
+    }
+    s_new_command.notify_all();
+    s_thread.join();
+  }
+  s_timing = timing;
+  s_timing_rng.seed(seed + 1);
+  if (timing != Timing::Thread)
+    return;
+  s_thread = std::thread([] {
+    while (true)
+    {
+      {
+        std::unique_lock lock(s_mutex);
+        s_new_command.wait(
+            lock, [] { return s_timing != Timing::Thread || (!s_commands.empty() && !s_waiting); });
+        if (s_timing != Timing::Thread)
+          return;
+      }
+      Dawdle();
+      DoCommand();
+    }
+  });
+}
+
+static std::atomic<u64> s_ticks = 1;
+
+// Something happens at least at the end of each picture on the screens.
+static void WaitForEvent()
+{
+  static thread_local u32 s_num_waits = 0;
+  bool is_busy;
+  if (s_timing == Timing::Thread)
+  {
+    std::unique_lock lock(s_mutex);
+    s_new_event.wait_for(lock, std::chrono::milliseconds(1), [] { return s_has_event; });
+    // This PC may have other things to do than to let the thread get on.
+    is_busy = s_has_event || (!s_commands.empty() && !s_waiting);
+    s_has_event = false;
+  }
+  else
+  {
+    is_busy = DoCommand();
+  }
+  s_num_waits = is_busy ? 0 : s_num_waits + 1;
+  if (s_num_waits > 100000)
+  {
+    printf("waits for the GPU forever\n");
+    abort();
+  }
+  s_ticks += SYSCLOCK_ARM11 / (is_busy ? 10000 : 120);
+}
+
+// Everything that the GPU knows is gone.
+static void ForgetRegisters()
+{
+  for (u32& r : s_regs)
+    r = 0;
+  memset(s_code, 0xEE, sizeof(s_code));
+  memset(s_opdescs, 0xEE, sizeof(s_opdescs));
+  for (auto& u : s_uniforms)
+    for (float& f : u)
+      f = 1e9f;
+  for (bool& lost : s_fixed_lost)
+    lost = true;
+  s_unwritten_pixels = false;
+}
+
+void VisitHomeMenu()
+{
+  const auto call_hooks = [](APT_HookType type) {
+    for (const aptHookCookie* hook = &s_first_hook; hook && hook->callback; hook = hook->next)
+      hook->callback(type, hook->param);
+  };
+  call_hooks(APTHOOK_ONSUSPEND);
+  {
+    const std::lock_guard lock(s_mutex);
+    if (!s_commands.empty())
+      Error("the HOME Menu gets the GPU while it's busy");
+    s_has_gpu = false;
+    ForgetRegisters();
+  }
+  if (s_timing == Timing::Thread)
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  {
+    const std::lock_guard lock(s_mutex);
+    s_has_gpu = true;
+  }
+  call_hooks(APTHOOK_ONRESTORE);
 }
 
 static u32 s_gpu_control = 0x1007F;
@@ -968,15 +1161,11 @@ void AfterSupervisor()
   ++g_resets;
   if (!g_broken)
     s_stuck = false;
-  for (u32& r : s_regs)
-    r = 0;
-  memset(s_code, 0xEE, sizeof(s_code));
-  memset(s_opdescs, 0xEE, sizeof(s_opdescs));
-  for (auto& u : s_uniforms)
-    for (float& f : u)
-      f = 1e9f;
-  for (bool& lost : s_fixed_lost)
-    lost = true;
+  ForgetRegisters();
+  // The lists that GSP already has may change now.
+  const std::lock_guard lock(s_mutex);
+  for (GxCommand& command : s_commands)
+    command.list.clear();
 }
 
 struct Allocator
@@ -1095,7 +1284,9 @@ Result GSPGPU_FlushDataCache(const void* data, u32 size)
   static const char* const option = getenv("FLUSH");
   if (option && *option == '0' && size != pica::LINEAR_SIZE)
     return 0;
+  pica::Dawdle();
   pica::Flush(u32(data), size);
+  pica::PassTime();
   return 0;
 }
 Result GSPGPU_InvalidateDataCache(const void*, u32)
@@ -1168,18 +1359,39 @@ Result GSPGPU_WriteHWRegs(u32 address, const u32* data, u8 size)
   // The interrupt goes to whoever waits for one.
   if (pica::s_waiting)
   {
-    pica::s_waiting = false;
-    pica::s_queue.erase(pica::s_queue.begin());
+    pica::SendInterrupt();
+    {
+      const std::lock_guard lock(pica::s_mutex);
+      pica::s_waiting = false;
+    }
+    pica::s_new_command.notify_all();
   }
+  return 0;
+}
+Result gspSubmitGxCommand(const u32 words[8])
+{
+  pica::GxCommand command;
+  std::copy_n(words, 8, command.words.begin());
+  if ((words[0] & 0xFF) == pica::GX_PROCESS_COMMAND_LIST)
+  {
+    const u32* const list = reinterpret_cast<const u32*>(words[1]);
+    command.list.assign(list, list + words[2] / sizeof(u32));
+  }
+  {
+    const std::lock_guard lock(pica::s_mutex);
+    if (pica::s_commands.size() == 15)
+      pica::Error("GSP has no room for another command");
+    pica::s_commands.push_back(std::move(command));
+  }
+  pica::s_new_command.notify_all();
   return 0;
 }
 void gspSetEventCallback(GSPGPU_Event, ThreadFunc, void*, bool)
 {
 }
-static u64 s_ticks = 1;
 GSPGPU_Event gspWaitForAnyEvent(void)
 {
-  s_ticks += SYSCLOCK_ARM11 / 120;
+  pica::WaitForEvent();
   return GSPGPU_EVENT_VBlank0;
 }
 void gspWaitForEvent(GSPGPU_Event, bool)
@@ -1192,51 +1404,21 @@ u8* gfxGetFramebuffer(gfxScreen_t, gfx3dSide_t, u16*, u16*)
 {
   return nullptr;
 }
-void GX_BindQueue(gxCmdQueue_s*)
+// For libctru's queue.
+static std::mutex s_queue_lock;
+void LightLock_Lock(LightLock*)
 {
+  pica::Dawdle();
+  s_queue_lock.lock();
 }
-void gxCmdQueueClear(gxCmdQueue_s*)
+void LightLock_Unlock(LightLock*)
 {
+  s_queue_lock.unlock();
+  pica::PassTime();
 }
-void gxCmdQueueRun(gxCmdQueue_s*)
+void svcSleepThread(s64 time_ns)
 {
-}
-void gxCmdQueueStop(gxCmdQueue_s*)
-{
-}
-bool gxCmdQueueWait(gxCmdQueue_s*, s64 timeout)
-{
-  pica::RunQueue();
-  if (pica::s_waiting && timeout < 0)
-  {
-    printf("waits for the GPU forever\n");
-    abort();
-  }
-  return !pica::s_waiting;
-}
-Result GX_ProcessCommandList(u32* buffer, u32 size, u8 flags)
-{
-  if (flags & GX_CMDLIST_FLUSH)
-    pica::Flush(u32(buffer), size);
-  pica::s_queue.push_back({buffer, size / 4, nullptr});
-  if (!pica::g_run_late)
-    pica::RunQueue();
-  return 0;
-}
-Result GX_DisplayTransfer(u32* in, u32, u32*, u32, u32)
-{
-  pica::s_queue.push_back({nullptr, 0, in});
-  if (!pica::g_run_late)
-    pica::RunQueue();
-  return 0;
-}
-Result GX_TextureCopy(u32*, u32, u32*, u32, u32, u32)
-{
-  abort();
-}
-Result GX_MemoryFill(u32*, u32, u32*, u16, u32*, u32, u32*, u16)
-{
-  abort();
+  std::this_thread::sleep_for(std::chrono::nanoseconds(time_ns));
 }
 double osTickCounterRead(const TickCounter*)
 {
@@ -1244,7 +1426,8 @@ double osTickCounterRead(const TickCounter*)
 }
 u64 svcGetSystemTick()
 {
-  return s_ticks;
+  pica::PassTime();
+  return pica::s_ticks;
 }
 // As in citro3d (its source isn't here).
 void Mtx_OrthoTilt(C3D_Mtx* m, float left, float right, float bottom, float top, float near,

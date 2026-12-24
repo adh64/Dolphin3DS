@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
+#include <utility>
 #include <vector>
 
 #include "Common/Logging/Log.h"
@@ -46,6 +48,15 @@ constexpr size_t CMDBUF_SIZE = 0x100000;
 constexpr u32 VERTEX_BYTES = 0x180000;
 constexpr u32 MAX_VERTEX_BYTES = 0x380000;
 constexpr u32 INDEX_COUNT = 0x40000;
+
+// The GPU gets a picture in parts, so that it draws while the rest is still being prepared: another
+// one each time it has nothing left to do. Each part is some work of its own (handing it over, and
+// an interrupt at its end), so there are only about this many, unless a picture has much more in it
+// than the last one.
+constexpr u32 PARTS_PER_PICTURE = 16;
+// The queue has room for this many commands. After that, libctru stops the program.
+constexpr u32 QUEUE_SIZE = 32;
+static_assert(MAX_PARTS + 4 <= QUEUE_SIZE);
 
 constexpr u32 DISPLAY_TRANSFER_FLAGS =
     GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
@@ -105,6 +116,21 @@ C3D_Tex s_depth_texture;  // shares the EFB's depth buffer
 
 bool s_in_frame = false;
 bool s_flush_everything = false;  // at the end of the next frame
+// What the GPU has already got of the current frame.
+struct Submitted
+{
+  u32 num_parts = 0;
+  // Up to where in g_draw_memory.
+  u32 vertex_pos = 0;
+  u32 index_pos = 0;
+};
+Submitted s_submitted;
+// The next part has to have at least this size.
+constexpr u32 NO_MORE_PARTS = std::numeric_limits<u32>::max();
+u32 s_min_part_size = NO_MORE_PARTS;
+// Commands and vertices, in bytes.
+u32 s_picture_size = 0;
+u32 s_last_picture_size = 0;
 // The GPU got stuck for good.
 bool s_is_dead = false;
 Target s_target = Target::None;
@@ -127,6 +153,52 @@ void LogInit(const char* what)
   ERROR_LOG_FMT(VIDEO, "3DS GPU renderer: {} failed, using the software renderer", what);
 }
 
+// How much there is that the GPU hasn't got yet, in bytes.
+u32 GetPartSize()
+{
+  return gpuCmdBufOffset * sizeof(ctru_u32) + g_draw_memory.vertex_pos - s_submitted.vertex_pos;
+}
+
+// Gets everything ready for C3D_FrameSplit() or C3D_FrameEnd().
+void FinishPart()
+{
+  OnPartEnd(s_submitted.num_parts == 0);
+  s_picture_size += GetPartSize();
+  FlushMemory(g_draw_memory.vertices + s_submitted.vertex_pos,
+              g_draw_memory.vertex_pos - s_submitted.vertex_pos);
+  FlushMemory(g_draw_memory.indices + s_submitted.index_pos,
+              (g_draw_memory.index_pos - s_submitted.index_pos) * sizeof(u16));
+  s_submitted = {.num_parts = s_submitted.num_parts + 1,
+                 .vertex_pos = g_draw_memory.vertex_pos,
+                 .index_pos = g_draw_memory.index_pos};
+  FrameSkip::Count(FrameSkip::s_gpu_parts);
+}
+
+// Lets the GPU start with what there is of the frame so far.
+void SubmitPart()
+{
+  const FrameSkip::PhaseScope phase(FrameSkip::Phase::GpuWait);
+  FlushPendingDraws();
+  if (gpuCmdBufOffset == 0)
+    return;
+  if (!TryLockGpu())
+  {
+    s_min_part_size = NO_MORE_PARTS;
+    return;
+  }
+  FinishPart();
+  C3D_FrameSplit(GX_CMDLIST_FLUSH);
+  // Once it's running, the queue takes everything that comes after this on its own.
+  if (s_submitted.num_parts == 1)
+    gxCmdQueueRun(&__C3D_Context);
+  UnlockGpu();
+  if (s_submitted.num_parts == MAX_PARTS)
+    s_min_part_size = NO_MORE_PARTS;
+  // citro3d only lets the GPU write its caches to the target if it knows of draws since then. It
+  // doesn't know of WriteDraw()'s.
+  g_context_changed = true;
+}
+
 void EndFrame()
 {
   if (!s_in_frame)
@@ -134,15 +206,26 @@ void EndFrame()
   FlushPendingDraws();
   if (!s_is_dead)
   {
-    OnFrameEnd();
-    FlushMemory(g_draw_memory.vertices, g_draw_memory.vertex_pos);
-    FlushMemory(g_draw_memory.indices, g_draw_memory.index_pos * sizeof(u16));
+    FinishPart();
+    LockGpu();
     // Without this flag, citro3d flushes all 16 MB that the GPU can read. That takes milliseconds,
     // and then the L2 cache is empty for all cores.
     C3D_FrameEnd(s_flush_everything ? 0 : GX_CMDLIST_FLUSH);
+    UnlockGpu();
     s_flush_everything = false;
   }
   s_in_frame = false;
+}
+
+// Whether the GPU can get this frame in parts.
+bool CanSubmitParts()
+{
+  // The flush of everything has to come before the first part, but it's at the end of the frame.
+  if (s_is_dead || s_flush_everything)
+    return false;
+  // Another version of citro3d may have something else there.
+  return __C3D_Context.maxEntries == QUEUE_SIZE && __C3D_Context.numEntries == 0 &&
+         __C3D_Context.entries && __C3D_Context.callback;
 }
 
 void StopDrawingVertices()
@@ -427,6 +510,8 @@ void EnsureFrame()
 {
   // citro3d stops the program if a command list runs over.
   constexpr u32 MIN_FREE_WORDS = 0x2000;
+  if (s_in_frame && GetPartSize() >= s_min_part_size && IsGpuIdle())
+    SubmitPart();
   if (s_in_frame && gpuCmdBufOffset + MIN_FREE_WORDS > gpuCmdBufSize)
     EndFrame();
   if (s_in_frame)
@@ -458,6 +543,10 @@ void EnsureFrame()
   g_context_changed = true;
   g_draw_memory.vertex_pos = 0;
   g_draw_memory.index_pos = 0;
+  s_submitted = {};
+  s_min_part_size = CanSubmitParts() ?
+                        std::max(g_min_part_size, s_last_picture_size / PARTS_PER_PICTURE) :
+                        NO_MORE_PARTS;
   ++s_sync;
   FreeRetired();
   ForgetTextures();
@@ -915,6 +1004,7 @@ void PresentEfb(const MathUtil::Rectangle<int>& rc)
            1.0f - b / TARGET_SIZE);
 
   EndFrame();
+  s_last_picture_size = std::exchange(s_picture_size, 0);
   OnTexturesMayHaveChanged();
   ++s_picture;
   s_frames.fetch_add(1, std::memory_order_relaxed);

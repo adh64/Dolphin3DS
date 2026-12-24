@@ -49,7 +49,8 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `vertices-changes` | The same if the converter is only told what changed since the last draw |
 | `vertices-copies` | The ARM11 code that the converter writes for copying vertices |
 | `gpu-start` | The renderer's own test at the first start of a game, on a GPU that works and on broken ones, and what it does when the GPU gets stuck |
-| `gpu-state` | Random scenes look the same whether the renderer only sends the GPU what changed, or everything for each draw |
+| `gpu-interruptions` | The GPU gets stuck, or the HOME Menu opens, at any time in random scenes. The pictures after that have to be right |
+| `gpu-state` | Random scenes look the same whether the renderer only sends the GPU what changed, or everything for each draw. It gets the pictures in parts, and starts with each of them at once, late, or at any time |
 | `gpu-room` | The same with hardly any memory for textures |
 | `gpu-compare` | Pictures with vertices from the GPU, compared to those with vertices from Dolphin's code |
 | `gpu-numbers` | Infinite and huge numbers from the game never reach the 3DS GPU, which could get stuck |
@@ -129,14 +130,15 @@ REPORT=report.txt TIERS=1 JITONLY=1 MAX=60000000 bin/jit guest-programs/game/gam
 # How long the JIT itself takes: it compiles all blocks of a real game 5 times. The checksums say
 # whether another version of it makes the same code, and CODE=file writes that.
 time bin/jit compile 5 dolphin.log
-# Reading the controls, and converting vertices
+# Reading the controls
 bin/control-cost
-env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost
+# Converting the vertices of a picture that a dolphin.log describes, one line for each of its materials
+env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost Binaries/Dolphin3DS.elf dolphin.log
 ```
 
-The last two run functions of the finished 3DS build, so they need one. `wii-remote ELF` prints what the
-emulated Wii Remote and GameCube controller report for a random sequence of buttons and settings, to compare
-two builds.
+`control-cost` and `vertex-cost` run functions of the finished 3DS build, so they need one. `wii-remote ELF`
+prints what the emulated Wii Remote and GameCube controller report for a random sequence of buttons and
+settings, to compare two builds.
 
 ## Tools
 

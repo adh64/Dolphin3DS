@@ -131,7 +131,7 @@ $(eval $(call program,vertices,$(VERTEX_LOADER) $(CODE_EMITTER) \
   -I$(HERE)/arm/include $(FLAGS_32) -fno-exceptions,$(LINK_32)))
 
 LIBRARY_FLAGS := -m32 -msse2 -mfpmath=sse -O2 -g1 -w -D__3DS__ -I$(HERE)/libraries
-LIBRARY_OBJECTS := $(patsubst %,$(OUT)/libctru-objects/%.o, gpu shaderProgram shbin) \
+LIBRARY_OBJECTS := $(patsubst %,$(OUT)/libctru-objects/%.o, gpu gx gxqueue shaderProgram shbin) \
   $(patsubst %,$(OUT)/citro3d-objects/%.o, attribs base buffers drawArrays drawElements effect \
     framebuffer immediate renderqueue texenv texture uniforms)
 $(LIBCTRU)/libctru/include/3ds.h:
