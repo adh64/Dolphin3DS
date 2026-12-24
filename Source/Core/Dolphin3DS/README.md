@@ -17,7 +17,7 @@ Everything that makes an app for the 3DS out of Dolphin's libraries: what Dolphi
 | `UI/Theme.h` | The colours |
 | `Display.cpp` | Both screens, and whose turn it is to draw on them |
 | `Messages.cpp` | Dolphin's log and message boxes, for the screens |
-| `LogFile.cpp` | Writes `dolphin.log` on another core, from the first game or error on |
+| `LogFile.cpp` | Deletes the last session's `dolphin.log`, and writes a new one from the first game or error on, both on another core |
 | `Settings.cpp` | The folders on the SD card, the default settings and controls, and what the settings page changes |
 | `Storage.cpp` | Mounts the RomFS with Dolphin's `Sys` folder, watches what the app asks the SD card for, and tidies up what older versions left behind |
 | `CardFolders.cpp` | Remembers what's in Dolphin's folders on the SD card, which takes long to answer |

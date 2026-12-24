@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include "Common/CTR/CTRInclude.h"
 #include "Common/CTR/Cores.h"
@@ -30,6 +31,8 @@ constexpr size_t MAX_EARLY_TEXT = 32 * 1024;
 class LogListener final : public Common::Log::LogListener
 {
 public:
+  explicit LogListener(std::string path) : m_path(std::move(path)) {}
+
   ~LogListener() override
   {
     if (!m_thread)
@@ -40,14 +43,18 @@ public:
     threadFree(m_thread);
   }
 
+  // The thread begins with that.
+  void DeleteOldFile()
+  {
+    std::lock_guard lk(m_lock);
+    StartThread();
+  }
+
   void Open()
   {
     std::lock_guard lk(m_lock);
-    if (m_thread)
-      return;
-    // (If there's no memory for it, the next error or game tries again.)
-    m_thread = threadCreate([](void* listener) { static_cast<LogListener*>(listener)->Run(); },
-                            this, STACK_SIZE, PRIORITY, Common::CTR::GetHelperCore(), false);
+    StartThread();
+    m_is_open.Set();
     m_changed.Set();
   }
 
@@ -59,7 +66,7 @@ public:
     message.emplace_back(text);
     {
       std::lock_guard lk(m_lock);
-      if (!m_thread)
+      if (!m_thread || !m_is_open.IsSet())
       {
         m_early_text_size += message.front().size();
         if (m_early_text_size > MAX_EARLY_TEXT)
@@ -73,13 +80,30 @@ public:
   }
 
 private:
+  void StartThread()
+  {
+    if (m_thread)
+      return;
+    // (If there's no memory for it, the next error or game tries again.)
+    m_thread = threadCreate([](void* listener) { static_cast<LogListener*>(listener)->Run(); },
+                            this, STACK_SIZE, PRIORITY, Common::CTR::GetHelperCore(), false);
+  }
+
   void Run()
   {
+    // It's about an earlier session.
+    File::Delete(m_path, File::IfAbsentBehavior::NoConsoleWarning);
+    while (!m_is_open.IsSet())
+    {
+      if (m_is_ending.IsSet())
+        return;
+      m_changed.Wait();
+    }
+
     // (If this doesn't work, there's no log.)
-    const std::string path = File::GetUserPath(F_MAINLOG_IDX);
-    File::CreateFullPath(path);
+    File::CreateFullPath(m_path);
     std::ofstream file;
-    File::OpenFStream(file, path, std::ios::out | std::ios::trunc);
+    File::OpenFStream(file, m_path, std::ios::out | std::ios::trunc);
     while (true)
     {
       const bool is_ending = m_is_ending.IsSet();
@@ -97,12 +121,14 @@ private:
     }
   }
 
+  const std::string m_path;
   std::mutex m_lock;
   // Those that aren't in the file yet.
   std::list<std::string> m_messages;
   size_t m_early_text_size = 0;
   Thread m_thread = nullptr;
   Common::Event m_changed;
+  Common::Flag m_is_open;
   Common::Flag m_is_ending;
 };
 
@@ -115,10 +141,15 @@ void ListenToLog()
   auto* const log_manager = Common::Log::LogManager::GetInstance();
   for (int type = 0; type < static_cast<int>(Common::Log::LogType::NUMBER_OF_LOGS); ++type)
     log_manager->SetEnable(static_cast<Common::Log::LogType>(type), true);
-  auto listener = std::make_unique<LogListener>();
+  auto listener = std::make_unique<LogListener>(File::GetUserPath(F_MAINLOG_IDX));
   s_listener = listener.get();
   log_manager->RegisterListener(Common::Log::LogListener::FILE_LISTENER, std::move(listener));
   log_manager->EnableListener(Common::Log::LogListener::FILE_LISTENER, true);
+}
+
+void DeleteOldFile()
+{
+  s_listener->DeleteOldFile();
 }
 
 void Open()

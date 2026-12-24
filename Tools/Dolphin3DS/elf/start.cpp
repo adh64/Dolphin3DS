@@ -549,12 +549,15 @@ int main(int argc, char** argv)
     for (const char* const folder : {"Cache/Dump/Audio", "Load/Textures", "Saves/States"})
       fs::create_directories(root / folder);
     Write(root / "Load/GraphicMods/mod.json", "Something");
+    Write(root / "Cache/Logs/dolphin.log", "The last session");
     const Result result = run({}, 60);
     check(result, 0.5, 40);
     Check(result.errors.empty() && !result.has_shown_details, "There's nothing wrong");
     for (const char* const folder : {"Cache/Dump", "Load/Textures", "Saves/States"})
       Check(!fs::exists(root / folder), std::string(folder) + " is still there");
     Check(fs::exists(root / "Load/GraphicMods/mod.json"), "A file of the user is gone");
+    Check(!fs::exists(root / "Cache/Logs/dolphin.log"),
+          "The log of the last session is still there");
   }
   else if (name == "slow")
   {

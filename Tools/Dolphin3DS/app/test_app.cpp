@@ -276,21 +276,32 @@ std::string WaitForLog(std::string_view text)
   return log;
 }
 
-// The file only has the last session with a game or an error.
+bool WaitUntilLogIsGone()
+{
+  for (int i = 0; i < 2000 && fs::exists(LOG_FILE); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  return !fs::exists(LOG_FILE);
+}
+
+// The file only has this session, from the first game or error on.
 void TestLog()
 {
   Write(LOG_FILE, "The last session");
   Run("A session without a game", [] {
     Wait(2);
+    Check(WaitUntilLogIsGone(), "The start has to delete the log of the last session");
     Press(KEY_DOWN);
     Press(KEY_X);
     Press(KEY_B);
     Press(KEY_START);
   });
-  Check(Read(LOG_FILE) == "The last session", "The log of the last session has to stay");
+  Check(!fs::exists(LOG_FILE), "Without a game or an error, there's no log");
+  Write(LOG_FILE, "The last session");
+  Run("A session that ends at once", [] { Press(KEY_START); });
+  Check(!fs::exists(LOG_FILE), "Even the shortest session has to delete the log of the last one");
+  Write(LOG_FILE, "The last session");
   Run("A session with a game", [] {
     Wait(2);
-    Check(Read(LOG_FILE) == "The last session", "The log may only change when a game starts");
     StartGame(0, SONIC_ADVENTURE);
     const std::string log = WaitForLog("Getting ready for games took");
     const size_t start = log.find("The start of Dolphin3DS took");
@@ -308,16 +319,20 @@ void TestLog()
           "An error has to be in the log at once, with what came before");
     Press(KEY_START);
   });
+  Check(fs::exists(LOG_FILE), "The log has to stay until the next start");
+  SetMemoryForThreads(false);
   Run("An error when there's no memory for the log's thread", [] {
     Wait(2);
-    SetMemoryForThreads(false);
-    ERROR_LOG_FMT(COMMON, "This is an error");
+    Check(Read(LOG_FILE).contains("This is an error"), "Nothing can delete the log yet");
+    ERROR_LOG_FMT(COMMON, "This is the first error");
     SetMemoryForThreads(true);
     ERROR_LOG_FMT(COMMON, "This is another error");
-    Check(WaitForLog("This is another error").contains("This is an error"),
+    const std::string log = WaitForLog("This is another error");
+    Check(log.contains("This is the first error") && !log.contains("This is an error"),
           "The first error has to be in the log as soon as there's memory");
     Press(KEY_START);
   });
+  SetMemoryForThreads(true);
 
   constexpr int NUM_THREADS = 4;
   constexpr int NUM_MESSAGES = 500;

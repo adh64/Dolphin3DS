@@ -15,6 +15,7 @@
 #include "Dolphin3DS/CodeInfo.h"
 #include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Fatal.h"
+#include "Dolphin3DS/LogFile.h"
 #include "Dolphin3DS/MemoryMode.h"
 #include "Dolphin3DS/Settings.h"
 #include "Dolphin3DS/Storage.h"
@@ -169,6 +170,7 @@ public:
 
     hidSetRepeatParameters(18, 5);
     FindGames();
+    LogFile::DeleteOldFile();
     while (WaitForInput())
     {
       if (std::string clock = GetClock(); clock != m_clock)

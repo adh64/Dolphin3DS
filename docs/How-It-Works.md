@@ -42,10 +42,11 @@ list of files it opens, and the reports for the log are left out.
 
 ## The log
 
-`sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log` is about the last session with a game or an error. Its first line
-names the build, with a checksum of its code. A thread on core 3 writes it, so that nothing has to wait for
-the SD card. (If the console itself crashes, the last lines before that may be missing.) Besides Dolphin's
-warnings and errors, it has these lines:
+`sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log` is about a single session. Dolphin3DS deletes the old one when it
+starts, and makes a new one when a game starts or something goes wrong. So copy it before you open Dolphin3DS
+again. Its first line names the build, with a checksum of its code. A thread on core 3 writes it, so that
+nothing has to wait for the SD card. (If the console itself crashes, the last lines before that may be
+missing.) Besides Dolphin's warnings and errors, it has these lines:
 
 | Lines | What they say |
 | --- | --- |

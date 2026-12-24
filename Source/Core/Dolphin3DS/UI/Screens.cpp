@@ -605,15 +605,15 @@ void DrawMessage(Canvas& canvas, const Message& message)
 {
   canvas.FillRect(GetBounds(canvas), Theme::BACKGROUND);
   const Rect area = GetBounds(canvas).Shrink(2 * MARGIN, 0);
-  const auto draw_text = [&](int y) {
-    canvas.DrawParagraph({area.x, y, area.width, 80}, message.text, Font::Body, Theme::TEXT_SOFT,
-                         Align::Center);
+  const auto draw_text = [&](int y, int height) {
+    canvas.DrawParagraph({area.x, y, area.width, height}, message.text, Font::Body,
+                         Theme::TEXT_SOFT, Align::Center);
   };
   if (message.details.empty())
   {
     canvas.DrawIcon(area.CenterX(), 72, message.icon, IconSize::Large, message.color);
     canvas.DrawText(area.CenterX(), 110, message.title, Font::Title, Theme::TEXT, Align::Center);
-    draw_text(120);
+    draw_text(120, 80);
   }
   else
   {
@@ -622,7 +622,7 @@ void DrawMessage(Canvas& canvas, const Message& message)
     constexpr int HEADER_HEIGHT = 33;
     constexpr int ICON_WIDTH = 32;
     constexpr int SPACE = 8;
-    const int text_height = GetParagraphHeight(message.text, Font::Body, area.width);
+    const int text_height = std::min(GetParagraphHeight(message.text, Font::Body, area.width), 110);
     Rect card{SPACE, 0, canvas.GetWidth() - 2 * SPACE, 0};
     card.height =
         GetParagraphHeight(message.details, Font::Small, card.Shrink(10, SPACE).width) + 2 * SPACE;
@@ -633,7 +633,7 @@ void DrawMessage(Canvas& canvas, const Message& message)
     canvas.DrawIcon(x + ICON_WIDTH / 2 - 5, y + 16, message.icon, IconSize::Large, message.color);
     canvas.DrawText(x + ICON_WIDTH, y + 23, message.title, Font::Title, Theme::TEXT);
     y += HEADER_HEIGHT;
-    draw_text(y);
+    draw_text(y, text_height);
     card.y = y + text_height + SPACE;
     card.height = std::min(card.height, FOOTER.y - SPACE - card.y);
     DrawCard(canvas, card);
