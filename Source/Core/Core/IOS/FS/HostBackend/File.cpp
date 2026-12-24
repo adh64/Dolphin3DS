@@ -44,6 +44,19 @@ std::shared_ptr<File::IOFile> HostFileSystem::OpenHostFile(const std::string& ho
   // All files are opened read/write. Actual access rights will be controlled per handle by the
   // read/write functions below
   File::IOFile file;
+#ifdef __3DS__
+  // On the 3DS, nobody can answer the question below, and the usual answer would try again forever.
+  // A write-protected file can still be read, though.
+  if (!file.Open(host_path, "r+b"))
+  {
+    if (!file.Open(host_path, "rb"))
+    {
+      PanicAlertFmt("The file {} can't be opened.", host_path);
+      return nullptr;
+    }
+    PanicAlertFmt("The file {} is write-protected, so nothing can be saved in it.", host_path);
+  }
+#else
   while (!file.Open(host_path, "r+b"))
   {
     const bool try_again =
@@ -59,6 +72,7 @@ std::shared_ptr<File::IOFile> HostFileSystem::OpenHostFile(const std::string& ho
       return nullptr;
     }
   }
+#endif
 
   // This code will be called when all references to the shared pointer below have been removed.
   auto deleter = [this, host_path](File::IOFile* ptr) {

@@ -1,8 +1,9 @@
 # Tests and tools for Dolphin3DS
 
 The programs in this folder check the new parts of Dolphin3DS on a PC: the JIT, the 3DS GPU renderer, the
-work on several cores, the sound, and the app's own screens. They need no 3DS, no 3DS emulator and no game. Most of them do the same
-thing twice, once with Dolphin3DS' code and once with Dolphin's own, and compare the results.
+work on several cores, the sound, and the app itself. They need no 3DS, no 3DS emulator and no game. Most
+of them do the same thing twice, once with Dolphin3DS' code and once with Dolphin's own, and compare the
+results.
 
 They can't replace a try on a real 3DS, see [What they can't show](#what-they-cant-show).
 
@@ -30,7 +31,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 - `./run-tests.py jit gpu-state` only runs the tests whose names start with that. `--list` shows all names.
 - The tests use random numbers. `--seed 100` takes others, and `--scale 10` tests ten times as much. After
   a bigger change, both are a good idea.
-- `buttons` needs a build for the 3DS, too (`build-3ds.sh`). Without one, it's left out.
+- `buttons` and `start` need a build for the 3DS, too (`build-3ds.sh`). Without one, they're left out.
 
 ## What the tests check
 
@@ -61,6 +62,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
 | `app` | The whole app with buttons, touch and made-up games: the first start, the list of games, the settings, playing, games that don't start, stop by themselves or freeze, and SD cards of earlier builds, whose settings and saves have to stay |
 | `buttons` | The 3DS build itself: each button arrives at the GameCube controller, the Wii Remote and the Nunchuk |
+| `start` | The 3DS build from its first instruction to the list of games, and out again, with stand-ins for the parts of the 3DS's system that it uses: threads on four cores, memory, time and files. The SD card is empty, used, slow, damaged, write-protected, full, or stops answering. The app has to get to the list in time. Until then, something has to move on the screen, and if it takes long, the app has to say what it's waiting for |
 
 The JIT's tests run in five ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
 compiled again along the usual path, as `compatible`, like the app's `JIT, compatible`, and with `sessions`:
@@ -83,6 +85,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |
 | `app FOLDER PICTURES` | Saves pictures of all screens in the folder `PICTURES`. `FOLDER` is the SD card. It gets deleted first |
 | `timing`, `fifo` | `CASE=n` with `OPS=1` (`timing`), `DUMP=n` with `OPS=1` (`fifo`) |
+| `start ELF CIA SD_CARD` | When the time is up, it prints what each thread is waiting for, and the functions on its stack. The SD card stays in the folder `dolphin3ds-tests` for temporary files, with the app's `dolphin.log` |
 
 One more test needs the log of a real game: `jit game SEED COUNT dolphin.log` calls each function that the
 log has the code of, with made-up arguments in made-up memory, and compares what the interpreter and the JIT
@@ -144,7 +147,8 @@ emulated Wii Remote reports for a random sequence of buttons, to compare two bui
 - Mistakes that only show with the ARM11's order of memory accesses. A PC is stricter there.
 - What the real 3DS GPU does with something that its model in `gpu/pica.cpp` doesn't know. It has only what the
   renderer uses.
-- Anything about the 3DS's system, its sound chip, its Wi-Fi or its SD card.
+- How the 3DS's real system, its sound chip, its Wi-Fi and its SD card behave. `start` only has simple
+  stand-ins for them.
 
 Three differences are known and allowed for:
 
@@ -164,5 +168,5 @@ Three differences are known and allowed for:
 | `mixer`, `output`, `voices` | Sound |
 | `app` | The app's own screens, with stand-ins for libctru and for the parts of Dolphin that run a game |
 | `timing`, `fifo`, `original.patch` | Tests against the code from before the port. The patch makes that compile in here |
-| `elf` | Runs functions of the finished 3DS build, one ARM instruction at a time |
+| `elf` | Runs functions of the finished 3DS build, or the app until it shows the list of games, one ARM instruction at a time. `kernel.h` stands in for the 3DS's system |
 | `libraries` | Stand-ins for the few things that the tests need from other libraries |

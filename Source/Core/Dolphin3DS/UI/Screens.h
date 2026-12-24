@@ -148,6 +148,8 @@ struct Message
 
 // Either screen. Doesn't allocate memory.
 void DrawMessage(Canvas& canvas, const Message& message);
+// The same with a bar that shows that something goes on. `time_ms` tells where it is.
+void DrawBusyMessage(Canvas& canvas, const Message& message, u64 time_ms);
 // Which of the message's buttons is there.
 std::optional<size_t> FindMessageButton(const Message& message, int x, int y);
 }  // namespace Dolphin3DS::UI

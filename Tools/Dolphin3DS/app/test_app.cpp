@@ -189,6 +189,31 @@ void TestFirstStart()
   Check(fs::exists(ROOT + "Cache/GameList.bin"), "The list of games has to be kept");
 }
 
+void TestSlowStart()
+{
+  Emulator::SetStartUpWork([] {
+    const std::vector<u32> picture = GetPixels(GFX_BOTTOM);
+    svcSleepThread(500'000'000);
+    SavePicture("starting");
+    const std::vector<u32> next_picture = GetPixels(GFX_BOTTOM);
+    Check(picture != next_picture, "Something has to move while Dolphin3DS starts");
+    // Compare a part of the screen without the bar that moves.
+    const auto get_message = [](const std::vector<u32>& pixels) {
+      return std::vector<u32>(pixels.begin(), pixels.begin() + 200 * 320);
+    };
+    Check(get_message(picture) == get_message(next_picture), "Only the bar has to move at first");
+    svcSleepThread(13'000'000'000);
+    SavePicture("starting-slowly");
+    Check(get_message(picture) != get_message(GetPixels(GFX_BOTTOM)),
+          "If the start takes too long, the screen has to say more about it");
+  });
+  Run("A start that takes long", [] {
+    Wait(2);
+    Press(KEY_START);
+  });
+  Emulator::SetStartUpWork(nullptr);
+}
+
 void TestGameList()
 {
   Run("The list of games", [] {
@@ -492,6 +517,7 @@ int main(int argc, char** argv)
   fs::create_directory_symlink(ROMFS_DIRECTORY, "romfs:");
 
   TestFirstStart();
+  TestSlowStart();
   TestGameList();
   TestSettings();
   TestPlaying();

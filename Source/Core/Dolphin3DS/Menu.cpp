@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 
 #include "Common/CTR/CTRInclude.h"
+#include "Dolphin3DS/BusyScreen.h"
 #include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Fatal.h"
 #include "Dolphin3DS/Settings.h"
@@ -200,9 +201,11 @@ private:
         m_games.empty() ? s_last_game : m_games[m_game_list.GetSelected()].path;
     m_games.clear();
     ShowWelcome();
-    ShowBusy("Looking for games", "");
-    m_games = GameList::Scan(m_games_folder,
-                             [](const std::string& name) { ShowBusy("Looking for games", name); });
+    {
+      BusyScreen screen("Looking for games");
+      m_games = GameList::Scan(m_games_folder,
+                               [&screen](const std::string& name) { screen.SetStep(name); });
+    }
     size_t row = 0;
     while (row < m_games.size() && m_games[row].path != selected)
       ++row;
@@ -311,7 +314,7 @@ private:
              .buttons = BUTTONS},
             KEYS) == size_t{0})
     {
-      ShowBusy("Resetting the settings", "");
+      const BusyScreen screen("Resetting the settings");
       Settings::RestoreDefaults();
       m_settings = MakeSettings(m_about);
     }
@@ -380,16 +383,6 @@ void ShowWelcome()
 void ShowGame(const GameList::Entry& game)
 {
   UI::DrawGamePage(Display::Picture(Screen::Top).GetCanvas(), game, GetClock());
-}
-
-void ShowBusy(std::string_view title, std::string_view text)
-{
-  UI::DrawMessage(Display::Picture(Screen::Bottom).GetCanvas(), {.icon = UI::Icon::Wait,
-                                                                 .color = UI::Theme::ACCENT,
-                                                                 .title = title,
-                                                                 .text = text,
-                                                                 .details = {},
-                                                                 .buttons = {}});
 }
 
 std::optional<size_t> Ask(const UI::Message& message, std::span<const u32> keys)

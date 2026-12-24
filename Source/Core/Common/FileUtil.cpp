@@ -39,6 +39,7 @@
 #else
 #include <libgen.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -102,6 +103,18 @@ FileInfo::FileInfo(const char* path)
   }
   else
 #endif
+#ifdef __3DS__
+  {
+    // The standard library asks for the kind of a file and for its size one after the other, and
+    // each question takes a few milliseconds on the SD card.
+    struct stat info;
+    m_exists = stat(path, &info) == 0;
+    m_status.type(!m_exists             ? fs::file_type::not_found :
+                  S_ISDIR(info.st_mode) ? fs::file_type::directory :
+                                          fs::file_type::regular);
+    m_size = IsFile() ? info.st_size : 0;
+  }
+#else
   {
     const auto fs_path = StringToPath(path);
     std::error_code error;
@@ -111,6 +124,7 @@ FileInfo::FileInfo(const char* path)
       m_size = 0;
     m_exists = fs::exists(m_status);
   }
+#endif
 }
 
 bool FileInfo::Exists() const
@@ -306,7 +320,7 @@ bool Rename(const std::string& srcFilename, const std::string& destFilename)
   return !error;
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__3DS__)
 static void FSyncPath(const char* path)
 {
   int fd = open(path, O_RDONLY);
@@ -333,7 +347,7 @@ bool RenameSync(const std::string& srcFilename, const std::string& destFilename)
       ERROR_LOG_FMT(COMMON, "{} sync failed on {}: {}", __func__, srcFilename, err);
     close(fd);
   }
-#else
+#elif !defined(__3DS__)
   char* path = strdup(srcFilename.c_str());
   FSyncPath(path);
   FSyncPath(dirname(path));

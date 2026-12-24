@@ -181,10 +181,13 @@ public:
     SaveToSYSCONF(layer->GetLayer(), SkipIfControlledByGuest::Yes);
 
     std::map<Config::System, Common::IniFile> inis;
+    std::map<Config::System, std::string> old_contents;
 
     for (const auto& system : system_to_ini)
     {
-      inis[system.first].Load(File::GetUserPath(system.second));
+      Common::IniFile& ini = inis[system.first];
+      ini.Load(File::GetUserPath(system.second));
+      old_contents[system.first] = ini.GetFileContents();
     }
 
     for (const auto& config : layer->GetLayerMap())
@@ -226,7 +229,9 @@ public:
 
     for (const auto& system : system_to_ini)
     {
-      inis[system.first].Save(File::GetUserPath(system.second));
+      // Most files stay the same, and writing one takes long on an SD card.
+      if (inis[system.first].GetFileContents() != old_contents[system.first])
+        inis[system.first].Save(File::GetUserPath(system.second));
     }
   }
 
