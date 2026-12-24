@@ -83,6 +83,8 @@ struct Gen
   u32 frames =
       getenv("FRAMES") ? atoi(getenv("FRAMES")) : 0;  // percent of the functions: with stack frames
   u32 reserved = 0;  // registers that only the group of instructions being made changes
+  // For what was added later, so that each seed still gives the same program otherwise.
+  Rng more{Rng(r).g() ^ 0x5EED};
 
   Gen(Rng& rng) : r(rng) {}
   void E(u32 x) { code.push_back(x); }
@@ -122,7 +124,58 @@ struct Gen
     return d;
   }
 
+  // After a single instruction was made: now and then, one of its registers gets a copy of another
+  // one first, or what's a bit further on. The JIT may then have both in the same ARM register.
+  void AddCopy(size_t start)
+  {
+    if (code.size() != start + 1)
+      return;
+    const u32 inst = code.back(), op = inst >> 26, xo = inst >> 1 & 0x3FF;
+    // Those that store a register and change another one: stwu and the like.
+    const bool stores_and_adds =
+        op == 37 || op == 39 || op == 45 || (op == 31 && (xo == 183 || xo == 247 || xo == 439));
+    if (!more.P(stores_and_adds ? 60 : 20))
+      return;
+    if (!((op >= 7 && op <= 15) || (op >= 20 && op <= 29) || op == 31 || (op >= 32 && op <= 45)))
+      return;
+    const u32 registers[] = {inst >> 21 & 31, inst >> 16 & 31, inst >> 11 & 31};
+    const u32 count = op == 31 ? 3 : 2;
+    const u32 to = registers[more.U(count)], from = registers[more.U(count)];
+    if (to == from || std::find(std::begin(FREE), std::end(FREE), to) == std::end(FREE) ||
+        (reserved >> to & 1) != 0)
+    {
+      return;
+    }
+    if (from != 0 && more.P(30))
+      code.back() = D(14, to, from, (more.U(16) - 8) * 4);  // addi
+    else
+      code.back() = X(31, from, to, from, 444);  // mr
+    E(inst);
+    // Nothing needs the copy after this.
+    if (more.P(40))
+      E(D(14, to, 0, more.U(64)));
+  }
+
   void Integer()
+  {
+    const size_t start = code.size();
+    AnyInteger();
+    AddCopy(start);
+  }
+  void IntegerMemory()
+  {
+    const size_t start = code.size();
+    AnyIntegerMemory();
+    AddCopy(start);
+  }
+  void Simple()
+  {
+    const size_t start = code.size();
+    AnySimple();
+    AddCopy(start);
+  }
+
+  void AnyInteger()
   {
     const u32 d = Free(), a = Src(), b = Src(), rc = r.P(20);
     const u32 imm = r.P(50) ? r.U(64) - 32 : r.g();
@@ -271,7 +324,7 @@ struct Gen
     E(r.P(50) ? D(36, Src(), 1, offset) : D(32, Free(), 1, offset));
   }
 
-  void IntegerMemory()
+  void AnyIntegerMemory()
   {
     if (frame != 0 && r.P(20))
     {
@@ -617,7 +670,7 @@ struct Gen
   }
 
   // One of the instructions that JitArm11::CanRunConditionally accepts (mostly).
-  void Simple()
+  void AnySimple()
   {
     const u32 d = Free(), a = r.P(25) ? d : Src(), b = Src();
     const u32 imm = r.P(60) ? r.U(64) - 32 : r.g();
@@ -808,9 +861,9 @@ struct Gen
     }
   }
   // The same at rA + rB.
-  void IndexedAccess(u32 a, u32 b, bool is_float)
+  void IndexedAccess(u32 a, u32 b, bool is_float, bool may_swap = true)
   {
-    if (r.P(20))
+    if (may_swap && r.P(20))
       std::swap(a, b);
     const bool store = r.P(50);
     if (is_float)
@@ -852,6 +905,74 @@ struct Gen
     E(is_logic ? X(31, a, d, b, xo, rc) : X(31, d, a, b, xo, rc));
   }
 
+  // The same with r0, which the compiler that games are made with likes to use for addresses. As
+  // rB, it's a register like the others, but as rA, it's the number 0. The other register often has
+  // a value that's known when the code is compiled, such as an index that starts with 0.
+  void AccessesThroughR0(u32 base, u32 offset, bool is_float)
+  {
+    const u32 was_reserved = reserved;
+    reserved |= 1;
+    const u32 index = Reserve(), kind = r.U(100);
+    static constexpr s32 STARTS[] = {0, 0, 0, 0, 4, 8, -4, 32};
+    if (kind < 20)
+    {
+      E(X(31, offset, 0, offset, 444));  // mr
+      for (u32 k = r.R(1, 3); k > 0; --k)
+        IndexedAccess(base, 0, is_float, false);
+    }
+    else if (kind < 30)
+    {
+      E(X(31, 0, base, offset, 266));  // add
+      IndexedAccess(0, 0, is_float, false);
+    }
+    else if (kind < 50)
+    {
+      // An array that's always at the same place.
+      const u32 array = (r.P(50) ? WINDOW : WINDOW2) + (is_float ? FP_MID : INT_MID) + r.U(64) * 4;
+      const bool is_in_r0 = r.P(30);
+      const u32 reg = is_in_r0 ? 0 : index;
+      E(D(15, reg, 0, array >> 16));       // lis
+      E(D(24, reg, reg, array & 0xFFFF));  // ori
+      E(X(31, offset, is_in_r0 ? index : 0, offset, 444));
+      for (u32 k = r.R(1, 3); k > 0; --k)
+        IndexedAccess(index, 0, is_float, false);
+    }
+    else if (kind < 80)
+    {
+      if (r.P(50))
+        E(D(14, index, 0, r.Pick(STARTS)));  // li
+      E(X(31, 0, base, offset, 266));
+      E(D(14, index, 0, r.Pick(STARTS)));
+      for (u32 k = r.R(1, 4); k > 0; --k)
+      {
+        IndexedAccess(index, 0, is_float, false);
+        if (r.P(40))
+          E(D(14, index, index, r.R(1, 3) * 4));
+        if (r.P(20))
+          Simple();
+        if (r.P(20))
+          E(X(31, 0, base, offset, 266));
+      }
+    }
+    else
+    {
+      const s32 step = r.R(1, 4) * 4, times = r.R(1, 6);
+      E(D(14, index, 0, 0));
+      const size_t top = code.size();
+      E(X(31, 0, base, offset, 266));
+      for (u32 k = r.R(1, 3); k > 0; --k)
+      {
+        IndexedAccess(index, 0, is_float, false);
+        if (r.P(30))
+          Simple();
+      }
+      E(D(14, index, index, step));
+      E(D(11, 0, index, step * times));                                   // cmpwi
+      E(16u << 26 | 12 << 21 | (u32)((top - code.size()) * 4 & 0xFFFC));  // blt
+    }
+    reserved = was_reserved;
+  }
+
   // Accesses to elements of arrays, with addresses that come from an index.
   void Elements()
   {
@@ -869,6 +990,12 @@ struct Gen
       ShiftLeft(offset, has_neighbor ? offset : index, is_float ? r.R(2, 4) : r.U(5));
       if (r.P(20))
         Something();
+      if (more.P(50))
+      {
+        std::swap(r, more);
+        AccessesThroughR0(base, offset, is_float);
+        std::swap(r, more);
+      }
       if (r.P(55))
       {
         const u32 address = r.P(30) ? offset : Reserve();
