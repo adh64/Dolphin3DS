@@ -23,13 +23,15 @@ TIME_LIMIT = 900
 
 # How the compiled programs run on the JIT. The first is what compilers and games do, and the others
 # add interrupts at odd times, recompiled hot blocks, or turn the newer parts of the JIT off. With
-# sessions, a program runs once more with the code that the JIT has kept in a file.
+# sessions, a program runs once more with the code that the JIT has kept in a file. With first-runs,
+# it's all as on a 3DS: code only gets compiled after the interpreter has run it a few times.
 JIT_SETTINGS = {
     "usual": {"ABI": "1"},
     "interrupts": {"IRQ": "997"},
     "hot-blocks": {"TIERS": "1", "HISTORY": "100", "IRQ": "1501"},
     "compatible": {"COMPAT": "1", "TIERS": "1"},
     "sessions": {"SESSIONS": "1", "TIERS": "1", "HISTORY": "100", "ABI": "1"},
+    "first-runs": {"FIRSTRUNS": "1", "TIERS": "1", "ABI": "1", "IRQ": "2503"},
 }
 
 # What there's more of in random programs, in percent: accesses to arrays and loops with pointers,
@@ -103,7 +105,9 @@ def tests(programs, guests, elf, scale, seed):
         for path in guests.glob(f"{folder}/*.elf")
     )
     systems = sorted(guests.glob("os/*.elf"))
-    limits = {"FPTOL": "5e-7", "MAX": "10000000"}
+    # (With FUSED, the simulated CPU doesn't round between the two steps of a multiply-add, so the
+    # results don't depend on whether the JIT has kept a number as a single or as a double.)
+    limits = {"FPTOL": "5e-7", "MAX": "10000000", "FUSED": "1"}
 
     for name, settings in JIT_SETTINGS.items():
         yield f"jit-programs-{name}", [
@@ -161,6 +165,9 @@ def tests(programs, guests, elf, scale, seed):
     ]
 
     yield "jit-time", [program("jit", "time", count(20000), seeds[0])]
+    yield "jit-order", [
+        program("jit", "order", str(seed + 1000000 * i), count(20000)) for i in range(4)
+    ]
 
     yield "vertices", [program("vertices", count(20000), seeds[0])]
     yield "vertices-changes", [program("vertices", "dirty", count(10000), seeds[0])]

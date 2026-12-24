@@ -258,17 +258,18 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     predict where it goes.
   * **Code that hardly runs:** a game runs a lot of its code only a few times, while it loads something
     for example. Compiling a block costs about as much as running it 35 times in the interpreter
-    (counted on a PC), so that's where it runs the first 16 to 31 times.
+    (counted on a PC), so that's where it runs the first 16 to 31 times. Meanwhile, the JIT notes which
+    way each branch goes, and which functions get called from where.
   * **Busy code:** most of a game's time goes into very little of its code. The JIT finds out which by
     looking at where the game is each time a timing slice ends. It compiles those blocks once more with
     extra effort, and puts them next to each other in a part of the code cache of their own. Blocks
     start where a line of the ARM CPU's cache does, so that it has fewer lines to load. Every few
     seconds, all these counts are halved: code that only runs now and then doesn't take the room of
     code that's always busy.
-  * **The usual path:** before it compiles a busy block again, the JIT watches the game go through it
-    three times: which way each branch goes, and which functions get called from where. The new block
-    follows that path for up to 128 instructions, into the functions and back out of them, and leaves
-    the rest to short exits.
+  * **The usual path:** a block follows the path that the game took in these first runs for up to 128
+    instructions, into the functions and back out of them, and leaves the rest to short exits. Before
+    it compiles a busy block again, the JIT watches the game go through it three more times. When the
+    game loads other code to the same place, all this is forgotten.
   * **Interrupts:** games switch interrupts off and back on thousands of times a second, around
     whatever an interrupt must not see half done. The block of a busy function goes on after that. It
     only leaves for an interrupt that has been waiting when they come back on.
@@ -291,9 +292,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Tables:** a loop that goes through a table or an array asks the CPU's cache for the data of a later
     round, about 48 of the game's instructions ahead. The memory can fetch it while the loop goes on.
   * **Order of the instructions:** the ARM11 runs one instruction after the other, and waits up to eight
-    cycles if one needs the result of the last. So in the busy blocks, the JIT reorders the instructions
-    in such a way that others fill these gaps, also across the short exits and the game's memory
-    accesses. To have more freedom for that, it takes the ARM CPU's registers in turn.
+    cycles if one needs the result of the last. So the JIT reorders the instructions in such a way that
+    others fill these gaps. For most code, it does that in one go: when an instruction would have to
+    wait, it takes one of the next few that needn't. In the busy blocks, it also works out how much
+    depends on each instruction, and moves them across the short exits and the game's memory accesses.
+    To have more freedom for that, it takes the ARM CPU's registers in turn there.
   * **Code cache:** when its 8 MB are full (6 MB for normal blocks and 2 MB for busy ones), the oldest
     blocks make room for new ones, a little at a time. The rest stays compiled. If the game gets to a
     block again that was dropped, the interpreter runs it 8 more times before it's compiled again:
@@ -319,10 +322,10 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Cache instructions:** `dcbst` and `dcbi` cost nothing, and `dcbf` only looks up whether there
     is compiled code at that address. Games flush all data that they give to the graphics chip, with
     a short loop over its lines. The JIT knows this loop, and does it in one go.
-  * **`JIT, compatible`** (`JITCompatible = True` under `[Core]`): busy code isn't compiled again along
-    its usual path, loops and short skips aren't treated in a special way, sums aren't put off, each
-    block checks its pointers before it uses them, all registers are stored at calls and returns, and
-    nothing runs in the interpreter first.
+  * **`JIT, compatible`** (`JITCompatible = True` under `[Core]`): blocks don't follow the usual path,
+    busy code isn't compiled again, instructions stay in the game's order, loops and short skips aren't
+    treated in a special way, sums aren't put off, each block checks its pointers before it uses them,
+    all registers are stored at calls and returns, and nothing runs in the interpreter first.
   * If the JIT can't start, for example because the code memory can't be made executable,
     Dolphin3DS falls back to the cached interpreter, and says so in `dolphin.log`.
 * **Cached interpreter** (`CPUCore = 5`): decodes each block of PowerPC code once and replays it,

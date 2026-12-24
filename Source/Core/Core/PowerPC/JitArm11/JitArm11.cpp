@@ -928,14 +928,15 @@ void JitArm11::Jit(u32 address)
 // Returns false if there wasn't enough room for the block's code.
 bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
 {
-  const bool allows_skips = !m_is_compatible && !IsDebuggingEnabled() && !IsBranchWatchEnabled() &&
+  // The settings for games that don't work, and for finding out why, get simpler blocks.
+  const bool follows_path = !m_is_compatible && !IsDebuggingEnabled() && !IsBranchWatchEnabled() &&
                             !bJITOff && !bJITIntegerOff && !bJITBranchOff;
-  analyzer.SetShortSkips(allows_skips ? &CanRunConditionally : nullptr);
+  analyzer.SetShortSkips(follows_path ? &CanRunConditionally : nullptr);
   analyzer.SetPassesSystemCalls(!m_is_compatible && !IsDebuggingEnabled() && !bJITOff &&
                                 !bJITSystemRegistersOff && IsSupervisorMode() &&
                                 HasUsualSystemCallHandler());
   const u32 next_pc =
-      m_is_hot && !IsDebuggingEnabled() ?
+      follows_path ?
           analyzer.AnalyzeUsualPath(address, &code_block, &m_code_buffer,
                                     {.history = m_branch_history,
                                      .other_starts = m_hot_blocks,
@@ -952,7 +953,7 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
     return true;
   }
   CheckCalls();
-  // The way around that loop is known now, and only a hot block may take it.
+  // The way around that loop is known now. Its block may be older than that.
   if (code_block.m_leads_to_busy_wait && !IsHot(next_pc))
     MakeHot(next_pc);
 
@@ -1091,7 +1092,7 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
   b->far_begin = GetWritableCodePtr();
   EmitFarCode();
   EmitEntry(b);
-  if (m_is_hot && !HasWriteFailed())
+  if (!m_is_compatible && !HasWriteFailed())
     ScheduleMainPath(*b);
   EmitAccessExitTable(b->checked_entry);
 
@@ -1112,9 +1113,15 @@ void JitArm11::ScheduleMainPath(const JitBlock& b)
   for (const AccessExit& access_exit : m_access_exits)
     m_scheduled_accesses.push_back({get_index(access_exit.access), get_index(access_exit.exit)});
 
-  m_scheduler.Run({reinterpret_cast<u32*>(b.checked_entry), get_index(GetCodePtr())},
-                  get_index(b.far_begin), m_scheduled_accesses);
+  const std::span<u32> code{reinterpret_cast<u32*>(b.checked_entry), get_index(GetCodePtr())};
+  const size_t main_count = get_index(b.far_begin);
+  if (!m_is_hot)
+  {
+    m_scheduler.RunQuickly(code, main_count, m_scheduled_accesses);
+    return;
+  }
 
+  m_scheduler.Run(code, main_count, m_scheduled_accesses);
   for (size_t i = 0; i < m_access_exits.size(); ++i)
     m_access_exits[i].access = b.checked_entry + m_scheduled_accesses[i].access * sizeof(u32);
 }

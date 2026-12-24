@@ -57,6 +57,12 @@ public:
   // get reordered. access_exits: in the order of the accesses, and changed to where those are then.
   void Run(std::span<u32> code, size_t main_count, std::span<AccessExit> access_exits);
 
+  // The same for code that isn't worth as much time: it takes a quarter of it for most of the gain.
+  // It goes through the code once, and only looks for something else to do when an instruction
+  // would have to wait. Registers aren't exchanged, and everything with a side exit stays where it
+  // is.
+  void RunQuickly(std::span<u32> code, size_t main_count, std::span<const AccessExit> access_exits);
+
 private:
   // What instructions read and write, as bits: r0-r14, the flags of the core and the VFP, and
   // memory. That's one bit per word for the CPU state, where words with the same bit are at least
@@ -75,6 +81,7 @@ private:
   // next one. (More hardly ever help.) And how many after the last one that can move may matter.
   static constexpr size_t WINDOW = 16;
   static constexpr size_t MAX_FOLLOWING = 8;
+  static constexpr u32 QUICK_WINDOW = 8;
   // How much code of a side exit is looked at.
   static constexpr u32 MAX_EXIT_LENGTH = 64;
 
@@ -86,8 +93,8 @@ private:
     u32 vfp_writes;
     u32 exit_reads;  // what the code of a side exit reads: this only has to come first
     u32 vfp_exit_reads;
-    u32 early_reads;   // these are needed a cycle earlier than the others
-    u32 quick_writes;  // these can be used in the next cycle, whatever the latency
+    u16 early_reads;   // these are needed a cycle earlier than the others
+    u16 quick_writes;  // these can be used in the next cycle, whatever the latency
     u8 latency;        // cycles until the results can be used
     u8 cycles;         // cycles until the next instruction can start
     // Which of the fields for core registers it uses, and for what: a bit for every 4 bits.
@@ -97,26 +104,10 @@ private:
     bool goes_elsewhere;  // the next instruction doesn't follow, or only after a call
   };
 
-  // For the core register whose number is in the 4 bits from field on.
-  static void AddRead(u32 word, u32 field, Instruction* instruction);
-  static void AddEarlyRead(u32 word, u32 field, Instruction* instruction);
-  static void AddWrite(u32 word, u32 field, Instruction* instruction);
-
-  Instruction Decode(u32 word) const;
-  // These return false for instructions they don't know.
-  static bool DecodeDataProcessing(u32 word, Instruction* instruction);
-  static bool DecodeMultiply(u32 word, Instruction* instruction);
-  static bool DecodeMedia(u32 word, Instruction* instruction);
-  static bool DecodeVFPDataProcessing(u32 word, Instruction* instruction);
-  static bool DecodeVFPTransfer(u32 word, Instruction* instruction);
-  bool DecodeLoadStore(u32 word, Instruction* instruction) const;
-  bool DecodeExtraLoadStore(u32 word, Instruction* instruction) const;
-  bool DecodeVFPLoadStore(u32 word, Instruction* instruction) const;
-  static bool DecodePop(u32 word, Instruction* instruction);
-  // offset: from the base register, before any change of it.
-  void AddMemoryAccess(u32 word, s32 offset, u32 size, bool is_load,
-                       Instruction* instruction) const;
-  static void AddBaseUpdate(u32 word, Instruction* instruction);
+  struct Decoder;
+  struct Arrivals;
+  struct QuickWindow;
+  void Decode(u32 word, Instruction* result) const;
 
   void FindMarks(std::span<const u32> code, size_t main_count);
   // Lets a branch or an access with a side exit move, if it's clear what the code there needs.
@@ -142,7 +133,7 @@ private:
   {
     None,
     BranchTarget,
-    Data,
+    Fixed,  // data, for example
   };
   std::vector<Mark> m_marks;
   std::vector<Instruction> m_instructions;
@@ -156,8 +147,24 @@ private:
     bool is_fixed;  // it has to stay in that register
   };
   std::vector<Value> m_values;
-  std::vector<s16> m_priorities;     // how many cycles before the end each one should start
+  std::vector<u16> m_priorities;     // how many cycles before the end each one should start
   std::vector<u32> m_new_positions;  // where each one is now
+
+  // For FindPriorities: when each resource is needed, and when the next instruction that has to
+  // come after everything that uses it starts. All 0 between two calls.
+  struct Times
+  {
+    u16 value_needed;
+    u16 next_use;
+    u32 next_write;
+  };
+  std::array<Times, 32> m_core_times{};
+  std::array<Times, 32> m_vfp_times{};
+
+  // For Reorder: of the instructions in the window, the last one that writes a resource, and above
+  // that, all since then that read it. All 0 between two calls.
+  std::array<u32, 32> m_core_accesses{};
+  std::array<u32, 32> m_vfp_accesses{};
 
   // The cycle in which the next instruction can start, and those from which on the registers'
   // values can be used.

@@ -21,7 +21,7 @@ Then, in this folder:
 ```sh
 make -j8              # the test programs
 make guest-programs   # the PowerPC programs that the JIT has to run
-./run-tests.py        # all tests, 2 to 3 minutes with 4 cores
+./run-tests.py        # all tests, about 10 minutes with 4 cores
 ```
 
 - Everything ends up in the folder `build-tests` of the repository.
@@ -45,6 +45,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `jit-formats` | Loops with matrices and vectors that get NaNs, tiny numbers or doubles at first, where single floats are usual. The JIT must never leave them to the interpreter, and has to be as fast as ever once the numbers are usual again |
 | `jit-loops` | The loops that the JIT [has its own code for](../../docs/How-It-Works.md#known-loops), such as the reverb in games' sound libraries, with random settings, sounds and numbers. The registers, the memory and the time that has passed have to be the same as with Dolphin's interpreter, and the JIT must neither miss such a loop nor take one for it that's a little different |
 | `jit-time` | The time base register |
+| `jit-order` | The JIT puts its instructions into an order in which the 3DS's CPU waits less. Made-up ARM code with branches, side exits and accesses that fail has to do the same after that |
 | `vertices` | Vertices in random formats, with random matrices, lights and texture coordinates. What the vertex converter and the shader for the 3DS GPU make of them has to be the same as with Dolphin's vertex loader, transform unit and clipper |
 | `vertices-changes` | The same if the converter is only told what changed since the last draw |
 | `vertices-copies` | The ARM11 code that the converter writes for copying vertices |
@@ -73,9 +74,10 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `nand` | The emulated Wii's files: made-up Wiis with random requests, each started several times. All has to be as it was before, also the owners and the order of the files, which another thread writes to the SD card later |
 | `start` | The 3DS build from its first instruction to the list of games, through what it does before the first Wii game starts, and out again, with stand-ins for the parts of the 3DS's system that it uses: threads on four cores, memory, time and files. The SD card is empty, used, slow, damaged, write-protected, full, or stops answering. The app has to get to the list in time, and with few requests to the SD card. Until then, something has to move on the screen, and if it takes long, the app has to say what it's waiting for |
 
-The JIT's tests run in five ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
-compiled again along the usual path, as `compatible`, like the app's `JIT, compatible`, and with `sessions`:
-the programs run again with the compiled code that the JIT has kept in a file.
+The JIT's tests run in six ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
+compiled again along the usual path, as `compatible`, like the app's `JIT, compatible`, with `sessions`: the
+programs run again with the compiled code that the JIT has kept in a file, and with `first-runs`: as on a
+3DS, the interpreter runs each piece of code a few times before it gets compiled along the way that it took.
 
 ## When a test fails
 
@@ -90,6 +92,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | `jit waits ELF` | `KIND=n` runs only one of the loops, `SHOW=1` prints how much of the time was skipped in each, `PATHS=1` the way through each hot block |
 | `jit formats ELF` | `SHOW=1` prints how fast the loops are with each kind of numbers |
 | `jit loops SEED COUNT ELF` | `CASE=n` runs only the case with this seed. `SHOW=1` prints the checksum of the loop |
+| `jit order SEED COUNT` | With `SHOW=1`, it prints the code that went wrong, before and after |
 | `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |
 | `vertices` | The third argument is how many failures it shows |
 | `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |

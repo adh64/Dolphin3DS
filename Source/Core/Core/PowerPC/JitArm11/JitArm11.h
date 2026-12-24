@@ -79,6 +79,7 @@
 #include "Common/CTR/CpuProfile.h"
 #include "Common/CodeBlock.h"
 #include "Common/CommonTypes.h"
+#include "Common/FlatRangeSet.h"
 #include "Core/HW/CPU.h"
 #include "Core/PowerPC/BigEndianState.h"
 #include "Core/PowerPC/BranchHistory.h"
@@ -413,15 +414,18 @@ private:
 
   // Much of a game's code runs only a few times, above all while it's loading. Compiling a block
   // takes as long as some dozens of runs in the interpreter, so that's where the first runs go.
+  // They also show where the branches lead: each block becomes the way that the program usually
+  // goes from there.
   bool IsFirstRun(u32 address);
   void CountRunsAgain(u32 address);
+  void ForgetRuns(u32 address, u32 length);
   void InterpretBlock();
 
   // A game spends most of its time in a few hundred blocks. Those are compiled a second time, with
-  // more effort: each becomes the way that the program usually goes from there. To know that, the
-  // interpreter runs the program for a while the next times it gets there. Hot blocks have a ring
-  // of their own, so that they're close to each other, and don't have to make room for code that
-  // runs only once.
+  // more effort. The way that the program goes may have changed since the first runs, so the
+  // interpreter runs it for a while the next times it gets there. Hot blocks have a ring of their
+  // own, so that they're close to each other, and don't have to make room for code that runs only
+  // once.
   bool IsHot(u32 address) const { return m_hot_blocks.contains(address); }
   bool IsNextBlockHot() const;
   void CountHotCandidate(u32 address);
@@ -552,8 +556,9 @@ private:
   void AssignSamples();
   std::string DescribeActivities();
   void LogFormatRepairs();
-  void LogBusyBlocks();
-  void LogPaths();
+  using PhysicalRange = Common::FlatRangeSet<u32>::Range;
+  std::vector<PhysicalRange> LogBusyBlocks();
+  void LogPaths(std::vector<PhysicalRange> code);
   void LogCalls();
   void LogSystemCallHandler() const;
   void LogProfile();

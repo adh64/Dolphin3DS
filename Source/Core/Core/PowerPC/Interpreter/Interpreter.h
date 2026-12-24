@@ -19,6 +19,10 @@ namespace PowerPC
 class MMU;
 struct PowerPCState;
 }  // namespace PowerPC
+namespace PPCAnalyst
+{
+class BranchHistory;
+}
 class PPCSymbolDB;
 
 class Interpreter : public CPUCoreBase
@@ -38,8 +42,9 @@ public:
   int SingleStepInner();
   // Runs instructions, and counts the downcount down, until one of them doesn't go on to the one
   // behind it. Much faster than single steps, because it reads whole cache lines of instructions
-  // and leaves out whatever games don't need. Returns the address of the last instruction.
-  u32 RunUntilJump(u32 max_instructions);
+  // and leaves out whatever games don't need. Returns the address of the last instruction. The
+  // history, if there is one, gets to know where the branches led.
+  u32 RunUntilJump(u32 max_instructions, PPCAnalyst::BranchHistory* history = nullptr);
   // Runs the instruction at the PC, which the caller has read already, and returns its cycles.
   int RunInstruction(UGeckoInstruction inst);
 

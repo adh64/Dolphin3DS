@@ -276,21 +276,11 @@ void JitArm11::WatchPath()
     m_ppc_state.downcount -= interpreter.SingleStepInner();
     if (!instruction.valid)
       continue;
-    const UGeckoInstruction inst = instruction.hex;
-    if (inst.OPCD == 18 && inst.LK)
-      m_branch_history.AddCall(m_ppc_state.pc, address);
+    m_branch_history.AddStep(instruction.hex, address, m_ppc_state.pc);
     if (m_ppc_state.pc != address + 4)
     {
       CheckInterpretedCall(address);
       CheckInterpretedDrawCall(address);
-    }
-    // bc, bclr and bcctr, unless they're always taken.
-    const bool is_branch =
-        inst.OPCD == 16 || (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528));
-    if (is_branch && (inst.BO & (BO_DONT_CHECK_CONDITION | BO_DONT_DECREMENT_FLAG)) !=
-                         (BO_DONT_CHECK_CONDITION | BO_DONT_DECREMENT_FLAG))
-    {
-      m_branch_history.Add(address, m_ppc_state.pc);
     }
   }
   AddStep(Step::Watch, start);
@@ -316,14 +306,29 @@ void JitArm11::CountRunsAgain(u32 address)
   m_runs[index].count = static_cast<u8>(GetMaxFirstRuns(index) - RUNS_TO_RETURN);
 }
 
-// Runs the program in the interpreter until it branches.
+// There's other code at these addresses now. It gets first runs of its own.
+void JitArm11::ForgetRuns(u32 address, u32 length)
+{
+  m_branch_history.Forget(address, length);
+  if (length / sizeof(u32) >= m_runs.size())
+  {
+    for (FirstRuns& runs : m_runs)
+      runs.count = 0;
+    return;
+  }
+  for (u32 offset = 0; offset < length; offset += sizeof(u32))
+    m_runs[GetRunsIndex(address + offset)].count = 0;
+}
+
+// Runs the program in the interpreter until it branches, and remembers where the branches lead.
 void JitArm11::InterpretBlock()
 {
   const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
   ++m_first_runs;
   const u32 start = m_ppc_state.pc;
   m_interpreted_blocks[m_num_interpreted++ % m_interpreted_blocks.size()] = start;
-  const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
+  const u32 address =
+      m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS, &m_branch_history);
   if (m_ppc_state.pc != address + 4)
   {
     CheckInterpretedCall(address);
@@ -408,8 +413,7 @@ void JitArm11::LogProfile()
   LogSystemCallHandler();
   LogReport(m_system.GetCoreTiming().DescribeEventCounts());
   LogFormatRepairs();
-  LogBusyBlocks();
-  LogPaths();
+  LogPaths(LogBusyBlocks());
   LogCalls();
 }
 
@@ -433,9 +437,11 @@ void JitArm11::LogFormatRepairs()
 }
 
 // The blocks that took the most time since the last report. Their shares of the emulated time come
-// last: a block whose share of the time is larger than that is slower than others.
-void JitArm11::LogBusyBlocks()
+// last: a block whose share of the time is larger than that is slower than others. Returns where
+// their code is.
+std::vector<JitArm11::PhysicalRange> JitArm11::LogBusyBlocks()
 {
+  std::vector<PhysicalRange> code;
   AssignSamples();
   struct BusyBlock
   {
@@ -462,7 +468,7 @@ void JitArm11::LogBusyBlocks()
       ticks_without_fpu += block.ticks;
   }
   if (ticks == 0)
-    return;
+    return code;
   std::ranges::sort(blocks, std::ranges::greater{}, &BusyBlock::time);
   std::string text =
       fmt::format("{} samples in {} blocks, {:.1f}% in hot ones, {:.1f}% while the FPU is off",
@@ -489,6 +495,7 @@ void JitArm11::LogBusyBlocks()
                    is_hot ? ", hot" : "", has_fpu(blocks[i].flags) ? "" : ", FPU off");
     if (block->double_operands != 0)
       fmt::format_to(std::back_inserter(text), ", doubles in {:x}", block->double_operands);
+    std::ranges::copy(block->physical_addresses, std::back_inserter(code));
     if (i >= MAX_LOGGED_CODE || !m_logged_blocks.insert(address).second)
       continue;
     for (const auto& [begin, end] : block->physical_addresses)
@@ -500,17 +507,32 @@ void JitArm11::LogBusyBlocks()
   }
   LogReport(std::move(text));
   m_block_samples.clear();
+  return code;
 }
 
-// With these, the same blocks can be compiled on a PC (Tools/Dolphin3DS). For each branch: how far
-// it is from the one before, where it usually leads from there, and how often it went there and
-// elsewhere.
-void JitArm11::LogPaths()
+// With these, the same blocks can be compiled on a PC (Tools/Dolphin3DS). For each branch of the
+// code, and of the hot blocks: how far it is from the one before, where it usually leads from
+// there, and how often it went there and elsewhere.
+void JitArm11::LogPaths(std::vector<PhysicalRange> code)
 {
+  ForEachHeader([&code](const BlockHeader* header) {
+    if (header->block && header->block->is_hot)
+      std::ranges::copy(header->block->physical_addresses, std::back_inserter(code));
+  });
+  std::ranges::sort(code);
+  Common::FlatRangeSet<u32> ranges;
+  for (const auto& [begin, end] : code)
+    ranges.insert(begin, end);
+  const auto is_wanted = [&ranges](u32 address) {
+    const u32 physical_address = address & 0x3FFFFFFF;
+    const auto next = std::ranges::upper_bound(ranges, physical_address, {}, &PhysicalRange::first);
+    return next != ranges.begin() && physical_address < std::prev(next)->second;
+  };
+
   std::string text = "branches";
   u32 last_address = 0;
   size_t count = 0;
-  for (const auto& entry : m_branch_history.GetEntries())
+  for (const auto& entry : m_branch_history.GetEntries(is_wanted))
   {
     fmt::format_to(std::back_inserter(text), "{}{:x},{:x},{},{}",
                    count++ % BRANCHES_PER_LINE == 0 ? "\n " : " ", entry.address - last_address,

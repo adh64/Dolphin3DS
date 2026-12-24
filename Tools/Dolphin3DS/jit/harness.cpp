@@ -10,6 +10,7 @@
 //   jit waits ELF...                programs that wait for interrupts
 //   jit formats ELF...              programs with NaNs and doubles where singles are usual
 //   jit time COUNT SEED             the time base register
+//   jit order SEED COUNT            made-up ARM code after the scheduler has reordered it
 //   jit frames ELF...               a small game whose drawing code can be skipped
 //   jit functions FILE [PERCENT]    what can be skipped in a game (draw-code.py writes the file)
 //   jit hot LOG [ADDRESS...]        compiles the blocks of a game that dolphin.log lists
@@ -1790,6 +1791,7 @@ static int GameMain(int argc, char** argv);
 static int CompileMain(int argc, char** argv);
 static int FormatsMain(int argc, char** argv);
 static int LoopsMain(int argc, char** argv);
+static int OrderMain(int argc, char** argv);
 // A call of C++, with the state at the time.
 static void TraceCall(uint32_t target)
 {
@@ -2069,6 +2071,12 @@ int main(int argc, char** argv)
     fflush(stdout);
     _exit(rc);
   }
+  if (argc > 1 && !strcmp(argv[1], "order"))
+  {
+    const int rc = OrderMain(argc - 1, argv + 1);
+    fflush(stdout);
+    _exit(rc);
+  }
   if (argc > 1 && !strcmp(argv[1], "fuzz"))
   {
     const int rc = FuzzMain(argc - 1, argv + 1);
@@ -2135,3 +2143,4 @@ int main(int argc, char** argv)
 #include "fuzz.inc"
 #include "game.inc"
 #include "loops.inc"
+#include "order.inc"

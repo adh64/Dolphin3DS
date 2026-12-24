@@ -193,6 +193,9 @@ void JitArm11::ForgetPointerCalls()
 void JitArm11::OnCodeChange(u32 address, u32 length)
 {
   ++m_code_changes;
+  // (If that's all of the memory, the same code is to be compiled in another way.)
+  if (length != 0xFFFFFFFF)
+    ForgetRuns(address, length);
   if (!m_skipper.IsOn())
     return;
   if (length > CODE_LINE_SIZE)

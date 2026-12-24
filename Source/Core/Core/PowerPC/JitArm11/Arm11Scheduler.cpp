@@ -8,6 +8,7 @@
 
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
+#include "Common/Inline.h"
 #include "Core/PowerPC/JitArm11/Arm11Emitter.h"
 
 // Cycles are from the ARM11 MPCore Technical Reference Manual, chapters "Instruction Cycle Timing"
@@ -66,9 +67,21 @@ constexpr bool IsBranchToRegister(u32 word)  // bx, blx
   return (word & 0x0FFFFFD0) == 0x012FFF10;
 }
 
-// Calls a function with the index of each set bit.
+// Calls a function with the index of each set bit, beginning with the highest.
 template <typename Function>
 void ForEachBit(u32 mask, Function function)
+{
+  while (mask != 0)
+  {
+    const u32 bit = 31 - static_cast<u32>(std::countl_zero(mask));
+    mask ^= 1U << bit;
+    function(bit);
+  }
+}
+
+// The same, but beginning with the lowest.
+template <typename Function>
+void ForEachBitUpwards(u32 mask, Function function)
 {
   for (; mask != 0; mask &= mask - 1)
     function(static_cast<u32>(std::countr_zero(mask)));
@@ -77,397 +90,447 @@ void ForEachBit(u32 mask, Function function)
 
 // --- Decoding ---
 
-void Scheduler::AddRead(u32 word, u32 field, Instruction* instruction)
+// The registers in the instruction's four fields for them. A field's name is that of its register
+// in most instructions: the fourth one holds a shift's distance, for example.
+enum Field : u32
 {
-  instruction->reads |= RegBit(word, field);
-  instruction->read_fields |= 1U << (field / 4);
-}
+  M = 0,
+  S = 8,
+  D = 12,
+  N = 16,
+};
 
-void Scheduler::AddEarlyRead(u32 word, u32 field, Instruction* instruction)
+// What's known about an instruction. The functions fill it in, and return false for instructions
+// they don't know. (Everything here has to be inlined: then all of this is in registers.)
+struct Scheduler::Decoder
 {
-  AddRead(word, field, instruction);
-  instruction->early_reads |= RegBit(word, field);
-}
+  const u32 word;
+  const u32 state_base;
+  u32 reads = 0;
+  u32 writes = 0;
+  u32 vfp_reads = 0;
+  u32 vfp_writes = 0;
+  u32 early_reads = 0;
+  u32 quick_writes = 0;
+  u32 latency = ALU_LATENCY;
+  u32 cycles = 1;
+  u32 read_fields = 0;
+  u32 write_fields = 0;
+  bool goes_elsewhere = false;
 
-void Scheduler::AddWrite(u32 word, u32 field, Instruction* instruction)
-{
-  instruction->writes |= RegBit(word, field);
-  instruction->write_fields |= 1U << (field / 4);
-}
+  DOLPHIN_FORCE_INLINE void Read(Field field)
+  {
+    reads |= RegBit(word, field);
+    read_fields |= 1U << (field / 4);
+  }
+  // Needed a cycle earlier than usual.
+  DOLPHIN_FORCE_INLINE void ReadEarly(Field field)
+  {
+    Read(field);
+    early_reads |= RegBit(word, field);
+  }
+  DOLPHIN_FORCE_INLINE void Write(Field field)
+  {
+    writes |= RegBit(word, field);
+    write_fields |= 1U << (field / 4);
+  }
 
-bool Scheduler::DecodeDataProcessing(u32 word, Instruction* instruction)
-{
-  if ((word & 0x0FFF0FF0) == 0x016F0F10)  // clz
+  DOLPHIN_FORCE_INLINE bool DataProcessing()
   {
-    AddRead(word, 0, instruction);
-    AddWrite(word, 12, instruction);
-    return true;
-  }
-  const u32 opcode = (word >> 21) & 15;
-  const bool is_compare = opcode >= 8 && opcode <= 11;
-  const bool sets_flags = IsSet(word, 20);
-  if (is_compare && !sets_flags)
-    return false;
-  if (opcode != 13 && opcode != 15)  // mov and mvn have one operand
-    AddRead(word, 16, instruction);
-  if (opcode >= 5 && opcode <= 7)  // adc, sbc, rsc
-    instruction->reads |= 1U << FLAGS;
-  if (!is_compare)
-    AddWrite(word, 12, instruction);
-  if (sets_flags)
-    instruction->writes |= 1U << FLAGS;
-  if (IsSet(word, 25))
-    return true;
-
-  if (IsSet(word, 4))  // shifted by a register
-  {
-    AddEarlyRead(word, 0, instruction);
-    AddEarlyRead(word, 8, instruction);
-    instruction->cycles = 2;
-    instruction->latency = ALU_LATENCY + 1;
-  }
-  else if ((word & 0xFF0) != 0)  // by a constant
-  {
-    AddEarlyRead(word, 0, instruction);
-    if ((word & 0xFF0) == 0x060)  // rrx
-      instruction->reads |= 1U << FLAGS;
-  }
-  else
-  {
-    AddRead(word, 0, instruction);
-  }
-  return true;
-}
-
-bool Scheduler::DecodeMultiply(u32 word, Instruction* instruction)
-{
-  AddEarlyRead(word, 0, instruction);
-  AddEarlyRead(word, 8, instruction);
-  AddWrite(word, 16, instruction);
-  if ((word & 0x0FF000F0) == 0x00000090)  // mul
-  {
-    instruction->latency = MULTIPLY_LATENCY;
-    instruction->cycles = 2;
-    return true;
-  }
-  if ((word & 0x0FB000F0) == 0x00800090)  // umull, smull
-  {
-    AddWrite(word, 12, instruction);
-    instruction->latency = LONG_MULTIPLY_LATENCY;
-    instruction->cycles = 3;
-    return true;
-  }
-  return false;
-}
-
-bool Scheduler::DecodeMedia(u32 word, Instruction* instruction)
-{
-  AddEarlyRead(word, 0, instruction);
-  AddWrite(word, 12, instruction);
-  instruction->latency = ALU_LATENCY;
-  switch (word & 0x0FFF0FF0)
-  {
-  case 0x06BF0F30:  // rev
-  case 0x06BF0FB0:  // rev16
-  case 0x06FF0FB0:  // revsh
-    return true;
-  default:
-    break;
-  }
-  if ((word & 0x0F8F03F0) == 0x068F0070)  // sxtb, sxth, uxtb, uxth
-    return true;
-  if ((word & 0x0FF00030) == 0x06800010)  // pkhbt, pkhtb
-  {
-    AddRead(word, 16, instruction);
-    return true;
-  }
-  if ((word & 0x0FA00030) == 0x06A00010)  // ssat, usat
-  {
-    instruction->latency = SATURATE_LATENCY;
-    return true;
-  }
-  return false;
-}
-
-void Scheduler::AddMemoryAccess(u32 word, s32 offset, u32 size, bool is_load,
-                                Instruction* instruction) const
-{
-  AddEarlyRead(word, 16, instruction);
-  u32 memory = 1U << OTHER_MEMORY;
-  if (((word >> 16) & 15) == m_state_base)
-  {
-    const auto get_bit = [](s32 state_offset) {
-      return 1U << (FIRST_STATE_WORD +
-                    (static_cast<u32>(state_offset) / sizeof(u32)) % STATE_WORDS);
-    };
-    memory = get_bit(offset) | get_bit(offset + static_cast<s32>(size) - 1);
-  }
-  (is_load ? instruction->reads : instruction->writes) |= memory;
-}
-
-void Scheduler::AddBaseUpdate(u32 word, Instruction* instruction)
-{
-  AddWrite(word, 16, instruction);
-  instruction->quick_writes = RegBit(word, 16);
-}
-
-// Words and bytes.
-bool Scheduler::DecodeLoadStore(u32 word, Instruction* instruction) const
-{
-  const bool is_load = IsSet(word, 20);
-  const bool before = IsSet(word, 24);
-  s32 offset = 0;
-  if (IsSet(word, 25))
-  {
-    if (((word >> 16) & 15) == m_state_base)
-      return false;
-    AddEarlyRead(word, 0, instruction);
-    // Only [base + (index << 2)] is as fast as an index that isn't shifted.
-    const u32 shift = (word >> 5) & 0x7F;
-    if (shift != 0 && shift != (2U << 2))
-      instruction->cycles = 2;
-  }
-  else if (before)
-  {
-    offset = static_cast<s32>(word & 0xFFF);
-    offset = IsSet(word, 23) ? offset : -offset;
-  }
-  is_load ? AddWrite(word, 12, instruction) : AddRead(word, 12, instruction);
-  instruction->latency = LOAD_LATENCY + instruction->cycles - 1;
-  AddMemoryAccess(word, offset, IsSet(word, 22) ? 1 : 4, is_load, instruction);
-  if (!before || IsSet(word, 21))
-    AddBaseUpdate(word, instruction);
-  return true;
-}
-
-// Halfwords, signed bytes and pairs of registers.
-bool Scheduler::DecodeExtraLoadStore(u32 word, Instruction* instruction) const
-{
-  const u32 type = (word >> 5) & 3;
-  const bool before = IsSet(word, 24);
-  const bool is_pair = !IsSet(word, 20) && type != 1;
-  const bool is_load = IsSet(word, 20) || type == 2;
-  s32 offset = 0;
-  if (!IsSet(word, 22))
-  {
-    if (((word >> 16) & 15) == m_state_base)
-      return false;
-    AddEarlyRead(word, 0, instruction);
-  }
-  else if (before)
-  {
-    offset = static_cast<s32>(((word >> 4) & 0xF0) | (word & 0x0F));
-    offset = IsSet(word, 23) ? offset : -offset;
-  }
-  if (is_pair)
-    (is_load ? instruction->writes : instruction->reads) |= 3U << ((word >> 12) & 15);
-  else
-    is_load ? AddWrite(word, 12, instruction) : AddRead(word, 12, instruction);
-  instruction->latency = LOAD_LATENCY;
-  AddMemoryAccess(word, offset, is_pair ? 8 : 1, is_load, instruction);
-  if (!before || IsSet(word, 21))
-    AddBaseUpdate(word, instruction);
-  return true;
-}
-
-bool Scheduler::DecodeVFPDataProcessing(u32 word, Instruction* instruction)
-{
-  if ((word & 0x0F000E10) != 0x0E000A00)
-    return false;
-  const bool is_double = IsSet(word, 8);
-  const u32 single_d = FieldS(word, 12, 22);
-  const u32 single_m = FieldS(word, 0, 5);
-  const u32 d = is_double ? FieldD(word, 12) : single_d;
-  const u32 n = is_double ? FieldD(word, 16) : FieldS(word, 16, 7);
-  const u32 m = is_double ? FieldD(word, 0) : single_m;
-
-  const u32 operation = ((word >> 21) & 4) | ((word >> 20) & 3);
-  instruction->latency = VFP_LATENCY;
-  instruction->vfp_reads = n | m;
-  instruction->vfp_writes = d;
-  switch (operation)
-  {
-  case 0:  // vmla, vmls
-  case 1:  // vnmla, vnmls
-    instruction->vfp_reads |= d;
-    [[fallthrough]];
-  case 2:  // vmul, vnmul
-    if (is_double)
+    // A bit for each opcode.
+    constexpr u32 READS_N = 0x5FFF;      // all but mov and mvn
+    constexpr u32 READS_CARRY = 0x00E0;  // adc, sbc, rsc
+    constexpr u32 WRITES_D = 0xF0FF;     // all but tst, teq, cmp, cmn
+    const u32 opcode = (word >> 21) & 15;
+    const u32 sets_flags = (word >> 20) & 1;
+    const u32 reads_n = (READS_N >> opcode) & 1;
+    const u32 writes_d = (WRITES_D >> opcode) & 1;
+    if ((writes_d | sets_flags) == 0)
     {
-      instruction->cycles = 2;
-      instruction->latency = VFP_DOUBLE_MULTIPLY_LATENCY;
+      if ((word & 0x0FFF0FF0) != 0x016F0F10)  // clz
+        return false;
+      Read(M);
+      Write(D);
+      return true;
+    }
+    reads = (reads_n << ((word >> N) & 15)) | (((READS_CARRY >> opcode) & 1) << FLAGS);
+    read_fields = reads_n << (N / 4);
+    writes = (writes_d << ((word >> D) & 15)) | (sets_flags << FLAGS);
+    write_fields = writes_d << (D / 4);
+    if (IsSet(word, 25))
+      return true;
+
+    if ((word & 0xFF0) == 0)
+    {
+      Read(M);
+      return true;
+    }
+    ReadEarly(M);
+    if (IsSet(word, 4))  // shifted by a register
+    {
+      ReadEarly(S);
+      cycles = 2;
+      latency = ALU_LATENCY + 1;
+    }
+    else if ((word & 0xFF0) == 0x060)  // rrx
+    {
+      reads |= 1U << FLAGS;
     }
     return true;
-  case 3:  // vadd, vsub
-    return true;
-  case 4:  // vdiv
-    instruction->latency = is_double ? VFP_DOUBLE_DIVIDE_LATENCY : VFP_DIVIDE_LATENCY;
-    return !IsSet(word, 6);
-  case 7:  // the others, with one operand
-    break;
-  default:
+  }
+
+  DOLPHIN_FORCE_INLINE bool Multiply()
+  {
+    ReadEarly(M);
+    ReadEarly(S);
+    Write(N);
+    if ((word & 0x0FF000F0) == 0x00000090)  // mul
+    {
+      latency = MULTIPLY_LATENCY;
+      cycles = 2;
+      return true;
+    }
+    if ((word & 0x0FB000F0) == 0x00800090)  // umull, smull
+    {
+      Write(D);
+      latency = LONG_MULTIPLY_LATENCY;
+      cycles = 3;
+      return true;
+    }
     return false;
   }
-  if (!IsSet(word, 6))
-    return false;
 
-  instruction->vfp_reads = m;
-  switch ((word >> 16) & 15)
+  DOLPHIN_FORCE_INLINE bool Media()
   {
-  case 0:  // vmov, vabs
-    instruction->latency = VFP_MOVE_LATENCY;
-    return true;
-  case 1:  // vneg, vsqrt
-    instruction->latency = VFP_MOVE_LATENCY;
-    return !IsSet(word, 7);
-  case 4:  // vcmp
-  case 5:  // vcmp with 0
-    instruction->vfp_reads = IsSet(word, 16) ? d : d | m;
-    instruction->vfp_writes = 0;
-    instruction->writes = 1U << VFP_FLAGS;
-    instruction->latency = VFP_COMPARE_LATENCY;
-    return true;
-  case 7:  // vcvt between singles and doubles
-    instruction->vfp_writes = is_double ? single_d : FieldD(word, 12);
-    return true;
-  case 8:  // vcvt from an integer
-    instruction->vfp_reads = single_m;
-    return true;
-  case 12:  // vcvt to an integer
-  case 13:
-    instruction->vfp_writes = single_d;
-    return true;
-  default:
+    ReadEarly(M);
+    Write(D);
+    switch (word & 0x0FFF0FF0)
+    {
+    case 0x06BF0F30:  // rev
+    case 0x06BF0FB0:  // rev16
+    case 0x06FF0FB0:  // revsh
+      return true;
+    default:
+      break;
+    }
+    if ((word & 0x0F8F03F0) == 0x068F0070)  // sxtb, sxth, uxtb, uxth
+      return true;
+    if ((word & 0x0FF00030) == 0x06800010)  // pkhbt, pkhtb
+    {
+      Read(N);
+      return true;
+    }
+    if ((word & 0x0FA00030) == 0x06A00010)  // ssat, usat
+    {
+      latency = SATURATE_LATENCY;
+      return true;
+    }
     return false;
   }
-}
 
-bool Scheduler::DecodeVFPLoadStore(u32 word, Instruction* instruction) const
-{
-  if ((word & 0x0F200E00) != 0x0D000A00)  // vldr, vstr
-    return false;
-  const bool is_double = IsSet(word, 8);
-  const bool is_load = IsSet(word, 20);
-  const s32 offset = static_cast<s32>((word & 0xFF) * 4);
-  (is_load ? instruction->vfp_writes : instruction->vfp_reads) =
-      is_double ? FieldD(word, 12) : FieldS(word, 12, 22);
-  instruction->latency = VFP_LOAD_LATENCY;
-  AddMemoryAccess(word, IsSet(word, 23) ? offset : -offset, is_double ? 8 : 4, is_load,
-                  instruction);
-  return true;
-}
-
-bool Scheduler::DecodeVFPTransfer(u32 word, Instruction* instruction)
-{
-  const bool to_core = IsSet(word, 20);
-  if ((word & 0x0FE00FF0) == 0x0C400B10)  // vmov between two core registers and a D register
+  // offset: from the base register, before any change of it.
+  DOLPHIN_FORCE_INLINE void MemoryAccess(s32 offset, u32 size, bool is_load)
   {
-    for (const u32 field : {12, 16})
-      to_core ? AddWrite(word, field, instruction) : AddRead(word, field, instruction);
-    (to_core ? instruction->vfp_reads : instruction->vfp_writes) = FieldD(word, 0);
-    instruction->cycles = 2;
-    instruction->latency = VFP_TRANSFER_LATENCY + 1;
+    ReadEarly(N);
+    u32 memory = 1U << OTHER_MEMORY;
+    if (((word >> N) & 15) == state_base)
+    {
+      const auto get_bit = [](s32 state_offset) {
+        return 1U << (FIRST_STATE_WORD +
+                      (static_cast<u32>(state_offset) / sizeof(u32)) % STATE_WORDS);
+      };
+      memory = get_bit(offset) | get_bit(offset + static_cast<s32>(size) - 1);
+    }
+    (is_load ? reads : writes) |= memory;
+  }
+
+  DOLPHIN_FORCE_INLINE void BaseUpdate()
+  {
+    Write(N);
+    quick_writes = RegBit(word, N);
+  }
+
+  // Words and bytes.
+  DOLPHIN_FORCE_INLINE bool LoadStore()
+  {
+    const bool is_load = IsSet(word, 20);
+    const bool before = IsSet(word, 24);
+    s32 offset = 0;
+    if (IsSet(word, 25))
+    {
+      if (((word >> N) & 15) == state_base)
+        return false;
+      ReadEarly(M);
+      // Only [base + (index << 2)] is as fast as an index that isn't shifted.
+      const u32 shift = (word >> 5) & 0x7F;
+      if (shift != 0 && shift != (2U << 2))
+        cycles = 2;
+    }
+    else if (before)
+    {
+      offset = static_cast<s32>(word & 0xFFF);
+      offset = IsSet(word, 23) ? offset : -offset;
+    }
+    is_load ? Write(D) : Read(D);
+    latency = LOAD_LATENCY + cycles - 1;
+    MemoryAccess(offset, IsSet(word, 22) ? 1 : 4, is_load);
+    if (!before || IsSet(word, 21))
+      BaseUpdate();
     return true;
   }
-  if ((word & 0x0FE00F7F) == 0x0E000A10)  // vmov between a core register and an S register
+
+  // Halfwords, signed bytes and pairs of registers.
+  DOLPHIN_FORCE_INLINE bool ExtraLoadStore()
   {
-    to_core ? AddWrite(word, 12, instruction) : AddRead(word, 12, instruction);
-    (to_core ? instruction->vfp_reads : instruction->vfp_writes) = FieldS(word, 16, 7);
-    instruction->latency = VFP_TRANSFER_LATENCY;
+    const u32 type = (word >> 5) & 3;
+    const bool before = IsSet(word, 24);
+    const bool is_pair = !IsSet(word, 20) && type != 1;
+    const bool is_load = IsSet(word, 20) || type == 2;
+    s32 offset = 0;
+    if (!IsSet(word, 22))
+    {
+      if (((word >> N) & 15) == state_base)
+        return false;
+      ReadEarly(M);
+    }
+    else if (before)
+    {
+      offset = static_cast<s32>(((word >> 4) & 0xF0) | (word & 0x0F));
+      offset = IsSet(word, 23) ? offset : -offset;
+    }
+    if (is_pair)
+      (is_load ? writes : reads) |= 3U << ((word >> D) & 15);
+    else
+      is_load ? Write(D) : Read(D);
+    latency = LOAD_LATENCY;
+    MemoryAccess(offset, is_pair ? 8 : 1, is_load);
+    if (!before || IsSet(word, 21))
+      BaseUpdate();
     return true;
   }
-  if ((word & 0x0FFFFFFF) == 0x0EF1FA10)  // vmrs apsr_nzcv, fpscr
-  {
-    instruction->reads = 1U << VFP_FLAGS;
-    instruction->writes = 1U << FLAGS;
-    instruction->cycles = 2;
-    instruction->latency = 3;
-    return true;
-  }
-  return false;
-}
 
-// The code only uses the host's stack through SP, so this needs no other order than that of SP.
-bool Scheduler::DecodePop(u32 word, Instruction* instruction)
-{
-  constexpr u32 POP = 0xE8BD0000;
-  const u32 registers = word & 0xFFFF;
-  if ((word & 0xFFFF0000) != POP || (registers & (PC_BIT | SP_BIT)) != 0 ||
-      std::popcount(registers) != 2)
+  DOLPHIN_FORCE_INLINE bool VFPDataProcessing()
   {
-    return false;
-  }
-  instruction->reads = SP_BIT;
-  instruction->writes = registers | SP_BIT;
-  instruction->quick_writes = SP_BIT;
-  instruction->latency = LOAD_LATENCY;
-  instruction->can_move = true;
-  return true;
-}
-
-Scheduler::Instruction Scheduler::Decode(u32 word) const
-{
-  Instruction instruction{};
-  instruction.latency = ALU_LATENCY;
-  instruction.cycles = 1;
-  if ((word & 0xFF70F000) == 0xF550F000)  // pld
-  {
-    AddEarlyRead(word, 16, &instruction);
-    instruction.can_move = true;
-    return instruction;
-  }
-  if (DecodePop(word, &instruction))
-    return instruction;
-
-  const u32 cond = word >> 28;
-  const auto decode = [&] {
-    if (cond == COND_NONE || word == NOP_INSTRUCTION)
+    if ((word & 0x0F000E10) != 0x0E000A00)
       return false;
+    const bool is_double = IsSet(word, 8);
+    const u32 single_d = FieldS(word, D, 22);
+    const u32 single_m = FieldS(word, M, 5);
+    const u32 d = is_double ? FieldD(word, D) : single_d;
+    const u32 n = is_double ? FieldD(word, N) : FieldS(word, N, 7);
+    const u32 m = is_double ? FieldD(word, M) : single_m;
+
+    const u32 operation = ((word >> 21) & 4) | ((word >> 20) & 3);
+    latency = VFP_LATENCY;
+    vfp_reads = n | m;
+    vfp_writes = d;
+    switch (operation)
+    {
+    case 0:  // vmla, vmls
+    case 1:  // vnmla, vnmls
+      vfp_reads |= d;
+      [[fallthrough]];
+    case 2:  // vmul, vnmul
+      if (is_double)
+      {
+        cycles = 2;
+        latency = VFP_DOUBLE_MULTIPLY_LATENCY;
+      }
+      return true;
+    case 3:  // vadd, vsub
+      return true;
+    case 4:  // vdiv
+      latency = is_double ? VFP_DOUBLE_DIVIDE_LATENCY : VFP_DIVIDE_LATENCY;
+      return !IsSet(word, 6);
+    case 7:  // the others, with one operand
+      break;
+    default:
+      return false;
+    }
+    if (!IsSet(word, 6))
+      return false;
+
+    vfp_reads = m;
+    switch ((word >> N) & 15)
+    {
+    case 0:  // vmov, vabs
+      latency = VFP_MOVE_LATENCY;
+      return true;
+    case 1:  // vneg, vsqrt
+      latency = VFP_MOVE_LATENCY;
+      return !IsSet(word, 7);
+    case 4:  // vcmp
+    case 5:  // vcmp with 0
+      vfp_reads = IsSet(word, 16) ? d : d | m;
+      vfp_writes = 0;
+      writes = 1U << VFP_FLAGS;
+      latency = VFP_COMPARE_LATENCY;
+      return true;
+    case 7:  // vcvt between singles and doubles
+      vfp_writes = is_double ? single_d : FieldD(word, D);
+      return true;
+    case 8:  // vcvt from an integer
+      vfp_reads = single_m;
+      return true;
+    case 12:  // vcvt to an integer
+    case 13:
+      vfp_writes = single_d;
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  DOLPHIN_FORCE_INLINE bool VFPLoadStore()
+  {
+    if ((word & 0x0F200E00) != 0x0D000A00)  // vldr, vstr
+      return false;
+    const bool is_double = IsSet(word, 8);
+    const bool is_load = IsSet(word, 20);
+    const s32 offset = static_cast<s32>((word & 0xFF) * 4);
+    (is_load ? vfp_writes : vfp_reads) = is_double ? FieldD(word, D) : FieldS(word, D, 22);
+    latency = VFP_LOAD_LATENCY;
+    MemoryAccess(IsSet(word, 23) ? offset : -offset, is_double ? 8 : 4, is_load);
+    return true;
+  }
+
+  DOLPHIN_FORCE_INLINE bool VFPTransfer()
+  {
+    const bool to_core = IsSet(word, 20);
+    if ((word & 0x0FE00FF0) == 0x0C400B10)  // vmov between two core registers and a D register
+    {
+      for (const Field field : {D, N})
+        to_core ? Write(field) : Read(field);
+      (to_core ? vfp_reads : vfp_writes) = FieldD(word, M);
+      cycles = 2;
+      latency = VFP_TRANSFER_LATENCY + 1;
+      return true;
+    }
+    if ((word & 0x0FE00F7F) == 0x0E000A10)  // vmov between a core register and an S register
+    {
+      to_core ? Write(D) : Read(D);
+      (to_core ? vfp_reads : vfp_writes) = FieldS(word, N, 7);
+      latency = VFP_TRANSFER_LATENCY;
+      return true;
+    }
+    if ((word & 0x0FFFFFFF) == 0x0EF1FA10)  // vmrs apsr_nzcv, fpscr
+    {
+      reads = 1U << VFP_FLAGS;
+      writes = 1U << FLAGS;
+      cycles = 2;
+      latency = 3;
+      return true;
+    }
+    return false;
+  }
+
+  // The code only uses the host's stack through SP, so this needs no other order than that of SP.
+  DOLPHIN_FORCE_INLINE bool Pop()
+  {
+    const u32 registers = word & 0xFFFF;
+    if ((word & 0xFFFF0000) != 0xE8BD0000 || (registers & (PC_BIT | SP_BIT)) != 0 ||
+        std::popcount(registers) != 2)
+    {
+      return false;
+    }
+    reads = SP_BIT;
+    writes = registers | SP_BIT;
+    quick_writes = SP_BIT;
+    latency = LOAD_LATENCY;
+    return true;
+  }
+
+  DOLPHIN_FORCE_INLINE bool DecodeKnown()
+  {
     switch ((word >> 25) & 7)
     {
     case 0:
       if ((word & 0x90) == 0x90)
-      {
-        return (word & 0x60) == 0 ? DecodeMultiply(word, &instruction) :
-                                    DecodeExtraLoadStore(word, &instruction);
-      }
+        return (word & 0x60) == 0 ? Multiply() : ExtraLoadStore();
       [[fallthrough]];
     case 1:
-      return DecodeDataProcessing(word, &instruction);
+      return word != NOP_INSTRUCTION && DataProcessing();
     case 3:
       if (IsSet(word, 4))
-        return DecodeMedia(word, &instruction);
+        return Media();
       [[fallthrough]];
     case 2:
-      return DecodeLoadStore(word, &instruction);
+      return LoadStore();
     case 6:
-      return DecodeVFPLoadStore(word, &instruction) || DecodeVFPTransfer(word, &instruction);
+      return VFPLoadStore() || VFPTransfer();
     case 7:
-      return DecodeVFPDataProcessing(word, &instruction) || DecodeVFPTransfer(word, &instruction);
+      return VFPDataProcessing() || VFPTransfer();
     default:  // several registers at once, and branches
       return false;
     }
-  };
-  if (!decode() || ((instruction.reads | instruction.writes) & (PC_BIT | SP_BIT)) != 0)
-  {
-    // It stays where it is, so nobody needs to know what it does.
-    instruction = {.latency = ALU_LATENCY, .cycles = 1};
-    if (IsBranch(word) || IsBranchToRegister(word))
-    {
-      instruction.goes_elsewhere = cond == COND_ALWAYS;
-      instruction.reads = cond == COND_ALWAYS ? 0 : 1U << FLAGS;
-    }
-    return instruction;
   }
 
-  instruction.can_move = true;
-  if (cond != COND_ALWAYS)
+  // Returns whether the instruction can move. If not, nothing here has a meaning, except for
+  // goes_elsewhere and whether it reads the flags.
+  DOLPHIN_FORCE_INLINE bool Decode()
   {
-    // The old value stays if it doesn't run.
-    instruction.reads |= (1U << FLAGS) | instruction.writes;
-    instruction.vfp_reads |= instruction.vfp_writes;
+    const u32 cond = word >> 28;
+    if (cond == COND_NONE)
+    {
+      if ((word & 0xFF70F000) != 0xF550F000)  // pld
+        return false;
+      ReadEarly(N);
+      return true;
+    }
+    if (DecodeKnown() && ((reads | writes) & (PC_BIT | SP_BIT)) == 0)
+    {
+      if (cond != COND_ALWAYS)
+      {
+        // The old value stays if it doesn't run.
+        reads |= (1U << FLAGS) | writes;
+        vfp_reads |= vfp_writes;
+      }
+      return true;
+    }
+    read_fields = 0;
+    write_fields = 0;
+    early_reads = 0;
+    vfp_reads = 0;
+    vfp_writes = 0;
+    cycles = 1;
+    latency = ALU_LATENCY;
+    if (IsBranch(word) || IsBranchToRegister(word))
+    {
+      goes_elsewhere = cond == COND_ALWAYS;
+      reads = goes_elsewhere ? 0 : 1U << FLAGS;
+      writes = 0;
+      return false;
+    }
+    if (Pop())
+      return true;
+    reads = 0;
+    writes = 0;
+    return false;
   }
-  return instruction;
+
+  DOLPHIN_FORCE_INLINE void Store(Instruction* result) const
+  {
+    result->reads = reads;
+    result->writes = writes;
+    result->vfp_reads = vfp_reads;
+    result->vfp_writes = vfp_writes;
+    result->early_reads = static_cast<u16>(early_reads);
+    result->quick_writes = static_cast<u16>(quick_writes);
+    result->latency = static_cast<u8>(latency);
+    result->cycles = static_cast<u8>(cycles);
+    result->read_fields = static_cast<u8>(read_fields);
+    result->write_fields = static_cast<u8>(write_fields);
+    result->goes_elsewhere = goes_elsewhere;
+  }
+};
+
+void Scheduler::Decode(u32 word, Instruction* result) const
+{
+  Decoder decoder{word, m_state_base};
+  result->can_move = decoder.Decode();
+  decoder.Store(result);
+  result->exit_reads = 0;
+  result->vfp_exit_reads = 0;
 }
 
 // --- Side exits ---
@@ -500,7 +563,7 @@ void Scheduler::DecodeSideExit(std::span<const u32> code, size_t main_count, siz
       return;
     const u32 word = code[exit++];
     const bool is_certain = (word >> 28) == COND_ALWAYS;
-    Instruction next{};
+    Instruction next;
     if (IsBranch(word))
     {
       const size_t target = exit + 1 + static_cast<size_t>(static_cast<s32>(word << 8) >> 8);
@@ -516,6 +579,7 @@ void Scheduler::DecodeSideExit(std::span<const u32> code, size_t main_count, siz
         return;
       const auto way_out = std::ranges::find(
           m_ways_out, reinterpret_cast<const u8*>(code.data() + target), &WayOut::code);
+      next = {};
       if (way_out != m_ways_out.end())
       {
         next.reads = way_out->reads | SP_BIT | (1U << FLAGS);
@@ -532,19 +596,25 @@ void Scheduler::DecodeSideExit(std::span<const u32> code, size_t main_count, siz
     {
       if (!IsSet(word, 5))
         return;
+      next = {};
       next.reads = CALL_READS | RegBit(word, 0);
       next.writes = CALL_WRITES;
       next.vfp_writes = CALL_VFP_WRITES;
     }
     else if ((word & 0x0F7F0000) == 0x051F0000)  // ldr with an address near this one
     {
+      next = {};
       next.writes = RegBit(word, 12);
     }
     else if (word != NOP_INSTRUCTION)
     {
-      next = Decode(word);
+      Decode(word, &next);
       if (!next.can_move)
         return;
+    }
+    else
+    {
+      continue;
     }
     reads |= next.reads & ~written;
     vfp_reads |= next.vfp_reads & ~vfp_written;
@@ -577,7 +647,7 @@ constexpr bool KeepsRegister(u32 word, u32 quick_writes, u32 reg)
 u32 GetNamedRegisters(u32 word, u32 fields)
 {
   u32 registers = 0;
-  ForEachBit(fields, [&](u32 field) { registers |= RegBit(word, field * 4); });
+  ForEachBitUpwards(fields, [&](u32 field) { registers |= RegBit(word, field * 4); });
   return registers;
 }
 }  // namespace
@@ -587,7 +657,7 @@ void Scheduler::FindValues(size_t begin, size_t end, std::span<const u32> code)
 {
   m_values.clear();
   std::array<size_t, 16> current{};
-  ForEachBit(m_scratch_registers, [&](u32 reg) {
+  ForEachBitUpwards(m_scratch_registers, [&](u32 reg) {
     current[reg] = m_values.size();
     m_values.push_back({begin, begin, reg, true});
   });
@@ -595,16 +665,18 @@ void Scheduler::FindValues(size_t begin, size_t end, std::span<const u32> code)
   {
     const Instruction& instruction = m_instructions[i];
     const u32 word = code[i];
-    ForEachBit((instruction.reads | instruction.exit_reads) & m_scratch_registers, [&](u32 reg) {
-      // The code of a side exit stays as it is.
-      Value& value = m_values[current[reg]];
-      value.end = i;
-      const u32 named = GetNamedRegisters(word, instruction.read_fields | instruction.write_fields);
-      if (((instruction.exit_reads | ~named) >> reg & 1) != 0)
-        value.is_fixed = true;
-    });
+    ForEachBitUpwards(
+        (instruction.reads | instruction.exit_reads) & m_scratch_registers, [&](u32 reg) {
+          // The code of a side exit stays as it is.
+          Value& value = m_values[current[reg]];
+          value.end = i;
+          const u32 named =
+              GetNamedRegisters(word, instruction.read_fields | instruction.write_fields);
+          if (((instruction.exit_reads | ~named) >> reg & 1) != 0)
+            value.is_fixed = true;
+        });
     const u32 named = GetNamedRegisters(word, instruction.write_fields);
-    ForEachBit(instruction.writes & m_scratch_registers, [&](u32 reg) {
+    ForEachBitUpwards(instruction.writes & m_scratch_registers, [&](u32 reg) {
       if (KeepsRegister(word, instruction.quick_writes, reg))
         return;
       current[reg] = m_values.size();
@@ -612,7 +684,7 @@ void Scheduler::FindValues(size_t begin, size_t end, std::span<const u32> code)
     });
   }
   // What's there in the end may be needed later.
-  ForEachBit(m_scratch_registers, [&](u32 reg) {
+  ForEachBitUpwards(m_scratch_registers, [&](u32 reg) {
     m_values[current[reg]].end = end;
     m_values[current[reg]].is_fixed = true;
   });
@@ -635,7 +707,7 @@ void Scheduler::AssignRegisters()
     }
     u32 best = value.reg;
     size_t best_time = ~size_t{0};
-    ForEachBit(m_scratch_registers, [&](u32 reg) {
+    ForEachBitUpwards(m_scratch_registers, [&](u32 reg) {
       if (busy_until[reg] > value.begin || busy_until[reg] >= best_time)
         return;
       size_t& next = next_values[reg];
@@ -658,7 +730,8 @@ void Scheduler::RenameRegisters(std::span<u32> code, size_t begin, size_t end)
   // Now that the values know where to go, it takes the same steps as in FindValues.
   std::array<u32, 16> new_reg{};
   size_t next_value = 0;
-  ForEachBit(m_scratch_registers, [&](u32 reg) { new_reg[reg] = m_values[next_value++].reg; });
+  ForEachBitUpwards(m_scratch_registers,
+                    [&](u32 reg) { new_reg[reg] = m_values[next_value++].reg; });
   for (size_t i = begin; i < end; ++i)
   {
     Instruction& instruction = m_instructions[i];
@@ -669,20 +742,20 @@ void Scheduler::RenameRegisters(std::span<u32> code, size_t begin, size_t end)
       if (((m_scratch_registers >> reg) & 1) != 0)
         new_word = (new_word & ~(15U << (field * 4))) | (new_reg[reg] << (field * 4));
     };
-    ForEachBit(instruction.read_fields, rename);
-    ForEachBit(instruction.writes & m_scratch_registers, [&](u32 reg) {
+    ForEachBitUpwards(instruction.read_fields, rename);
+    ForEachBitUpwards(instruction.writes & m_scratch_registers, [&](u32 reg) {
       if (!KeepsRegister(word, instruction.quick_writes, reg))
         new_reg[reg] = m_values[next_value++].reg;
     });
-    ForEachBit(instruction.write_fields, rename);
+    ForEachBitUpwards(instruction.write_fields, rename);
     if (new_word == word)
       continue;
     code[i] = new_word;
-    Instruction renamed = Decode(new_word);
-    renamed.writes |= instruction.writes & (1U << OTHER_MEMORY);
-    renamed.exit_reads = instruction.exit_reads;
-    renamed.vfp_exit_reads = instruction.vfp_exit_reads;
-    instruction = renamed;
+    const Instruction old = instruction;
+    Decode(new_word, &instruction);
+    instruction.writes |= old.writes & (1U << OTHER_MEMORY);
+    instruction.exit_reads = old.exit_reads;
+    instruction.vfp_exit_reads = old.vfp_exit_reads;
   }
 }
 
@@ -713,71 +786,74 @@ void Scheduler::Execute(const Instruction& instruction, u32 time)
 // that need it take, one after the other. (Those after the end count, too.)
 void Scheduler::FindPriorities(size_t begin, size_t end, size_t following_end)
 {
-  // For each resource, when it's needed, and when the next instruction that has to come after
-  // everything that uses it starts.
-  constexpr s16 NEVER = -0x4000;
-  struct Times
-  {
-    s16 value_needed = NEVER;
-    s16 next_use = NEVER;
-    s16 next_write = NEVER;
-  };
-  std::array<Times, 32> core;
-  std::array<Times, 32> vfp;
-  const auto keep_max = [](s16* time, s32 other) {
-    *time = std::max(*time, static_cast<s16>(other));
+  // The time of the end. It's later than anything that never happens, which is at 0.
+  constexpr u32 END_TIME = 64;
+  u32 core_used = 0;
+  u32 vfp_used = 0;
+  const auto need = [](Times* times, u32 time) {
+    if (time > times->value_needed)
+      times->value_needed = static_cast<u16>(time);
   };
 
-  s32 time = 0;
+  u32 time = END_TIME;
   for (size_t i = end; i < following_end; ++i)
   {
     const Instruction& instruction = m_instructions[i];
+    core_used |= instruction.reads;
+    vfp_used |= instruction.vfp_reads;
     ForEachBit(instruction.reads, [&](u32 reg) {
-      const s32 early = static_cast<s32>((instruction.early_reads >> reg) & 1);
-      keep_max(&core[reg].value_needed, time + early);
+      need(&m_core_times[reg], time + ((u32{instruction.early_reads} >> reg) & 1));
     });
-    ForEachBit(instruction.vfp_reads, [&](u32 reg) { keep_max(&vfp[reg].value_needed, time); });
+    ForEachBit(instruction.vfp_reads, [&](u32 reg) { need(&m_vfp_times[reg], time); });
     time -= instruction.cycles;
   }
 
   for (size_t i = end; i-- > begin;)
   {
     const Instruction& instruction = m_instructions[i];
-    s16 priority = instruction.cycles;
-    const auto add_writes = [&](u32 writes, u32 quick_writes, std::array<Times, 32>& resources) {
-      ForEachBit(writes, [&](u32 index) {
-        const Times& times = resources[index];
-        const bool is_quick = ((quick_writes >> index) & 1) != 0;
-        keep_max(&priority, times.value_needed + (is_quick ? ALU_LATENCY : instruction.latency));
-        keep_max(&priority, std::max(times.next_use, times.next_write) + instruction.cycles);
-      });
-    };
-    const auto add_reads = [&](u32 reads, const std::array<Times, 32>& resources) {
-      ForEachBit(reads, [&](u32 index) {
-        keep_max(&priority, resources[index].next_write + instruction.cycles);
-      });
-    };
-    add_writes(instruction.writes, instruction.quick_writes, core);
-    add_writes(instruction.vfp_writes, 0, vfp);
-    add_reads(instruction.reads | instruction.exit_reads, core);
-    add_reads(instruction.vfp_reads | instruction.vfp_exit_reads, vfp);
-    m_priorities[i] = priority;
+    const u32 reads = instruction.reads | instruction.exit_reads;
+    const u32 vfp_reads = instruction.vfp_reads | instruction.vfp_exit_reads;
+    core_used |= reads | instruction.writes;
+    vfp_used |= vfp_reads | instruction.vfp_writes;
 
-    ForEachBit(instruction.writes, [&](u32 index) { core[index] = {.next_write = priority}; });
-    ForEachBit(instruction.vfp_writes, [&](u32 index) { vfp[index] = {.next_write = priority}; });
-    ForEachBit(instruction.reads, [&](u32 index) {
-      // Memory has no latency.
-      const s32 early = static_cast<s32>((instruction.early_reads >> index) & 1);
-      keep_max(index < CORE_REGS ? &core[index].value_needed : &core[index].next_use,
-               priority + early);
+    // When the next one starts that has to come after this one, and when a result is needed.
+    u32 next = END_TIME;
+    u32 needed = 0;
+    ForEachBit(instruction.writes, [&](u32 index) {
+      const Times& times = m_core_times[index];
+      const bool is_quick = ((u32{instruction.quick_writes} >> index) & 1) != 0;
+      needed = std::max<u32>(needed,
+                             times.value_needed + (is_quick ? ALU_LATENCY : instruction.latency));
+      next = std::max({next, u32{times.next_use}, times.next_write});
     });
-    ForEachBit(instruction.vfp_reads,
-               [&](u32 index) { keep_max(&vfp[index].value_needed, priority); });
-    ForEachBit(instruction.exit_reads,
-               [&](u32 index) { keep_max(&core[index].next_use, priority); });
-    ForEachBit(instruction.vfp_exit_reads,
-               [&](u32 index) { keep_max(&vfp[index].next_use, priority); });
+    ForEachBit(instruction.vfp_writes, [&](u32 index) {
+      const Times& times = m_vfp_times[index];
+      needed = std::max<u32>(needed, times.value_needed + instruction.latency);
+      next = std::max({next, u32{times.next_use}, times.next_write});
+    });
+    ForEachBit(reads, [&](u32 index) { next = std::max(next, m_core_times[index].next_write); });
+    ForEachBit(vfp_reads, [&](u32 index) { next = std::max(next, m_vfp_times[index].next_write); });
+    const u32 priority = std::max(next + instruction.cycles, needed);
+    m_priorities[i] = static_cast<u16>(priority);
+
+    ForEachBit(instruction.writes, [&](u32 index) { m_core_times[index] = {0, 0, priority}; });
+    ForEachBit(instruction.vfp_writes, [&](u32 index) { m_vfp_times[index] = {0, 0, priority}; });
+    ForEachBit(instruction.reads & CORE_REGS_MASK, [&](u32 index) {
+      need(&m_core_times[index], priority + ((u32{instruction.early_reads} >> index) & 1));
+    });
+    ForEachBit(instruction.vfp_reads, [&](u32 index) { need(&m_vfp_times[index], priority); });
+    // Memory has no latency.
+    const auto use = [&](Times* times) {
+      if (priority > times->next_use)
+        times->next_use = static_cast<u16>(priority);
+    };
+    ForEachBit((instruction.reads & ~CORE_REGS_MASK) | instruction.exit_reads,
+               [&](u32 index) { use(&m_core_times[index]); });
+    ForEachBit(instruction.vfp_exit_reads, [&](u32 index) { use(&m_vfp_times[index]); });
   }
+
+  ForEachBit(core_used, [&](u32 index) { m_core_times[index] = {}; });
+  ForEachBit(vfp_used, [&](u32 index) { m_vfp_times[index] = {}; });
 }
 
 // Whenever another instruction can start: of all those in the window that needn't wait, the one
@@ -785,73 +861,67 @@ void Scheduler::FindPriorities(size_t begin, size_t end, size_t following_end)
 void Scheduler::Reorder(std::span<u32> code, size_t begin, size_t end)
 {
   // Instructions in the window have a slot, which is a bit in these masks.
-  constexpr auto get_slot = [](size_t index) { return static_cast<u32>(index % WINDOW); };
+  static_assert(WINDOW <= 16);
+  constexpr u32 ALL_SLOTS = (1U << WINDOW) - 1;
   struct Waiting
   {
+    const Instruction* instruction;
     size_t index;
     u32 word;
     u32 before;      // the instructions that still have to come first
-    u32 ready_time;  // set once those are done
+    u32 after;       // those that have to wait for this one
+    u32 ready_time;  // set once nothing has to come first any more
   };
   std::array<Waiting, WINDOW> window;
   u32 waiting = 0;     // for others
   u32 candidates = 0;  // those that aren't
-  const auto wait_for_registers = [&](u32 slot) {
-    window[slot].ready_time = GetReadyTime(m_instructions[window[slot].index]);
-    candidates |= 1U << slot;
-  };
 
-  // Of the instructions in the window: the last one that writes something, and all since then that
-  // read it. Reads stay after the former, and writes after both.
-  struct Accesses
-  {
-    u32 last_write = 0;
-    u32 reads_since = 0;
-  };
-  std::array<Accesses, 32> core{};
-  std::array<Accesses, 32> vfp{};
   const auto enter = [&](size_t index) {
     const Instruction& instruction = m_instructions[index];
-    const u32 slot = get_slot(index);
+    const u32 slot = static_cast<u32>(index % WINDOW);
     const u32 bit = 1U << slot;
-    u32 before = 0;
-    const auto add = [&](u32 reads, u32 writes, std::array<Accesses, 32>& accesses) {
+    // Reads stay after the last write, and writes after that and all reads since then.
+    u32 before_reads = 0;
+    u32 before_writes = 0;
+    const auto add = [&](u32 reads, u32 writes, std::array<u32, 32>& accesses) {
       ForEachBit(reads, [&](u32 resource) {
-        before |= accesses[resource].last_write;
-        accesses[resource].reads_since |= bit;
+        before_reads |= accesses[resource];
+        accesses[resource] |= bit << 16;
       });
       ForEachBit(writes, [&](u32 resource) {
-        before |= accesses[resource].last_write | accesses[resource].reads_since;
-        accesses[resource] = {bit, 0};
+        before_writes |= accesses[resource];
+        accesses[resource] = bit;
       });
     };
-    add(instruction.reads | instruction.exit_reads, instruction.writes, core);
-    add(instruction.vfp_reads | instruction.vfp_exit_reads, instruction.vfp_writes, vfp);
-    before &= ~bit;
-    window[slot] = {index, code[index], before, 0};
-    if (before != 0)
-      waiting |= bit;
-    else
-      wait_for_registers(slot);
+    add(instruction.reads | instruction.exit_reads, instruction.writes, m_core_accesses);
+    add(instruction.vfp_reads | instruction.vfp_exit_reads, instruction.vfp_writes, m_vfp_accesses);
+    const u32 before = (before_reads | before_writes | (before_writes >> 16)) & (ALL_SLOTS & ~bit);
+    window[slot] = {&instruction, index, code[index], before, 0, 0};
+    if (before == 0)
+    {
+      window[slot].ready_time = GetReadyTime(instruction);
+      candidates |= bit;
+      return;
+    }
+    waiting |= bit;
+    ForEachBit(before, [&](u32 other) { window[other].after |= bit; });
   };
   const auto leave = [&](u32 slot) {
-    const Instruction& instruction = m_instructions[window[slot].index];
-    const u32 others = ~(1U << slot);
-    const auto remove = [&](u32 reads, u32 writes, std::array<Accesses, 32>& accesses) {
-      ForEachBit(reads | writes, [&](u32 resource) {
-        accesses[resource].last_write &= others;
-        accesses[resource].reads_since &= others;
-      });
-    };
-    remove(instruction.reads | instruction.exit_reads, instruction.writes, core);
-    remove(instruction.vfp_reads | instruction.vfp_exit_reads, instruction.vfp_writes, vfp);
-    candidates &= others;
-    ForEachBit(waiting, [&](u32 other) {
-      window[other].before &= others;
+    const Instruction& instruction = *window[slot].instruction;
+    const u32 bit = 1U << slot;
+    const u32 others = ~(bit | (bit << 16));
+    ForEachBit(instruction.reads | instruction.exit_reads | instruction.writes,
+               [&](u32 resource) { m_core_accesses[resource] &= others; });
+    ForEachBit(instruction.vfp_reads | instruction.vfp_exit_reads | instruction.vfp_writes,
+               [&](u32 resource) { m_vfp_accesses[resource] &= others; });
+    candidates &= ~bit;
+    ForEachBit(window[slot].after, [&](u32 other) {
+      window[other].before &= ~bit;
       if (window[other].before != 0)
         return;
+      window[other].ready_time = GetReadyTime(*window[other].instruction);
+      candidates |= 1U << other;
       waiting &= ~(1U << other);
-      wait_for_registers(other);
     });
   };
 
@@ -859,30 +929,28 @@ void Scheduler::Reorder(std::span<u32> code, size_t begin, size_t end)
   size_t entered = begin;
   for (size_t position = begin; position < end; ++position)
   {
-    while (first < entered && (((waiting | candidates) >> get_slot(first)) & 1) == 0)
+    while (first < entered && (((waiting | candidates) >> (first % WINDOW)) & 1) == 0)
       ++first;
     while (entered < std::min(first + WINDOW, end))
       enter(entered++);
 
     u32 best = 0;
     u32 best_time = ~0U;
+    u32 best_priority = 0;
     ForEachBit(candidates, [&](u32 slot) {
       const Waiting& other = window[slot];
       const u32 time = std::max(other.ready_time, m_now);
       if (time > best_time)
         return;
-      if (time == best_time)
+      const u32 priority = m_priorities[other.index];
+      if (time == best_time && (priority < best_priority ||
+                                (priority == best_priority && other.index > window[best].index)))
       {
-        const s16 priority = m_priorities[other.index];
-        const s16 best_priority = m_priorities[window[best].index];
-        if (priority < best_priority ||
-            (priority == best_priority && other.index > window[best].index))
-        {
-          return;
-        }
+        return;
       }
       best = slot;
       best_time = time;
+      best_priority = priority;
     });
 
     const Waiting& next = window[best];
@@ -892,7 +960,7 @@ void Scheduler::Reorder(std::span<u32> code, size_t begin, size_t end)
                              ((next.word + static_cast<u32>(next.index - position)) & 0x00FFFFFF) :
                          next.word;
     m_new_positions[next.index] = static_cast<u32>(position);
-    Execute(m_instructions[next.index], best_time);
+    Execute(*next.instruction, best_time);
     leave(best);
   }
 }
@@ -915,7 +983,7 @@ void Scheduler::FindMarks(std::span<const u32> code, size_t main_count)
     else if ((word & 0x0FFF0000) == 0x059F0000)  // ldr with an address after this one
     {
       other = i + 2 + (word & 0xFFF) / sizeof(u32);
-      mark = Mark::Data;
+      mark = Mark::Fixed;
     }
     else
     {
@@ -936,9 +1004,9 @@ void Scheduler::Run(std::span<u32> code, size_t main_count, std::span<AccessExit
   for (size_t i = 0; i < main_count; ++i)
   {
     const u32 word = code[i];
-    m_instructions[i] = Decode(m_marks[i] == Mark::Data ? NOP_INSTRUCTION : word);
+    Decode(m_marks[i] == Mark::Fixed ? NOP_INSTRUCTION : word, &m_instructions[i]);
     m_new_positions[i] = static_cast<u32>(i);
-    if (m_marks[i] != Mark::Data && IsBranch(word) && !IsSet(word, 24) &&
+    if (m_marks[i] != Mark::Fixed && IsBranch(word) && !IsSet(word, 24) &&
         (word >> 28) != COND_ALWAYS)
     {
       const size_t target = i + 2 + static_cast<size_t>(static_cast<s32>(word << 8) >> 8);
@@ -994,6 +1062,221 @@ void Scheduler::Run(std::span<u32> code, size_t main_count, std::span<AccessExit
   {
     if (access_exit.access < main_count)
       access_exit.access = m_new_positions[access_exit.access];
+  }
+}
+
+// --- The quick way ---
+
+// Which registers don't have their values yet, as time goes by.
+struct Scheduler::Arrivals
+{
+  // Of the core: those that didn't a cycle ago, don't now, and won't in the next one.
+  u32 missing_before = 0;
+  u32 missing = 0;
+  u32 missing_after = 0;
+  // Of the VFP: those that don't now, and which ones get their values in each of the next cycles.
+  static constexpr u32 VFP_CYCLES = 16;
+  u32 vfp_missing = 0;
+  u32 now = 0;
+  std::array<u32, VFP_CYCLES> vfp{};
+
+  // Whether an instruction has everything it needs. (Decoder and Waiting have the same names.)
+  DOLPHIN_FORCE_INLINE bool HaveArrived(const auto& instruction) const
+  {
+    return ((instruction.reads & missing) | (instruction.early_reads & missing_before) |
+            (instruction.vfp_reads & vfp_missing)) == 0;
+  }
+
+  DOLPHIN_FORCE_INLINE void PassCycle()
+  {
+    missing_before = missing;
+    missing = missing_after;
+    missing_after = 0;
+    if (vfp_missing != 0)
+    {
+      now = (now + 1) % VFP_CYCLES;
+      vfp_missing &= ~vfp[now];
+      vfp[now] = 0;
+    }
+  }
+
+  // Goes on to when the next instruction could start.
+  DOLPHIN_FORCE_INLINE void Start(const auto& instruction)
+  {
+    const u32 cycles = instruction.cycles;
+    for (u32 i = 0; i < cycles; ++i)
+      PassCycle();
+
+    // Nothing that the core's registers get takes longer than this.
+    const u32 more_cycles = instruction.latency - cycles;
+    const u32 written = instruction.writes & CORE_REGS_MASK;
+    const u32 late = written & ~u32{instruction.quick_writes};
+    missing_before |= written;
+    if (more_cycles >= 1)
+      missing |= late;
+    if (more_cycles >= 2)
+      missing_after |= late;
+    if (instruction.vfp_writes != 0)
+    {
+      vfp_missing |= instruction.vfp_writes;
+      vfp[(now + std::min(more_cycles, VFP_CYCLES - 1)) % VFP_CYCLES] |= instruction.vfp_writes;
+    }
+  }
+};
+
+// The instructions that have been looked at, but not done yet, and what comes after them.
+struct Scheduler::QuickWindow
+{
+  struct Waiting
+  {
+    u32 word;
+    u32 reads;
+    u32 writes;
+    u32 vfp_reads;
+    u32 vfp_writes;
+    u16 early_reads;
+    u16 quick_writes;
+    u8 latency;
+    u8 cycles;
+    bool can_move;
+  };
+
+  const Scheduler& scheduler;
+  const u32* next;
+  const Mark* next_mark;
+  u32 count = 0;
+  // In the order of the code. Behind them are the places that are free.
+  std::array<Waiting*, QUICK_WINDOW> order;
+  std::array<Waiting, QUICK_WINDOW> places;
+
+  QuickWindow(const Scheduler& scheduler_, std::span<const u32> code)
+      : scheduler(scheduler_), next(code.data()), next_mark(scheduler.m_marks.data())
+  {
+    for (u32 i = 0; i < QUICK_WINDOW; ++i)
+      order[i] = &places[i];
+  }
+
+  DOLPHIN_FORCE_INLINE bool IsEmpty() const { return count == 0; }
+
+  // The next instruction doesn't have to wait here.
+  DOLPHIN_FORCE_INLINE void Skip()
+  {
+    ++next;
+    ++next_mark;
+  }
+
+  DOLPHIN_FORCE_INLINE void Enter(const Decoder& decoder, bool can_move)
+  {
+    Waiting& waiting = *order[count++];
+    waiting.word = decoder.word;
+    waiting.reads = decoder.reads;
+    waiting.writes = decoder.writes;
+    waiting.vfp_reads = decoder.vfp_reads;
+    waiting.vfp_writes = decoder.vfp_writes;
+    waiting.early_reads = static_cast<u16>(decoder.early_reads);
+    waiting.quick_writes = static_cast<u16>(decoder.quick_writes);
+    waiting.latency = static_cast<u8>(decoder.latency);
+    waiting.cycles = static_cast<u8>(decoder.cycles);
+    waiting.can_move = can_move && *next_mark != Mark::Fixed;
+    Skip();
+  }
+
+  // Lets another instruction in, unless it has to stay after all of these anyway.
+  bool EnterNext()
+  {
+    if (count == QUICK_WINDOW || *next_mark != Mark::None)
+      return false;
+    Decoder decoder{*next, scheduler.m_state_base};
+    const bool can_move = decoder.Decode();
+    Enter(decoder, can_move);
+    return true;
+  }
+
+  // Finds the first one that has everything it needs, or passes cycles until there is one.
+  DOLPHIN_FORCE_INLINE u32 Choose(Arrivals* arrivals)
+  {
+    constexpr u32 FIRST_BIT = 1U << 31;
+    u32 candidates = 0;  // those that needn't stay after one before them
+    u32 reads = 0;
+    u32 writes = 0;
+    u32 vfp_reads = 0;
+    u32 vfp_writes = 0;
+    for (u32 i = 0; i < count || EnterNext(); ++i)
+    {
+      const Waiting& waiting = *order[i];
+      if (i != 0 && !waiting.can_move)
+        break;
+      if ((((waiting.reads | waiting.writes) & writes) | (waiting.writes & reads) |
+           ((waiting.vfp_reads | waiting.vfp_writes) & vfp_writes) |
+           (waiting.vfp_writes & vfp_reads)) == 0)
+      {
+        if (arrivals->HaveArrived(waiting))
+          return i;
+        candidates |= FIRST_BIT >> i;
+      }
+      if (!waiting.can_move)
+        break;
+      reads |= waiting.reads;
+      writes |= waiting.writes;
+      vfp_reads |= waiting.vfp_reads;
+      vfp_writes |= waiting.vfp_writes;
+    }
+
+    while (true)
+    {
+      arrivals->PassCycle();
+      for (u32 rest = candidates; rest != 0;)
+      {
+        const u32 i = static_cast<u32>(std::countl_zero(rest));
+        if (arrivals->HaveArrived(*order[i]))
+          return i;
+        rest &= ~(FIRST_BIT >> i);
+      }
+    }
+  }
+
+  // What this returns is there until the next one enters.
+  DOLPHIN_FORCE_INLINE const Waiting& Take(u32 index)
+  {
+    --count;
+    for (u32 i = index; i < count; ++i)
+      std::swap(order[i], order[i + 1]);
+    return *order[count];
+  }
+};
+
+void Scheduler::RunQuickly(std::span<u32> code, size_t main_count,
+                           std::span<const AccessExit> access_exits)
+{
+  ASSERT(main_count <= code.size());
+  FindMarks(code, main_count);
+  for (const AccessExit& access_exit : access_exits)
+  {
+    if (access_exit.access < main_count)
+      m_marks[access_exit.access] = Mark::Fixed;
+  }
+  // Behind the last one.
+  m_marks.push_back(Mark::Fixed);
+
+  Arrivals arrivals;
+  QuickWindow window{*this, code.first(main_count)};
+  for (u32& word : code.first(main_count))
+  {
+    if (window.IsEmpty())
+    {
+      Decoder decoder{word, m_state_base};
+      const bool can_move = decoder.Decode();
+      if (arrivals.HaveArrived(decoder))
+      {
+        arrivals.Start(decoder);
+        window.Skip();
+        continue;
+      }
+      window.Enter(decoder, can_move);
+    }
+    const QuickWindow::Waiting& next = window.Take(window.Choose(&arrivals));
+    word = next.word;
+    arrivals.Start(next);
   }
 }
 }  // namespace Arm11Gen

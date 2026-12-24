@@ -19,6 +19,7 @@
 #include "Core/Debugger/Debugger_SymbolMap.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
+#include "Core/PowerPC/BranchHistory.h"
 #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCTables.h"
@@ -228,7 +229,7 @@ int Interpreter::RunInstruction(UGeckoInstruction inst)
   return cycles;
 }
 
-u32 Interpreter::RunUntilJump(u32 max_instructions)
+u32 Interpreter::RunUntilJump(u32 max_instructions, PPCAnalyst::BranchHistory* history)
 {
   std::array<u32, 8> line;
   constexpr u32 LINE_SIZE = sizeof(line);
@@ -246,10 +247,12 @@ u32 Interpreter::RunUntilJump(u32 max_instructions)
                      m_mmu.TryReadInstructionLine(address, line).valid;
     }
 
-    const UGeckoInstruction inst =
+    UGeckoInstruction inst =
         runs_plainly ? line[address % LINE_SIZE / sizeof(UGeckoInstruction)] : 0;
     if (inst.hex == 0)
     {
+      if (history)
+        inst = m_mmu.TryReadInstruction(address).hex;
       m_ppc_state.downcount -= SingleStepInner();
       line_address = NO_LINE;
     }
@@ -266,6 +269,8 @@ u32 Interpreter::RunUntilJump(u32 max_instructions)
       if (AffectsNextInstructions(inst, *opinfo))
         line_address = NO_LINE;
     }
+    if (history)
+      history->AddStep(inst, address, m_ppc_state.pc);
     if (m_ppc_state.pc != address + sizeof(UGeckoInstruction))
       break;
   }
