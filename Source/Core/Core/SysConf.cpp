@@ -51,41 +51,56 @@ void SysConf::Clear()
 void SysConf::Load()
 {
   Clear();
+  m_saved_contents.clear();
 
   const auto file = m_fs->OpenFile(IOS::HLE::FS::Uid{0}, IOS::HLE::FS::Gid{0},
                                    "/shared2/sys/SYSCONF", IOS::HLE::FS::Mode::Read);
   if (!file || file->GetStatus()->size != SYSCONF_SIZE || !LoadFromFile(*file))
   {
     WARN_LOG_FMT(CORE, "No valid SYSCONF detected. Creating a new one.");
+    Clear();
     InsertDefaultEntries();
   }
 }
 
 bool SysConf::LoadFromFile(const IOS::HLE::FS::FileHandle& file)
 {
-  (void)file.Seek(4, IOS::HLE::FS::SeekMode::Set);
-  u16 number_of_entries;
-  (void)file.Read(&number_of_entries, 1);
-  number_of_entries = Common::swap16(number_of_entries);
+  // Everything at once: on an SD card, a few bytes take as long as the whole file, and a damaged
+  // file could ask for tens of thousands of reads.
+  std::vector<u8> contents(SYSCONF_SIZE);
+  if (!file.Read(contents.data(), contents.size()))
+    return false;
 
-  std::vector<u16> offsets(number_of_entries);
-  for (u16& offset : offsets)
-  {
-    (void)file.Read(&offset, 1);
-    offset = Common::swap16(offset);
-  }
+  // Returns false at the end of the file.
+  size_t position = 4;
+  const auto read = [&contents, &position](void* out, size_t size) {
+    if (position > contents.size() || size > contents.size() - position)
+      return false;
+    std::copy_n(contents.data() + position, size, static_cast<u8*>(out));
+    position += size;
+    return true;
+  };
+
+  u16 number_of_entries = 0;
+  if (!read(&number_of_entries, sizeof(number_of_entries)))
+    return false;
+  std::vector<u16> offsets(Common::swap16(number_of_entries));
+  if (!read(offsets.data(), offsets.size() * sizeof(u16)))
+    return false;
 
   for (const u16 offset : offsets)
   {
-    (void)file.Seek(offset, IOS::HLE::FS::SeekMode::Set);
+    position = Common::swap16(offset);
 
     // Metadata
     u8 description = 0;
-    (void)file.Read(&description, 1);
+    if (!read(&description, sizeof(description)))
+      return false;
     const Entry::Type type = static_cast<Entry::Type>((description & 0xe0) >> 5);
     const u8 name_length = (description & 0x1f) + 1;
     std::string name(name_length, '\0');
-    (void)file.Read(name.data(), name.size());
+    if (!read(name.data(), name.size()))
+      return false;
 
     // Data
     std::vector<u8> data;
@@ -94,7 +109,8 @@ bool SysConf::LoadFromFile(const IOS::HLE::FS::FileHandle& file)
     case Entry::Type::BigArray:
     {
       u16 data_length = 0;
-      (void)file.Read(&data_length, 1);
+      if (!read(&data_length, sizeof(data_length)))
+        return false;
       // The stored u16 is length - 1, not length.
       data.resize(Common::swap16(data_length) + 1);
       break;
@@ -102,7 +118,8 @@ bool SysConf::LoadFromFile(const IOS::HLE::FS::FileHandle& file)
     case Entry::Type::SmallArray:
     {
       u8 data_length = 0;
-      (void)file.Read(&data_length, 1);
+      if (!read(&data_length, sizeof(data_length)))
+        return false;
       data.resize(data_length + 1);
       break;
     }
@@ -115,13 +132,15 @@ bool SysConf::LoadFromFile(const IOS::HLE::FS::FileHandle& file)
       break;
     default:
       ERROR_LOG_FMT(CORE, "Unknown entry type {} in SYSCONF for {} (offset {})",
-                    static_cast<u8>(type), name, offset);
+                    static_cast<u8>(type), name, Common::swap16(offset));
       return false;
     }
 
-    (void)file.Read(data.data(), data.size());
+    if (!read(data.data(), data.size()))
+      return false;
     AddEntry({type, name, std::move(data)});
   }
+  m_saved_contents = std::move(contents);
   return true;
 }
 
@@ -133,7 +152,7 @@ static void AppendToBuffer(std::vector<u8>* vector, T value)
   std::memcpy(&*(vector->end() - sizeof(T)), &swapped_value, sizeof(T));
 }
 
-bool SysConf::Save() const
+bool SysConf::Save()
 {
   std::vector<u8> buffer;
   buffer.reserve(SYSCONF_SIZE);
@@ -191,6 +210,11 @@ bool SysConf::Save() const
   constexpr std::array<u8, 4> footer = {{'S', 'C', 'e', 'd'}};
   std::ranges::copy(footer, buffer.end() - footer.size());
 
+  // Most of the time nothing has changed, and writing files takes long on an SD card.
+  if (buffer == m_saved_contents)
+    return true;
+  m_saved_contents.clear();
+
   // Write the new data.
   const std::string temp_file = "/tmp/SYSCONF";
   constexpr auto rw_mode = IOS::HLE::FS::Mode::ReadWrite;
@@ -204,7 +228,10 @@ bool SysConf::Save() const
                         {rw_mode, rw_mode, rw_mode});
   const auto result =
       m_fs->Rename(IOS::SYSMENU_UID, IOS::SYSMENU_GID, temp_file, "/shared2/sys/SYSCONF");
-  return result == IOS::HLE::FS::ResultCode::Success;
+  if (result != IOS::HLE::FS::ResultCode::Success)
+    return false;
+  m_saved_contents = std::move(buffer);
+  return true;
 }
 
 SysConf::Entry::Entry(Type type_, std::string name_) : type(type_), name(std::move(name_))

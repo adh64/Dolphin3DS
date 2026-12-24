@@ -270,8 +270,8 @@ $(eval $(call program,voices-arm11,./voices/log ./voices/test_voices,$$(VOICE_FL
 
 UI_FONTS := $(CORE)/Dolphin3DS/resources/ui-fonts.bin
 $(eval $(call program,app, \
-  $(addprefix Dolphin3DS/, Display Fatal GameList GameScreen MemoryMode Menu Messages Present Settings \
-    Storage UI/Canvas UI/Screens UI/ScrollList) \
+  $(addprefix Dolphin3DS/, BusyScreen CodeInfo Display Fatal GameList GameScreen MemoryMode Menu \
+    Messages Present Settings Storage UI/Canvas UI/Screens UI/ScrollList) \
   $(addprefix DiscIO/, Blob DiscExtractor DiscUtils Enums FileBlob FileSystemGCWii Filesystem \
     SplitFileBlob Volume VolumeDisc VolumeGC VolumeWii WiiSaveBanner) \
   $(addprefix Core/, Config/GraphicsSettings Config/MainSettings IOS/ES/Formats TimePlayed) \
@@ -286,6 +286,7 @@ $(OUT)/app/Dolphin3DS/UI/Canvas.o: $(UI_FONTS)
 # ---- Programs that run functions of the finished 3DS build ----
 
 $(eval $(call program,buttons,./elf/buttons,$(FLAGS_64),))
+$(eval $(call program,start,./elf/start,$(FLAGS_64),))
 $(eval $(call program,wii-remote,./elf/wii_remote,$(FLAGS_64),))
 $(eval $(call program,control-cost,./elf/control_cost,$(FLAGS_64),))
 $(eval $(call program,vertex-cost,./elf/vertex_cost,$(FLAGS_64),))

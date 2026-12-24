@@ -5,10 +5,14 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 
 namespace Emulator
 {
+// Something that happens on the app's main thread while Dolphin starts, before the first game.
+void SetStartUpWork(std::function<void()> work);
+
 // Games whose file has one of these in its name are special.
 constexpr char DOES_NOT_START[] = "no start";
 constexpr char STOPS_BY_ITSELF[] = "stops";

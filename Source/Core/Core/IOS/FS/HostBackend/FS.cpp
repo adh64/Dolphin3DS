@@ -87,6 +87,12 @@ auto GetMetadataFields(T& obj)
   return std::tie(obj.uid, obj.gid, obj.is_file, obj.modes, obj.attribute);
 }
 
+std::vector<u8> GetBytes(const std::vector<SerializedFstEntry>& entries)
+{
+  const auto* const bytes = reinterpret_cast<const u8*>(entries.data());
+  return {bytes, bytes + entries.size() * sizeof(SerializedFstEntry)};
+}
+
 // Convert the host directory entries into ones that can be exposed to the emulated system.
 static u64 FixupDirectoryEntries(File::FSTEntry* dir, bool is_root)
 {
@@ -173,13 +179,21 @@ void HostFileSystem::LoadFst()
   if (!file)
     return;
 
-  const auto parse_entry = [&file](const auto& parse, size_t depth) -> std::optional<FstEntry> {
-    if (depth > MaxPathDepth)
+  // All entries at once: on an SD card, one entry takes as long as all of them. The limit, about
+  // ten times what fits on a Wii, is for damaged files.
+  constexpr size_t MAX_ENTRIES = 0x10000;
+  std::vector<SerializedFstEntry> entries(
+      std::min<u64>(file.GetSize() / sizeof(SerializedFstEntry), MAX_ENTRIES));
+  if (!file.ReadArray(entries.data(), entries.size()))
+    entries.clear();
+
+  auto next_entry = entries.cbegin();
+  const auto parse_entry = [&next_entry, &entries](const auto& parse,
+                                                   size_t depth) -> std::optional<FstEntry> {
+    if (depth > MaxPathDepth || next_entry == entries.cend())
       return std::nullopt;
 
-    SerializedFstEntry entry;
-    if (!file.ReadArray(&entry, 1))
-      return std::nullopt;
+    const SerializedFstEntry& entry = *next_entry++;
 
     FstEntry result;
     result.name = entry.GetName();
@@ -201,6 +215,7 @@ void HostFileSystem::LoadFst()
     return;
   }
   m_root_entry = *root_entry;
+  m_saved_fst = GetBytes(entries);
 }
 
 void HostFileSystem::SaveFst()
@@ -216,6 +231,13 @@ void HostFileSystem::SaveFst()
   };
   collect_entries(collect_entries, m_root_entry);
 
+  // Files are often written, deleted and created again, which leaves the FST as it was. Writing it
+  // takes long on an SD card.
+  std::vector<u8> contents = GetBytes(to_write);
+  if (contents == m_saved_fst)
+    return;
+  m_saved_fst.clear();
+
   const std::string dest_path = GetFstFilePath();
   const std::string temp_path = File::GetTempFilenameForAtomicWrite(dest_path);
   {
@@ -228,7 +250,11 @@ void HostFileSystem::SaveFst()
     }
   }
   if (!File::Rename(temp_path, dest_path))
+  {
     PanicAlertFmt("IOS_FS: Failed to rename temporary FST file");
+    return;
+  }
+  m_saved_fst = std::move(contents);
 }
 
 HostFileSystem::FstEntry* HostFileSystem::GetFstEntryForPath(const std::string& path)
@@ -668,9 +694,11 @@ ResultCode HostFileSystem::SetMetadata(Uid caller_uid, const std::string& path, 
   if (caller_uid != 0 && uid != entry->data.uid)
     return ResultCode::AccessDenied;
 
-  const bool is_empty = File::GetSize(BuildFilename(path).host_path) == 0;
-  if (entry->data.uid != uid && entry->data.is_file && !is_empty)
+  if (entry->data.uid != uid && entry->data.is_file &&
+      File::GetSize(BuildFilename(path).host_path) != 0)
+  {
     return ResultCode::FileNotEmpty;
+  }
 
   if (entry->data.gid != gid || entry->data.uid != uid || entry->data.attribute != attr ||
       entry->data.modes != modes)

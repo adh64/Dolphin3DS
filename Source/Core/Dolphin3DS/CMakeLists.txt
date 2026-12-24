@@ -2,6 +2,10 @@
 # Produces Dolphin3DS.cia (needs makerom on PATH; bannertool adds a HOME Menu banner).
 
 add_executable(dolphin-3ds
+  BusyScreen.cpp
+  BusyScreen.h
+  CodeInfo.cpp
+  CodeInfo.h
   CpuBenchmark.cpp
   CpuBenchmark.h
   Display.cpp

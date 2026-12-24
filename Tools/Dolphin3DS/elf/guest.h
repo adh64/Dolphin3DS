@@ -73,7 +73,15 @@ public:
     std::exit(1);
   }
 
-  void Load(const char* path)
+  // Whether the program uses its own memory management and file functions, or the ones in here.
+  // Its own need the whole system (see kernel.h).
+  enum class Library
+  {
+    Replaced,
+    Own,
+  };
+
+  void Load(const char* path, Library library = Library::Replaced)
   {
     std::ifstream file(path, std::ios::binary);
     std::vector<char> data((std::istreambuf_iterator<char>(file)), {});
@@ -112,7 +120,20 @@ public:
     cpu.tls_register = TLS;
     cpu.on_fail = [this](Arm& arm, const std::string& what) { Report(arm, what); };
     cpu.svc = [this](Arm& arm, u32 number) { SystemCall(arm, number); };
-    InstallHooks();
+    HookAll("abort", [](Arm& a) { a.Fail("abort()"); });
+    HookAll("_exit", [](Arm& a) { a.Fail("_exit()"); });
+    if (library == Library::Replaced)
+      InstallHooks();
+  }
+
+  // Replaces all functions with this name. (Compilers can make several versions of one.)
+  void HookAll(const std::string& name, const std::function<void(Arm&)>& function)
+  {
+    for (const auto& [address, function_name] : table)
+    {
+      if (function_name == name || function_name.starts_with(name + '.'))
+        cpu.Hook(address, function);
+    }
   }
 
   void Report(Arm& arm, const std::string& what)
@@ -363,8 +384,6 @@ private:
     });
     HookName("fsync", [](Arm& a) { a.r[0] = 0; });
     HookName("opendir", [](Arm& a) { a.r[0] = 0; });
-    HookName("abort", [](Arm& a) { a.Fail("abort()"); });
-    HookName("_exit", [](Arm& a) { a.Fail("_exit()"); });
   }
 
   void SystemCall(Arm& a, u32 number)

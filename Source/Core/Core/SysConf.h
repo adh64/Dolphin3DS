@@ -30,7 +30,7 @@ public:
 
   void Clear();
   void Load();
-  bool Save() const;
+  bool Save();
 
   struct Entry
   {
@@ -98,5 +98,7 @@ private:
   bool LoadFromFile(const IOS::HLE::FS::FileHandle& file);
 
   std::vector<Entry> m_entries;
+  // What's in the file. Empty if that isn't known.
+  std::vector<u8> m_saved_contents;
   std::shared_ptr<IOS::HLE::FS::FileSystem> m_fs;
 };

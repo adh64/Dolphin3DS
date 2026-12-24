@@ -29,7 +29,6 @@
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
-#include "Common/Hash.h"
 #include "Common/Logging/Log.h"
 #include "Common/WindowSystemInfo.h"
 #include "Core/Boot/Boot.h"
@@ -49,6 +48,8 @@
 #include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/FrameSkip.h"
 
+#include "Dolphin3DS/BusyScreen.h"
+#include "Dolphin3DS/CodeInfo.h"
 #include "Dolphin3DS/CpuBenchmark.h"
 #include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Fatal.h"
@@ -84,16 +85,6 @@ namespace
 {
 std::atomic<bool> s_stop_requested{false};
 
-// A checksum of the program's code, which tells which build this is.
-u32 GetCodeChecksum()
-{
-  MemInfo code;
-  PageInfo page;
-  if (R_FAILED(svcQueryMemory(&code, &page, reinterpret_cast<uintptr_t>(&GetCodeChecksum))))
-    return 0;
-  return Common::ComputeCRC32(reinterpret_cast<const u8*>(uintptr_t{code.base_addr}), code.size);
-}
-
 // Returns false if the user wants to leave because there isn't enough memory.
 bool CheckMemoryMode(const Dolphin3DS::MemoryMode::MemoryInfo& memory)
 {
@@ -114,17 +105,6 @@ bool CheckMemoryMode(const Dolphin3DS::MemoryMode::MemoryInfo& memory)
                                 .details = {},
                                 .buttons = BUTTONS},
                                KEYS) == size_t{1};
-}
-
-// Mounts the RomFS that carries Dolphin's Sys files, then tidies an SD card set up by an earlier
-// build (unpacked Sys/, data in User/).
-void PrepareStorage()
-{
-  namespace Storage = Dolphin3DS::Storage;
-  Storage::MountBundledFiles();
-  Storage::MigrateOldLayout(
-      [](const std::string& text) { Dolphin3DS::Menu::ShowBusy("Tidying up the SD card", text); });
-  Storage::RemoveUnusedFolders();
 }
 
 // Follows a button press from the 3DS to the game in dolphin.log: every change of the link and the
@@ -774,27 +754,39 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
 // Returns false (with an error message on the screen) if Dolphin can't run.
 bool StartDolphin(const WindowSystemInfo& wsi)
 {
-  namespace Menu = Dolphin3DS::Menu;
   namespace Settings = Dolphin3DS::Settings;
-  Menu::ShowBusy("Starting", "");
-  PrepareStorage();
-  if (std::string error; !Settings::EnsureDirectories(&error))
+  namespace Storage = Dolphin3DS::Storage;
+  const u64 start = osGetTime();
+  std::string error;
   {
-    Menu::ShowError("Dolphin3DS can't start", error, {"START", "Exit"}, KEY_START);
-    return false;
+    Dolphin3DS::BusyScreen screen("Starting");
+    // Dolphin's Sys files.
+    Storage::MountBundledFiles();
+    screen.SetStep("Looking at the folders on the SD card");
+    // An earlier build may have set them up (unpacked Sys/, data in User/).
+    Storage::MigrateOldLayout([&screen](const std::string& text) { screen.SetStep(text); });
+    if (Settings::EnsureDirectories(&error))
+    {
+      screen.SetStep("Reading the settings");
+      Dolphin3DS::ThreadHooks::Initialize();
+      UICommon::SetUserDirectory(Settings::UserDir());
+      Settings::ApplyUserLayout();
+      Settings::PrepareLogFile();
+      UICommon::Init();
+      Settings::EnableLogFile();
+      Dolphin3DS::Messages::ListenToLog();
+      Settings::ApplyDefaultsOnce();
+      screen.SetStep("Getting the controls ready");
+      UICommon::InitControllers(wsi);
+      Dolphin3DS::Present::Initialize();
+      const Storage::CardUse card_use = Storage::GetCardUse();
+      NOTICE_LOG_FMT(COMMON, "Dolphin3DS started in {} ms. The SD card took {} ms for {} requests",
+                     osGetTime() - start, card_use.time_ms, card_use.num_answers);
+      return true;
+    }
   }
-
-  Dolphin3DS::ThreadHooks::Initialize();
-  UICommon::SetUserDirectory(Settings::UserDir());
-  Settings::ApplyUserLayout();
-  Settings::PrepareLogFile();
-  UICommon::Init();
-  Settings::EnableLogFile();
-  Dolphin3DS::Messages::ListenToLog();
-  Settings::ApplyDefaultsOnce();
-  UICommon::InitControllers(wsi);
-  Dolphin3DS::Present::Initialize();
-  return true;
+  Dolphin3DS::Menu::ShowError("Dolphin3DS can't start", error, {"START", "Exit"}, KEY_START);
+  return false;
 }
 
 void StopDolphin()
@@ -802,7 +794,22 @@ void StopDolphin()
   Dolphin3DS::Present::Shutdown();
   UICommon::ShutdownControllers();
   UICommon::Shutdown();
+  Dolphin3DS::Storage::RemoveUnusedFolders();
   Dolphin3DS::Storage::UnmountBundledFiles();
+}
+
+// Shows the menu until the user starts a game, which is returned, or leaves Dolphin3DS.
+std::optional<Dolphin3DS::GameList::Entry> ChooseGame(std::string_view about)
+{
+  if (Dolphin3DS::Storage::WasCardFull())
+  {
+    Dolphin3DS::Menu::ShowError(
+        "The SD card is full",
+        "Something couldn't be saved. Please make some room on the SD card, "
+        "or you can lose your progress in games.",
+        {"A", "OK"}, KEY_A);
+  }
+  return Dolphin3DS::Menu::ChooseGame(about);
 }
 }  // namespace
 
@@ -816,6 +823,7 @@ void RequestStop()
 
 int main()
 {
+  Dolphin3DS::Storage::WatchCard();
   Dolphin3DS::Display::Initialize();
   Dolphin3DS::Fatal::Install();
   Dolphin3DS::Menu::ShowWelcome();
@@ -828,17 +836,14 @@ int main()
   wsi.type = WindowSystemType::Headless;
   if (CheckMemoryMode(memory) && StartDolphin(wsi))
   {
-    const u32 code_checksum = GetCodeChecksum();
+    const u32 code_checksum = Dolphin3DS::CodeInfo::GetChecksum();
     const std::string about =
         fmt::format("GameCube and Wii games on the New 3DS, made from the emulator Dolphin.\n\n"
                     "Build {:08x}\n{} MB of memory\n\ngithub.com/adh64/Dolphin3DS\n"
                     "discord.gg/BSwpVhjmMV",
                     code_checksum, memory.app_region_size >> 20);
-    while (const std::optional<Dolphin3DS::GameList::Entry> game =
-               Dolphin3DS::Menu::ChooseGame(about))
-    {
+    while (const std::optional<Dolphin3DS::GameList::Entry> game = ChooseGame(about))
       RunGame(*game, wsi, code_checksum);
-    }
     StopDolphin();
   }
 

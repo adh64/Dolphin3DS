@@ -56,6 +56,19 @@ FRAMES_SETTINGS = [
 WAITS_SETTINGS = [{"ABI": "1"}, {"TIERS": "1"}, {"TIERS": "1", "FIRSTRUNS": "1"}]
 
 
+# What may be wrong with the SD card when the app starts.
+SD_CARDS = [
+    "first",
+    "second",
+    "slow",
+    "damaged",
+    "write-protected",
+    "full",
+    "full-silently",
+    "stuck",
+]
+
+
 @dataclasses.dataclass
 class Run:
     """One run of a program. It's right if its exit code is 0, and if `check` says so."""
@@ -179,8 +192,12 @@ def tests(programs, guests, elf, scale, seed):
 
     yield "app", [program("app", programs.parent / "sd-card")]
 
-    # This one needs a build for the 3DS.
+    # These need a build for the 3DS.
     yield "buttons", [program("buttons", elf)] if elf.exists() else []
+    cia = elf.parents[1] / "Dolphin3DS.cia"
+    yield "start", [
+        program("start", elf, cia, sd_card) for sd_card in SD_CARDS if elf.exists() and cia.exists()
+    ]
 
 
 def execute(command, settings):
@@ -242,7 +259,7 @@ def main():
         "--elf",
         type=pathlib.Path,
         default=REPOSITORY / "build-3ds/Binaries/Dolphin3DS.elf",
-        help="the 3DS build for the test of the buttons",
+        help="the 3DS build for the tests of the buttons and the start",
     )
     arguments = parser.parse_args()
 

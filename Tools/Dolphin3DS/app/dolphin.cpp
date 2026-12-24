@@ -57,6 +57,7 @@
 
 namespace
 {
+std::function<void()> s_start_up_work;
 std::string s_game;
 bool s_is_running = false;
 int s_num_starts = 0;
@@ -140,6 +141,11 @@ std::string GetGame()
 bool IsRunning()
 {
   return s_is_running;
+}
+
+void SetStartUpWork(std::function<void()> work)
+{
+  s_start_up_work = std::move(work);
 }
 
 int GetNumStarts()
@@ -381,6 +387,8 @@ void UICommon::SetUserDirectory(std::string path)
 
 void UICommon::Init()
 {
+  if (s_start_up_work)
+    s_start_up_work();
   Config::Init();
   Config::AddLayer(std::make_unique<IniLoader>());
   Common::Log::LogManager::Init();

@@ -62,14 +62,50 @@ bool AlertHandler(const char* caption, const char* text, bool yes_no, Common::Ms
   return true;
 }
 
+[[noreturn]] void ShowPageAndExit(std::string_view text, std::string_view details)
+{
+  constexpr UI::ButtonName BUTTON{"START", "Exit"};
+  Display::TakeOver();
+  UI::DrawMessage(Display::Picture(Display::Screen::Bottom).GetCanvas(),
+                  {.icon = UI::Icon::Warning,
+                   .color = UI::Theme::BAD,
+                   .title = "Dolphin3DS had to stop",
+                   .text = text,
+                   .details = details,
+                   .buttons = {&BUTTON, 1}});
+
+  // Other threads may also be scanning input, so wait for START to be held, not for a press.
+  while (true)
+  {
+    hidScanInput();
+    if (hidKeysHeld() & KEY_START)
+      break;
+    svcSleepThread(16'000'000LL);
+  }
+
+  // Stop libctru's DSP and GSP threads first, as the normal exit path does. Left running, they can
+  // wake up while the system is closing the app and fault on memory that's already gone.
+  ndspExit();
+  gfxExit();
+
+  // Skip the remaining atexit handlers and C++ static destructors: Dolphin's threads may still be
+  // running and using those objects.
+  _exit(EXIT_FAILURE);
+}
+
 [[noreturn]] void ShowAndExit(std::string_view reason)
 {
-  // A second fatal error on another thread while the screen is up: let the first one finish.
+  static thread_local bool s_is_this_thread = false;
   if (s_in_progress.exchange(true))
   {
+    // Either finding out the details below went wrong, too, so do without them.
+    if (s_is_this_thread)
+      ShowPageAndExit(reason, {});
+    // Or another thread has a fatal error, too: let the first one finish.
     while (true)
       svcSleepThread(1'000'000'000LL);
   }
+  s_is_this_thread = true;
 
   std::free(s_emergency_reserve);
   s_emergency_reserve = nullptr;
@@ -101,33 +137,7 @@ bool AlertHandler(const char* caption, const char* text, bool yes_no, Common::Ms
   std::string text(reason);
   if (const std::string& log = File::GetUserPath(F_MAINLOG_IDX); !log.empty())
     text += fmt::format("\nThere's more about it in {}", Storage::GetVisiblePath(log));
-  constexpr UI::ButtonName BUTTON{"START", "Exit"};
-  Display::TakeOver();
-  UI::DrawMessage(Display::Picture(Display::Screen::Bottom).GetCanvas(),
-                  {.icon = UI::Icon::Warning,
-                   .color = UI::Theme::BAD,
-                   .title = "Dolphin3DS had to stop",
-                   .text = text,
-                   .details = details,
-                   .buttons = {&BUTTON, 1}});
-
-  // Other threads may also be scanning input, so wait for START to be held, not for a press.
-  while (true)
-  {
-    hidScanInput();
-    if (hidKeysHeld() & KEY_START)
-      break;
-    svcSleepThread(16'000'000LL);
-  }
-
-  // Stop libctru's DSP and GSP threads first, as the normal exit path does. Left running, they can
-  // wake up while the system is closing the app and fault on memory that's already gone.
-  ndspExit();
-  gfxExit();
-
-  // Skip the remaining atexit handlers and C++ static destructors: Dolphin's threads may still be
-  // running and using those objects.
-  _exit(EXIT_FAILURE);
+  ShowPageAndExit(text, details);
 }
 
 void AtExit()

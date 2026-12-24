@@ -643,6 +643,25 @@ void DrawMessage(Canvas& canvas, const Message& message)
     DrawFooter(canvas, message.buttons);
 }
 
+void DrawBusyMessage(Canvas& canvas, const Message& message, u64 time_ms)
+{
+  DrawMessage(canvas, message);
+
+  constexpr int WIDTH = 160;
+  constexpr int HEIGHT = 6;
+  constexpr int PART_WIDTH = 48;
+  constexpr int ROUND_TIME_MS = 1600;
+  // (There are no buttons here.)
+  const Rect bar{(canvas.GetWidth() - WIDTH) / 2, FOOTER.CenterY() - HEIGHT / 2, WIDTH, HEIGHT};
+  canvas.FillRoundedRect(bar, HEIGHT / 2, Theme::PANEL_BRIGHT);
+  const int position = static_cast<int>(time_ms % ROUND_TIME_MS);
+  canvas.SetClip(bar);
+  canvas.FillRoundedRect({bar.x - PART_WIDTH + (WIDTH + PART_WIDTH) * position / ROUND_TIME_MS,
+                          bar.y, PART_WIDTH, HEIGHT},
+                         HEIGHT / 2, Theme::ACCENT);
+  canvas.ResetClip();
+}
+
 std::optional<size_t> FindMessageButton(const Message& message, int x, int y)
 {
   return FindFooterButton(message.buttons, x, y);

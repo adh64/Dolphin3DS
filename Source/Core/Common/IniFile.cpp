@@ -329,29 +329,37 @@ bool IniFile::Save(const std::string& filename)
     return false;
   }
 
+  out << GetFileContents();
+  out.close();
+  if (out.fail())
+    return false;
+
+  return File::RenameSync(temp, filename);
+}
+
+std::string IniFile::GetFileContents() const
+{
+  std::string contents;
   for (const Section& section : sections)
   {
     if (!section.keys_order.empty() || !section.m_lines.empty())
-      out << '[' << section.name << ']' << std::endl;
+      contents.append("[").append(section.name).append("]\n");
 
     if (section.keys_order.empty())
     {
       for (const std::string& s : section.m_lines)
-        out << s << std::endl;
+        contents.append(s).append("\n");
     }
     else
     {
       for (const std::string& kvit : section.keys_order)
       {
         auto pair = section.values.find(kvit);
-        out << pair->first << " = " << pair->second << std::endl;
+        contents.append(pair->first).append(" = ").append(pair->second).append("\n");
       }
     }
   }
-
-  out.close();
-
-  return File::RenameSync(temp, filename);
+  return contents;
 }
 
 // Unit test. TODO: Move to the real unit test framework.

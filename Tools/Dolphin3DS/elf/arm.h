@@ -92,6 +92,48 @@ public:
       on_fail(*this, what + text);
   }
 
+  // What each thread has its own of.
+  struct Context
+  {
+    u32 r[16];
+    bool N, Z, C, V, Q;
+    u32 ge;
+    bool E;
+    u64 d[16];
+    u32 fpscr;
+    u32 tls_register;
+  };
+  Context GetContext() const
+  {
+    Context context{.N = N,
+                    .Z = Z,
+                    .C = C,
+                    .V = V,
+                    .Q = Q,
+                    .ge = ge,
+                    .E = E,
+                    .fpscr = fpscr,
+                    .tls_register = tls_register};
+    std::memcpy(context.r, r, sizeof(r));
+    std::memcpy(context.d, d, sizeof(d));
+    return context;
+  }
+  void SetContext(const Context& context)
+  {
+    std::memcpy(r, context.r, sizeof(r));
+    N = context.N;
+    Z = context.Z;
+    C = context.C;
+    V = context.V;
+    Q = context.Q;
+    ge = context.ge;
+    E = context.E;
+    std::memcpy(d, context.d, sizeof(d));
+    fpscr = context.fpscr;
+    tls_register = context.tls_register;
+    exclusive = false;
+  }
+
   // Runs until the function returns to RETURN_ADDRESS.
   static constexpr u32 RETURN_ADDRESS = 0xFFFF0000;
   bool Run(u32 pc)
@@ -291,6 +333,8 @@ private:
     }
   }
 
+public:
+  // Runs one instruction, or the hook that's there.
   void Step()
   {
     current = r[15];
@@ -373,6 +417,7 @@ private:
     }
   }
 
+private:
   void Unconditional(u32 insn)
   {
     if ((insn & 0xFD70F000) == 0xF550F000)  // PLD
@@ -772,6 +817,8 @@ public:
     bool writable;
   };
   std::vector<Range> ranges;
+  // Call this when `ranges` changes while the program runs.
+  void ForgetLastRange() { last_range = {1, 0, false}; }
 
 private:
   Range last_range{1, 0, false};

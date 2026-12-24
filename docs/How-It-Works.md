@@ -101,6 +101,11 @@ for START.
 * **Frontend** (`Source/Core/Dolphin3DS/`): the console UI, game list, first-run settings, the
   memory mode check, the heap manager, the RomFS mount and SD folder layout (`Storage.cpp`,
   `Settings.cpp`), and the CIA RSF, icon and banner.
+* **SD card:** each request to it takes a few milliseconds, even for a few bytes. So the port reads
+  and writes Dolphin's small files in one go, and leaves files alone that haven't changed. With a full,
+  write-protected or damaged card, nothing is tried again forever. While the app is busy, something
+  moves on the bottom screen, and it names the current step. If a step takes more than 10 seconds, it
+  also says which file it's waiting for and where in the code, so a photo is enough to find the reason.
 
 ## Memory
 
