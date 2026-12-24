@@ -781,6 +781,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   }
 
   const bool has_stopped_by_itself = !s_stop_requested && !aptShouldClose();
+  DrawCode::Skipper::SetFrozen(is_frozen);
   // (Compiled code may take a few seconds.)
   monitor->ShowActivity("Saving…");
   if (s_stop_requested && !Core::IsUninitialized(system))

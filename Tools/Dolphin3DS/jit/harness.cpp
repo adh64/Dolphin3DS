@@ -343,9 +343,12 @@ struct HarnessAccess
   {
     std::destroy_at(&j.m_skipper);
     std::construct_at(&j.m_skipper, j.m_system);
+    j.m_context.skipped_kinds = 0;
     j.m_context.outer_draw_call = 0;
+    j.m_context.unknown_call = 0;
     j.m_context.pointer_calls = nullptr;
   }
+  static void UpdateSkipper(JitArm11& j) { j.m_skipper.Update(); }
   static void Prepare(JitArm11& j) { j.PrepareToRun(); }
   static void Step(JitArm11& j) { j.RunBlock(); }
   // The time base stands still.

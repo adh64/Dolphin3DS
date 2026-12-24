@@ -6,13 +6,41 @@
 #include <algorithm>
 #include <new>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
 #include "Common/CommonTypes.h"
+#include "Common/Swap.h"
 
 namespace DrawCode
 {
+namespace
+{
+// (The values are what is in memory.)
+bool IsAddress(u32 value)
+{
+  // As floats, these are smaller than any that a game uses. Only -0 is common.
+  constexpr u32 MEM1_START = 0x80000100;
+  constexpr u32 MEM1_END = 0x81800000;
+  constexpr u32 MEM2_START = 0x90000000;
+  constexpr u32 MEM2_END = 0x94000000;
+  const u32 address = Common::swap32(value);
+  return address % 4 == 0 && ((address >= MEM1_START && address < MEM1_END) ||
+                              (address >= MEM2_START && address < MEM2_END));
+}
+
+bool IsUsualFloat(u32 value)
+{
+  // Between 2^-63 and 2^33.
+  constexpr u32 MIN_EXPONENT = 0x40;
+  constexpr u32 MAX_EXPONENT = 0xA0;
+  const u32 exponent = Common::swap32(value) >> 23 & 0xFF;
+  return exponent >= MIN_EXPONENT && exponent <= MAX_EXPONENT;
+}
+}  // namespace
+
 CallRecord::CallRecord(const MemoryAreas& memory)
 {
   const auto set_area = [this](u32 index, Word start, const void* values, u32 size) {
@@ -37,6 +65,7 @@ CallRecord::CallRecord(const MemoryAreas& memory)
   m_uses.reserve(MAX_USES);
   m_use_table.resize(USE_TABLE_SIZE);
   m_rewrites.resize(REWRITE_TABLE_SIZE);
+  m_doubtful_copies.resize(COPY_TABLE_SIZE);
   m_old_writers.reserve(MAX_OLD_WRITERS);
   m_old_writer_table.resize(OLD_WRITER_TABLE_SIZE);
 }
@@ -83,7 +112,7 @@ u32* CallRecord::GetWriter(Word word)
 
 // --- Threads ---
 
-u32 CallRecord::AddThread(const Stack& stack)
+u32 CallRecord::AddThread(const Stack& stack, u32 interrupted_stack_pointer)
 {
   if (m_num_threads == MAX_THREADS)
   {
@@ -92,14 +121,15 @@ u32 CallRecord::AddThread(const Stack& stack)
   }
   const u32 index = m_num_threads++;
   m_threads[index].calls.reserve(MAX_DEPTH);
-  RestartThread(index, stack);
+  RestartThread(index, stack, interrupted_stack_pointer);
   return index;
 }
 
-void CallRecord::RestartThread(u32 index, const Stack& stack)
+void CallRecord::RestartThread(u32 index, const Stack& stack, u32 interrupted_stack_pointer)
 {
   Thread& thread = m_threads[index];
   thread.stack = stack;
+  thread.rubbish_end = interrupted_stack_pointer / 4;
   thread.calls.clear();
   thread.register_writers = {};
   RunningCall call;
@@ -180,7 +210,10 @@ void CallRecord::AddCallSite(const CallSite& site)
       return;
   }
   if (m_call_sites.size() == MAX_CALL_SITES)
+  {
+    m_is_incomplete = true;
     return;
+  }
   m_call_sites.push_back(site);
   m_call_site_table[slot] = static_cast<u16>(m_call_sites.size());
 }
@@ -200,8 +233,11 @@ void CallRecord::Call(const NewCall& new_call)
   m_thread->calls.push_back(call);
   SelectCall();
   ++m_path->calls;
+  if (!m_is_recording)
+    return;
+  m_path->frames |= 1 << m_frame;
   // Most of the time, it's the same as before.
-  if (m_path->return_address != call.return_address && m_is_recording)
+  if (m_path->return_address != call.return_address)
   {
     m_path->return_address = call.return_address;
     AddCallSite({.return_address = call.return_address,
@@ -214,7 +250,9 @@ void CallRecord::Return(bool interrupts_on)
 {
   const RunningCall call = *m_call;
   m_path->flags |= call.flags;
-  if ((call.flags & (SENDS_COMMANDS | DRAWS)) == SENDS_COMMANDS)
+  if ((call.flags & DRAWS) != 0)
+    m_path->drawn_frames |= 1 << m_frame;
+  else if ((call.flags & SENDS_COMMANDS) != 0)
     m_path->flags |= SENDS_WITHOUT_DRAW;
   if (interrupts_on != call.interrupts_on)
     AddSideEffect(SideEffect::Interrupts);
@@ -222,10 +260,9 @@ void CallRecord::Return(bool interrupts_on)
   // seed = seed * a + b
   const std::vector<WordWrite>& writes = m_thread->writes;
   if (call.multiplies && !call.calls_others && writes.size() == call.first_write + 1 &&
-      writes.back().word == call.last_update &&
-      std::ranges::find(m_random_seeds, call.last_update) == m_random_seeds.end())
+      writes.back().word == call.last_update)
   {
-    m_random_seeds.push_back(call.last_update);
+    IgnoreWord(call.last_update);
   }
 
   RunningCall& caller = m_thread->calls[m_thread->calls.size() - 2];
@@ -254,7 +291,7 @@ void CallRecord::KeepChanges(const RunningCall& call, u32 caller)
     {
       if (!IsSplit(*writer))
         m_rewrites[GetRewriteIndex(write.word)] = {write.word, number};
-      *writer = write.old_writer;
+      *writer = MarkAsRewritten(write.old_writer);
     }
     else if ((write.old_writer & NUMBER_MASK) < caller)
     {
@@ -285,7 +322,7 @@ void CallRecord::Draw(u32 number)
 
 void CallRecord::ShareCommand(u32 number)
 {
-  AddUse(number, 0, UseKind::SameCommand, 0);
+  AddUse({.number = number, .kind = UseKind::SameCommand}, 0);
   // It's as bad if the second part is missing.
   Use use;
   use.from = m_call->path;
@@ -307,14 +344,18 @@ void CallRecord::AddSideEffect(SideEffect side_effect)
 
 void CallRecord::StartFrame()
 {
-  if (m_is_recording)
+  if (std::exchange(m_is_recording, true))
+  {
     MarkChanges();
+    ++m_frame;
+  }
   else
+  {
     ForgetCalls();
-  m_is_recording = true;
+  }
 
   // What the running calls have done so far belongs to the last frame.
-  m_frame_start = static_cast<u32>(m_paths_of_calls.size());
+  m_last_frame_start = std::exchange(m_frame_start, static_cast<u32>(m_paths_of_calls.size()));
   for (u32 i = 0; i < m_num_threads; ++i)
   {
     Thread& thread = m_threads[i];
@@ -350,6 +391,7 @@ void CallRecord::ForgetCalls()
 
 void CallRecord::MarkChanges()
 {
+  std::vector<Change> changes;
   for (const Thread& thread : m_threads)
   {
     for (const WordWrite& write : thread.writes)
@@ -358,12 +400,30 @@ void CallRecord::MarkChanges()
       if ((write.old_writer & NUMBER_MASK) >= m_frame_start)
         continue;
       u32* const writer = FindWriter(write.word);
-      if (GetValue(write.word) == write.old_value)
-        *writer = write.old_writer;
-      else
-        *writer |= (write.old_writer & CHANGED) != 0 ? MARKS : CHANGED;
+      const u32 value = GetValue(write.word);
+      if (value == write.old_value)
+      {
+        *writer = MarkAsRewritten(write.old_writer);
+        continue;
+      }
+      const bool has_changed_again =
+          (write.old_writer & CHANGED) != 0 && !HasTakenTurns(write.word, value);
+      *writer |= has_changed_again ? MARKS : CHANGED;
+      if (changes.size() < MAX_CHANGES)
+        changes.push_back({write.word, write.old_value});
     }
   }
+  std::ranges::sort(changes, {}, &Change::word);
+  m_changes = std::move(changes);
+}
+
+// Games often have two buffers. One of them is being filled while the GPU still needs the other
+// one. Which one that is doesn't matter to anyone else. (But an animation can go to and fro.)
+bool CallRecord::HasTakenTurns(Word word, u32 value) const
+{
+  const auto change = std::ranges::lower_bound(m_changes, word, {}, &Change::word);
+  return change != m_changes.end() && change->word == word && change->old_value == value &&
+         !IsUsualFloat(value);
 }
 
 // --- What instructions do ---
@@ -460,9 +520,22 @@ void CallRecord::UseFormat(u32 index)
     UseWord(word, *writer, UseKind::VertexFormat);
 }
 
-bool CallRecord::UseWord(Word word, u32 writer, UseKind kind)
+CallRecord::UseKind CallRecord::GetMemoryKind(u32 writer, u32 last_number) const
 {
-  if (word - m_ignored_start < m_ignored_words)
+  // (It may have been forgotten who has written the same value again.)
+  const u32 rewritten = writer & REWRITTEN_MASK;
+  if (last_number >= m_frame_start || rewritten == GetRewrittenMark(m_frame))
+    return UseKind::Memory;
+  if ((writer & CHANGED_AGAIN) != 0)
+    return UseKind::GameState;
+  const bool is_from_last_frame =
+      last_number >= m_last_frame_start || rewritten == GetRewrittenMark(m_frame - 1);
+  return is_from_last_frame ? UseKind::LastFrame : UseKind::OlderFrame;
+}
+
+bool CallRecord::FindSource(Word word, u32 writer, UseKind kind, Source* source) const
+{
+  if (IsIgnored(word))
     return false;
   const u32 number = writer & NUMBER_MASK;
   if (IsOnStack(word))
@@ -474,18 +547,64 @@ bool CallRecord::UseWord(Word word, u32 writer, UseKind kind)
       --owner;
     if (number < calls[owner].number && (writer & MOVED) == 0)
       return false;
+    // Nintendo's operating system saves only some of the registers there when an interrupt comes,
+    // but reads all of them later. So the rest is what earlier functions have left.
+    if (number < calls.front().number && word < m_thread->rubbish_end)
+      return false;
   }
-  if (std::ranges::find(m_random_seeds, word) != m_random_seeds.end())
-    return false;
 
   const Rewrite& rewrite = m_rewrites[GetRewriteIndex(word)];
   const u32 also = rewrite.word == word && rewrite.number > number ? rewrite.number : 0;
-  if (kind == UseKind::Memory && (writer & CHANGED_AGAIN) != 0 && number < m_frame_start &&
-      also < m_frame_start)
+  *source = {.number = number, .also = also, .kind = kind};
+  if (kind == UseKind::Memory)
   {
-    kind = UseKind::GameState;
+    source->kind = GetMemoryKind(writer, std::max(number, also));
+    source->is_address = IsAddress(GetValue(word));
+    if (source->kind == UseKind::Memory && IsOnStack(word))
+      source->kind = UseKind::Result;
   }
-  return AddUse(number, also, kind, word);
+  return true;
+}
+
+bool CallRecord::UseWord(Word word, u32 writer, UseKind kind)
+{
+  Source source;
+  if (!m_is_recording || !FindSource(word, writer, kind, &source))
+    return false;
+  // If this is a copy, it did mean something.
+  const DoubtfulCopy& copy = m_doubtful_copies[GetCopyIndex(word)];
+  if (copy.word == word && copy.number == source.number)
+    AddUse(copy.use, FindUse(copy.use), copy.is_about_drawing);
+  return AddUse(source, word);
+}
+
+void CallRecord::CopyDoubtfulWord(Word from, Word to)
+{
+  const u32* const writer = FindWriter(from);
+  if (!m_is_recording || !writer || IsSplit(*writer))
+  {
+    Read(from);
+    Write(to);
+    return;
+  }
+
+  Source source;
+  DoubtfulCopy copy{.word = to, .number = m_number, .use = {}};
+  if (IsUse(from, *writer) && FindSource(from, *writer, UseKind::Memory, &source) &&
+      MakeUse(source, from, &copy.use))
+  {
+    copy.is_about_drawing = IsAboutDrawing(source, copy.use);
+    DoubtfulCopy& entry = m_doubtful_copies[GetCopyIndex(to)];
+    // Someone may still read the other one.
+    if (const u32* const other = FindWriter(entry.word);
+        entry.word != to && entry.number != 0 && other && (*other & NUMBER_MASK) == entry.number)
+    {
+      AddUse(entry.use, FindUse(entry.use), entry.is_about_drawing);
+    }
+    entry = copy;
+  }
+  NoteRead(from);
+  Write(to);
 }
 
 bool CallRecord::UseSplitWord(Word word, u32 writer, u32 bytes)
@@ -507,49 +626,57 @@ bool CallRecord::UseSplitWord(Word word, u32 writer, u32 bytes)
   return is_new;
 }
 
-bool CallRecord::AddUse(u32 writer, u32 also, UseKind kind, Word word)
+bool CallRecord::MakeUse(const Source& source, Word word, Use* use) const
+{
+  *use = {.from = m_paths_of_calls[source.number],
+          .to = m_call->path,
+          .also = m_paths_of_calls[source.also],
+          .kind = source.kind,
+          .is_address = source.is_address,
+          .word = word,
+          .reader_pc = m_pc};
+  const std::vector<RunningCall>& calls = m_thread->calls;
+  const Path& from = m_paths[use->from];
+  return from.thread != m_path->thread || from.depth >= calls.size() ||
+         calls[from.depth].number != source.number;
+}
+
+bool CallRecord::IsAboutDrawing(const Source& source, const Use& use) const
+{
+  // Which running call was the other one a part of?
+  const std::vector<RunningCall>& calls = m_thread->calls;
+  const Path* part = &m_paths[use.from];
+  int common_depth = -1;
+  if (part->thread == m_path->thread)
+  {
+    common_depth = static_cast<int>(calls.size()) - 1;
+    while (common_depth >= 0 && calls[common_depth].number > source.number)
+      --common_depth;
+  }
+  // The outermost call that has ended since then. Its flags include those of all calls in it.
+  while (part->depth > common_depth + 1 && (m_paths[part->parent].flags & IS_OPEN) == 0)
+    part = &m_paths[part->parent];
+  return (part->flags & SENDS_COMMANDS) != 0;
+}
+
+bool CallRecord::AddUse(const Source& source, Word word)
 {
   if (!m_is_recording)
     return false;
   // Most of the time, a call uses more than one thing from another one.
-  static_assert(MAX_CALLS <= NUMBER_MASK + 1);
-  const u64 key =
-      u64{writer} | u64{also} << 20 | u64{m_number} << 40 | u64{static_cast<u8>(kind)} << 60;
-  u64& last_use = m_last_uses[(writer ^ also ^ m_number * 7) % LAST_USES_SIZE];
+  static_assert(MAX_CALLS <= NUMBER_MASK + 1 && NUM_USE_KINDS <= 8);
+  const u64 key = u64{source.number} | u64{source.also} << 20 | u64{m_number} << 40 |
+                  u64{static_cast<u8>(source.kind)} << 60 | u64{source.is_address} << 63;
+  u64& last_use = m_last_uses[(source.number ^ source.also ^ m_number * 7) % LAST_USES_SIZE];
   if (last_use == key)
     return false;
   last_use = key;
 
   Use use;
-  use.from = m_paths_of_calls[writer];
-  use.to = m_call->path;
-  use.also = m_paths_of_calls[also];
-  use.kind = kind;
-  use.word = word;
-  use.reader_pc = m_pc;
-  // Without its callers, the innermost call wouldn't happen.
-  const std::vector<RunningCall>& calls = m_thread->calls;
-  const Path& from = m_paths[use.from];
-  const bool is_same_thread = from.thread == m_path->thread;
-  if (is_same_thread && from.depth < calls.size() && calls[from.depth].number == writer)
+  if (!MakeUse(source, word, &use))
     return false;
   u16* const slot = FindUse(use);
-  if (*slot != 0)
-    return false;
-
-  // Which running call was the other one a part of?
-  int common_depth = -1;
-  if (is_same_thread)
-  {
-    common_depth = static_cast<int>(calls.size()) - 1;
-    while (common_depth >= 0 && calls[common_depth].number > writer)
-      --common_depth;
-  }
-  // The outermost call that has ended since then. Its flags include those of all calls in it.
-  const Path* part = &from;
-  while (part->depth > common_depth + 1 && (m_paths[part->parent].flags & IS_OPEN) == 0)
-    part = &m_paths[part->parent];
-  return AddUse(use, slot, (part->flags & SENDS_COMMANDS) != 0);
+  return *slot == 0 && AddUse(use, slot, IsAboutDrawing(source, use));
 }
 
 bool CallRecord::AddUse(const Use& use, u16* slot, bool is_important)
@@ -559,6 +686,7 @@ bool CallRecord::AddUse(const Use& use, u16* slot, bool is_important)
   if (m_uses.size() >= (is_important ? MAX_USES : MAX_OTHER_USES))
   {
     m_failed |= is_important;
+    m_is_incomplete = true;
     return false;
   }
   m_uses.push_back(use);
@@ -569,13 +697,13 @@ bool CallRecord::AddUse(const Use& use, u16* slot, bool is_important)
 u16* CallRecord::FindUse(const Use& use)
 {
   const u64 key = u64{use.from} | u64{use.to} << 16 | u64{use.also} << 32 |
-                  u64{static_cast<u8>(use.kind)} << 48;
+                  u64{static_cast<u8>(use.kind)} << 48 | u64{use.is_address} << 56;
   u32 slot = static_cast<u32>(key * 0x9E3779B97F4A7C15ULL >> 47) % USE_TABLE_SIZE;
   for (; m_use_table[slot] != 0; slot = (slot + 1) % USE_TABLE_SIZE)
   {
     const Use& other = m_uses[m_use_table[slot] - 1];
     if (other.from == use.from && other.to == use.to && other.also == use.also &&
-        other.kind == use.kind)
+        other.kind == use.kind && other.is_address == use.is_address)
     {
       break;
     }

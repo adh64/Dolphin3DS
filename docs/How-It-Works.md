@@ -423,16 +423,23 @@ frame. So Dolphin3DS finds the functions that do this and nothing else, and skip
    that are overwritten the next time. Functions that write to other hardware, switch threads, or wait for
    something never count, and neither do those that change what the graphics commands after them mean (such
    as the vertex format), if one of those is still sent.
-3. **Leaving them out.** In a frame that won't be shown, the JIT's code goes past the calls of these
+3. **Finding what prepares a picture.** Other functions only prepare what will be drawn: where each part
+   of a model is on the screen, or a list of the models in front of the camera. They count as well, if
+   everyone who uses their results does. Many games, such as New Super Mario Bros. Wii, draw one
+   picture and prepare the next one in the same frame. So for each function, this also works out which
+   of the two pictures it's for.
+4. **Leaving them out.** In a frame that won't be shown, the JIT's code goes past the calls of these
    functions. That's only done for calls that have been watched, from the same place to the same function with
    the same code, so everything that's new in the game runs. Whether the next frame will be shown is decided
    when the game sends the last command of a frame, and the video core learns that from an additional command
-   there.
-4. **Unknown objects.** The function that draws a scene often calls the code of each object through a
+   there. If a game prepares its pictures in advance, this decision comes one frame earlier.
+5. **Unknown objects.** The function that draws a scene often calls the code of each object through a
    pointer, and the next level has other objects. So in the frames that are shown, the JIT looks up each
    of these calls. If one of them hasn't been watched yet, or isn't harmless, the functions that led to it run
-   again in all frames.
-5. **Watching again.** Boost measures how much less work the hidden frames are. If that gets worse, or if a lot
+   again in all frames. And a function that goes through a list that others have prepared may also be called
+   from somewhere that hasn't been watched. It returns right away while the list is missing, and from
+   then on, everything that prepares something runs until the next time that Boost watches the game.
+6. **Watching again.** Boost measures how much less work the hidden frames are. If that gets worse, or if a lot
    of new code has run in the meantime, it has another look, 15 seconds after the last one at the earliest.
    Each time that this doesn't help, it waits twice as long before the next one. In some games, there's little
    to find. If the hidden frames still take more than 85% of the time of others, it waits at least 4 minutes.
@@ -443,11 +450,12 @@ about a game, and whether it's on, is kept in `Cache/Boost/`.
 What can go wrong: only what happened while it was watching is known. If a function does something else
 later on (starting a sound when an animation ends, for example), then that happens a few frames later than
 it should, when the next frame is drawn. If the game starts to read from addresses that don't exist, Boost
-turns itself off.
+only leaves out what draws from then on, and if that doesn't help, it turns itself off. It does the same the
+next time that the game is started if it was frozen when it was stopped: without a new picture for 10 seconds.
 
-It's tested with two small games written for this. They check themselves, and have a library like
+It's tested with three small games written for this. They check themselves, and have a library like
 Nintendo's, functions that only draw, and functions that look as if they did. One of them has several scenes
-with objects of their own.
+with objects of their own, and one prepares each picture while it draws the one before.
 
 ## The 3DS GPU renderer
 

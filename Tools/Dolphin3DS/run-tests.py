@@ -43,13 +43,13 @@ RANDOM_PROGRAMS = [
     {"ABI": "1", "FIRSTRUNS": "1", "FRAMES": "50", "HISTORY": "60"},
 ]
 
-# LEARN is when to find out which code can be skipped.
+# After LEARN percent of the frames, it finds out what can be skipped.
 FRAMES_SETTINGS = [
     {},
-    {"FIRSTRUNS": "1", "LEARN": "2222222", "TIERS": "1"},
+    {"FIRSTRUNS": "1", "LEARN": "22", "TIERS": "1"},
     {"IRQ": "1501"},
-    {"IRQ": "7001", "LEARN": "300000"},
-    {"IRQ": "33000", "LEARN": "5000000", "COMPAT": "1"},
+    {"IRQ": "7001", "LEARN": "5"},
+    {"IRQ": "33000", "LEARN": "13", "COMPAT": "1"},
 ]
 
 # Also for the programs whose numbers are unusual at first.

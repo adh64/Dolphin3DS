@@ -239,7 +239,9 @@ bool JitArm11::Init()
   m_context.mark = {};
   m_context.slice_end = nullptr;
   m_context.exit = nullptr;
+  m_context.skipped_kinds = 0;
   m_context.outer_draw_call = 0;
+  m_context.unknown_call = 0;
   m_context.pointer_calls = nullptr;
   CpuProfile::s_mark = &m_context.mark;
   m_context.one = 1.0f;
@@ -617,8 +619,8 @@ void JitArm11::Run()
       CpuProfile::UpdateCounters();
     if (s_profile_requested.load(std::memory_order_relaxed))
       LogProfile();
-    if (m_context.outer_draw_call == JitArm11Context::HIDDEN_FRAME && !m_skipper.IsFrameRecent())
-      m_context.outer_draw_call = 0;
+    if (m_context.skipped_kinds != 0)
+      UpdateSkippedKinds();
     if (m_skipper.NeedsUpdate())
       UpdateSkipper();
   }
@@ -639,6 +641,8 @@ void JitArm11::RunCode(const u8* entry)
 
 void JitArm11::RunBlock()
 {
+  if (m_context.skipped_kinds != 0 && SkipFunction())
+    return;
   const u32 address = m_ppc_state.pc;
   const bool is_first_run = IsFirstRun(address);
   const u8* entry = is_first_run ? nullptr : m_block_cache.Dispatch();
@@ -1006,8 +1010,12 @@ bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
       continue;
     }
 
-    if (m_info->hooked && HandleFunctionHooking(op.address))
-      break;
+    if (m_info->hooked)
+    {
+      EmitFunctionCheck(op.address, m_resume.cycles);
+      if (HandleFunctionHooking(op.address))
+        break;
+    }
     if (op.skip || m_info->merged)
       continue;
 

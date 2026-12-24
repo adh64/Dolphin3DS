@@ -58,10 +58,16 @@ u32 CountFrames()
 // It comes before what the knowledge saves.
 struct FileHeader
 {
-  u16 is_on;
-  u16 distance_s;  // 0 in older files
+  u8 is_on;
+  u8 is_careful;   // 0 in older files
+  u16 distance_s;  // the same
   float ratio;
 };
+
+constexpr u32 MAX_LOGGED_DOUBTS = 50;
+// If a frame takes longer than a second divided by this, in emulated time, the game does something
+// else, such as loading.
+constexpr u64 LONG_FRAME = 8;
 
 // As long as the game has to wait for the time to pass, there's enough of it to draw.
 bool HasTimeToSpare(u64 time, u64 spare_time)
@@ -75,6 +81,7 @@ std::string Skipper::s_file;
 std::atomic<bool> Skipper::s_is_toggled{false};
 std::atomic<State> Skipper::s_state{State::Off};
 std::atomic<float> Skipper::s_percent{0};
+std::atomic<bool> Skipper::s_is_frozen{false};
 
 void OnFrameEndHook(const Core::CPUThreadGuard& guard)
 {
@@ -87,14 +94,32 @@ Skipper::Skipper(Core::System& system) : m_system(system), m_knowledge(system.Ge
   s_is_toggled = false;
   s_state = State::Off;
   s_percent = 0;
+  s_is_frozen = false;
+}
+
+Skipper::~Skipper()
+{
+  if (!s_is_frozen.load(std::memory_order_relaxed) || !m_is_on || m_knowledge.IsEmpty())
+    return;
+  // It may be because of something that this has got wrong. Then the game would never get any
+  // further.
+  m_is_on = StopSkippingPreparations();
+  WriteLog(fmt::format("Boost: {} the next time, because the game was frozen",
+                       m_is_on ? "only for drawing code" : "off"));
+  Save();
 }
 
 // --- Updates ---
 
+bool Skipper::WantsToChange() const
+{
+  return m_has_failed || m_has_unknown_calls || !m_doubted_functions.empty() ||
+         !m_reason_to_learn.empty() || s_is_toggled.load(std::memory_order_relaxed);
+}
+
 bool Skipper::NeedsUpdate() const
 {
-  return m_has_doubts || m_has_failed || s_is_toggled.load(std::memory_order_relaxed) ||
-         m_system.GetCoreTiming().GetTicks() >= m_next_check;
+  return (WantsToChange() && IsQuiet()) || m_system.GetCoreTiming().GetTicks() >= m_next_check;
 }
 
 bool Skipper::Update()
@@ -102,13 +127,17 @@ bool Skipper::Update()
   bool has_changed = m_next_check == 0 && Load();
   m_next_check =
       m_system.GetCoreTiming().GetTicks() + m_system.GetSystemTimers().GetTicksPerSecond() / 4;
+  if (m_is_on && m_reason_to_learn.empty())
+  {
+    MeasureFrames();
+    m_reason_to_learn = FindReasonToLearn();
+  }
+  if (!IsQuiet())
+    return false;
 
   if (std::exchange(m_has_failed, false))
   {
-    // It may be because of something that this has got wrong.
-    WriteLog("Boost: off, because the game uses addresses that don't exist");
-    m_knowledge.Clear();
-    TurnOff(State::Failed);
+    Fail();
     return true;
   }
   if (s_is_toggled.exchange(false, std::memory_order_relaxed))
@@ -120,6 +149,7 @@ bool Skipper::Update()
     else
     {
       m_is_on = true;
+      m_is_careful = false;
       m_distance_ms = MIN_DISTANCE_MS;
       Learn("it was switched on");
     }
@@ -128,19 +158,15 @@ bool Skipper::Update()
   if (!m_is_on)
     return false;
 
-  has_changed |= std::exchange(m_has_doubts, false);
-  MeasureFrames();
-  if (const std::string reason = FindReasonToLearn(); !reason.empty())
+  has_changed |= ApplyDoubts();
+  if (!m_reason_to_learn.empty())
   {
-    Learn(reason);
-    has_changed = true;
+    Learn(std::exchange(m_reason_to_learn, {}));
+    return true;
   }
-  else
-  {
-    UpdateHook();
-    if (has_changed)
-      InvalidateCalls();
-  }
+  UpdateHook();
+  if (has_changed)
+    InvalidateChecks();
   return has_changed;
 }
 
@@ -158,41 +184,124 @@ void Skipper::UpdateHook()
   if (function != 0)
     HLE::Patch(m_system, function, FRAME_END_HOOK);
   m_num_bad_accesses = m_system.GetMMU().GetNumBadAccesses();
-  m_num_skipped = 0;
 }
 
-void Skipper::InvalidateCalls()
+void Skipper::InvalidateChecks()
 {
-  std::vector<u32> calls;
-  if (m_is_on)
-    calls = m_knowledge.GetSkippableCalls();
-  std::vector<u32> changed;
-  std::ranges::set_symmetric_difference(calls, m_skippable_calls, std::back_inserter(changed));
-  for (const u32 return_address : changed)
-    m_system.GetJitInterface().InvalidateICacheLine(return_address - 4);
-  m_skippable_calls = std::move(calls);
+  const auto update = [this](std::vector<Check>* checks, std::vector<Check> new_checks,
+                             u32 offset) {
+    std::ranges::sort(new_checks);
+    std::vector<Check> changed;
+    std::ranges::set_symmetric_difference(new_checks, *checks, std::back_inserter(changed));
+    for (const Check& check : changed)
+      m_system.GetJitInterface().InvalidateICacheLine(check.address - offset);
+    *checks = std::move(new_checks);
+  };
+  // (The call is the instruction before its return address.)
+  update(&m_call_checks, m_is_on ? m_knowledge.GetCallChecks() : std::vector<Check>(), sizeof(u32));
+  update(&m_function_checks, m_is_on ? m_knowledge.GetFunctionChecks() : std::vector<Check>(), 0);
+  m_plans_ahead = m_is_on && m_knowledge.HasCallsForNextPicture();
 }
 
 void Skipper::TurnOff(State state)
 {
   m_is_on = false;
-  m_has_doubts = false;
+  m_doubted_functions.clear();
+  m_has_unknown_calls = false;
+  m_reason_to_learn.clear();
   s_state = state;
   UpdateHook();
-  InvalidateCalls();
+  InvalidateChecks();
   Save();
+}
+
+// --- Doubts ---
+
+// The game uses addresses that don't exist. It may be because of something that this has got wrong.
+void Skipper::Fail()
+{
+  const bool goes_on = StopSkippingPreparations();
+  m_knowledge.Clear();
+  if (!goes_on)
+  {
+    WriteLog("Boost: off, because the game uses addresses that don't exist");
+    TurnOff(State::Failed);
+    return;
+  }
+  WriteLog("Boost: only for drawing code from now on, because the game uses addresses that don't "
+           "exist");
+  Learn("what it knew was wrong");
+}
+
+// These are the more likely cause when something goes wrong.
+bool Skipper::StopSkippingPreparations()
+{
+  if (m_is_careful || !m_knowledge.HasPreparations())
+    return false;
+  m_is_careful = true;
+  m_knowledge.DoubtPreparations();
+  return true;
+}
+
+bool Skipper::DoubtFunction(u32 return_address, u32 address, u32 called_function)
+{
+  const std::optional<u32> function = m_knowledge.FindSkippableFunction(return_address, address);
+  if (!function)
+    return false;
+  if (std::ranges::contains(m_doubted_functions, *function))
+    return true;
+  m_doubted_functions.push_back(*function);
+  if (m_num_doubts++ < MAX_LOGGED_DOUBTS)
+  {
+    WriteLog(fmt::format("Boost: {:08x} has to run again, because it has called {:08x}", *function,
+                         called_function));
+  }
+  return true;
+}
+
+void Skipper::OnUnknownCall(u32 function)
+{
+  if (std::exchange(m_has_unknown_calls, true) || m_num_doubts++ >= MAX_LOGGED_DOUBTS)
+    return;
+  WriteLog(fmt::format("Boost: only for drawing code now, because {:08x} was called from somewhere "
+                       "else",
+                       function));
+}
+
+bool Skipper::ApplyDoubts()
+{
+  const bool has_unknown_calls = std::exchange(m_has_unknown_calls, false);
+  if (has_unknown_calls)
+    m_knowledge.DoubtPreparations();
+  const std::vector<u32> functions = std::exchange(m_doubted_functions, {});
+  for (const u32 function : functions)
+    m_knowledge.DoubtFunction(function);
+  return has_unknown_calls || !functions.empty();
+}
+
+std::optional<CallKind> Skipper::GetFunctionCheck(u32 function) const
+{
+  if (!HasFunctionCheck(function, sizeof(u32)))
+    return {};
+  return m_knowledge.GetFunctionCheck(function);
+}
+
+bool Skipper::HasFunctionCheck(u32 address, u32 size) const
+{
+  const auto check = std::ranges::lower_bound(m_function_checks, address, {}, &Check::address);
+  return check != m_function_checks.end() && check->address - address < size;
 }
 
 // --- Learning ---
 
 void Skipper::MeasureFrames()
 {
-  constexpr u32 MIN_SHOWN_FRAMES = 8;
-  constexpr u32 MIN_HIDDEN_FRAMES = 16;
-  if (m_shown_frames.frames < MIN_SHOWN_FRAMES || m_hidden_frames.frames < MIN_HIDDEN_FRAMES)
+  constexpr u32 MIN_FULL_FRAMES = 4;
+  constexpr u32 MIN_REDUCED_FRAMES = 16;
+  if (m_full_frames.frames < MIN_FULL_FRAMES || m_reduced_frames.frames < MIN_REDUCED_FRAMES)
     return;
-  m_ratio = m_hidden_frames.GetAverage() / std::max(m_shown_frames.GetAverage(), 1.0f);
-  m_shown_frames = m_hidden_frames = {};
+  m_ratio = m_reduced_frames.GetAverage() / std::max(m_full_frames.GetAverage(), 1.0f);
+  m_full_frames = m_reduced_frames = {};
   s_percent = std::max(1 - m_ratio, 0.0f) * 100;
   if (std::exchange(m_has_measured, true) || m_num_learned == 0)
     return;
@@ -209,8 +318,9 @@ void Skipper::MeasureFrames()
     m_distance_ms = MIN_DISTANCE_MS;
   Save();
   WriteLog(
-      fmt::format("Boost: hidden frames take {:.0f}% of the time of others now, {:.0f}% before",
-                  m_ratio * 100, m_ratio_before * 100));
+      fmt::format("Boost: frames with less to do take {:.0f}% of the time of others now, {:.0f}% "
+                  "before{}",
+                  m_ratio * 100, m_ratio_before * 100, m_plans_ahead ? "; planned ahead" : ""));
 }
 
 std::string Skipper::FindReasonToLearn() const
@@ -241,8 +351,8 @@ std::string Skipper::FindReasonToLearn() const
       (time_ms >= m_distance_ms && m_ratio > m_ratio_after + WORSE) ||
       (time_ms >= 4 * m_distance_ms && m_new_blocks >= NEW_BLOCKS))
   {
-    return fmt::format("hidden frames take {:.0f}% of the time of others, and there are {} new "
-                       "blocks",
+    return fmt::format("frames with less to do take {:.0f}% of the time of others, and there are "
+                       "{} new blocks",
                        m_ratio * 100, m_new_blocks);
   }
   return {};
@@ -268,27 +378,45 @@ void Skipper::Learn(const std::string& reason)
   const u64 recorded = Common::Timer::NowMs();
   if (error)
   {
-    WriteLog(fmt::format("Boost: {} ({} ms{})", error, recorded - start,
-                         recorder ? ", " + recorder->GetRecord().DescribeSize() : ""));
+    const std::string details = recorder ?
+                                    fmt::format(", at {:08x}, {}", recorder->GetRecord().GetPC(),
+                                                recorder->GetRecord().DescribeSize()) :
+                                    "";
+    WriteLog(fmt::format("Boost: {} ({} ms{})", error, recorded - start, details));
   }
   else
   {
     const CallRecord& record = recorder->GetRecord();
-    const DrawFunctions functions(record.GetPaths(), record.GetUses(),
-                                  [this](u32 address) { return m_knowledge.HasDrawn(address); });
-    m_knowledge.Add(record, functions, recorder->GetFrameEndFunction());
-    s_percent = functions.GetPercent();
-    WriteLog(fmt::format("Drawing code: {:.1f}% can be skipped. {} ms for {} frames ({}), {} ms to "
-                         "find it; {} functions and {} calls are known",
-                         functions.GetPercent(), recorded - start, recorder->GetNumFrames(),
-                         record.DescribeSize(), Common::Timer::NowMs() - recorded,
-                         m_knowledge.GetNumFunctions(), m_knowledge.GetNumCalls()));
-    LogResult(record, functions);
+    const CallRecord::Recording recording = recorder->GetRecording();
+    const auto has_drawn = [this](u32 return_address, u32 function) {
+      return m_knowledge.HasDrawn(return_address, function);
+    };
+    // Preparations are only worth the risk if there's enough of them, and if everything is known.
+    constexpr float MIN_PREPARING = 1;
+    const bool may_skip_preparations =
+        !m_is_careful && !recording.is_incomplete && recording.num_frames == CallRecord::MAX_FRAMES;
+    std::optional<DrawFunctions> functions(std::in_place, recording, may_skip_preparations,
+                                           has_drawn);
+    if (may_skip_preparations && functions->GetPercentages().GetPreparing() < MIN_PREPARING)
+      functions.emplace(recording, false, has_drawn);
+    m_knowledge.Add(recording, *functions, recorder->GetFrameEndFunction());
+
+    const DrawFunctions::Percentages percentages = functions->GetPercentages();
+    s_percent = percentages.GetTotal();
+    WriteLog(fmt::format("Drawing code: {:.1f}% can be skipped, and {:.1f}% that prepare something "
+                         "(this picture {:.1f}%, next one {:.1f}%, both {:.1f}%). {} ms for {} "
+                         "frames ({}), {} ms to find it; {} functions and {} calls are known",
+                         percentages.drawing, percentages.GetPreparing(), percentages.preparing[1],
+                         percentages.preparing[2], percentages.preparing[3], recorded - start,
+                         recording.num_frames, record.DescribeSize(),
+                         Common::Timer::NowMs() - recorded, m_knowledge.GetNumFunctions(),
+                         m_knowledge.GetNumCalls()));
+    LogResult(recording, *functions);
   }
   recorder.reset();
 
   UpdateHook();
-  InvalidateCalls();
+  InvalidateChecks();
   // Less than this isn't worth much.
   constexpr float MIN_PERCENT = 5;
   s_state = m_knowledge.IsEmpty() || s_percent < MIN_PERCENT ? State::NothingFound : State::On;
@@ -310,10 +438,10 @@ void Skipper::StartToMeasure()
   m_last_frame_end = 0;
   m_new_blocks = 0;
   m_has_measured = false;
-  m_shown_frames = m_hidden_frames = {};
+  m_full_frames = m_reduced_frames = {};
 }
 
-void Skipper::LogResult(const CallRecord& record, const DrawFunctions& functions)
+void Skipper::LogResult(const CallRecord::Recording& recording, const DrawFunctions& functions)
 {
   // They are long.
   constexpr u32 MAX_RECORDS = 4;
@@ -332,88 +460,114 @@ void Skipper::LogResult(const CallRecord& record, const DrawFunctions& functions
     WriteLog(fmt::format("Drawing code, functions:{}", rest.substr(0, size)));
     rest.remove_prefix(size);
   }
-  LogRecord(record);
-}
-
-bool Skipper::DoubtFunction(u32 return_address, u32 address, u32 called_function)
-{
-  const std::optional<u32> function = m_knowledge.DoubtFunction(return_address, address);
-  if (!function)
-    return false;
-  m_has_doubts = true;
-  constexpr u32 MAX_LOGGED = 50;
-  if (m_num_doubts++ < MAX_LOGGED)
-  {
-    WriteLog(fmt::format("Boost: {:08x} has to run again, because it has called {:08x}", *function,
-                         called_function));
-  }
-  return true;
+  LogRecording(recording);
 }
 
 // --- Frames ---
 
-bool Skipper::ShouldSkip(u64 now, u64 frame_time, u64 spare_time) const
+void Skipper::CountFrameTicks()
 {
-  if (HasTimeToSpare(frame_time, spare_time) ||
-      m_num_skipped >= FrameSkip::s_max_skip.load(std::memory_order_relaxed))
+  const auto& core_timing = m_system.GetCoreTiming();
+  const u64 now = core_timing.GetTicks();
+  const u64 ticks = now - std::exchange(m_last_frame_end, now);
+  const u64 idle_ticks = core_timing.GetIdleTicks();
+  const u64 busy_ticks = ticks - idle_ticks + std::exchange(m_last_idle_ticks, idle_ticks);
+  // The game may have done something else in the meantime.
+  if (ticks >= m_system.GetSystemTimers().GetTicksPerSecond() / LONG_FRAME)
+    return;
+  FrameTimes& frames = IsQuiet() ? m_full_frames : m_reduced_frames;
+  frames.ticks += busy_ticks;
+  ++frames.frames;
+}
+
+bool Skipper::ShouldHide(const FrameTime& time, u32 num_hidden, u32 distance) const
+{
+  if (WantsToChange() || HasTimeToSpare(time.frame_us, time.spare_us) ||
+      num_hidden >= static_cast<u32>(FrameSkip::s_max_skip.load(std::memory_order_relaxed)))
   {
     return false;
   }
-  // If it skips the next frame, there won't be another picture before the end of the one after
-  // that.
-  return m_num_skipped == 0 || now - m_last_drawn_us + 2 * frame_time <=
-                                   FrameSkip::s_max_picture_time_us.load(std::memory_order_relaxed);
+  if (num_hidden == 0)
+  {
+    // If this comes one frame earlier, there's always something that the game can skip. So there
+    // has to be a frame without that every now and then, to know what it takes.
+    constexpr u32 FULL_FRAME_DISTANCE = 16;
+    return distance == 0 || m_num_shown % FULL_FRAME_DISTANCE != 0;
+  }
+  // There won't be another picture before the end of the frame after this one.
+  return time.now_us - m_last_drawn_us + (distance + 2) * time.frame_us <=
+         FrameSkip::s_max_picture_time_us.load(std::memory_order_relaxed);
 }
 
-bool Skipper::OnFrameEnd()
+void Skipper::OnFrameEnd()
 {
   // While the game fills a display list, the end of the frame isn't what it looks like. And if the
   // game has loaded something else, this isn't one.
   if (!m_system.GetCommandProcessor().IsLinkedToGatherPipe() ||
       m_knowledge.GetFrameEndFunction() != m_frame_end_function)
   {
-    return false;
+    return;
   }
+  // Something may be missing. A game that has worked before doesn't do this.
   if (m_system.GetMMU().GetNumBadAccesses() != m_num_bad_accesses)
-  {
-    // Something is missing now. A game that has worked before doesn't do this.
     m_has_failed = true;
-    return false;
-  }
 
-  const auto& core_timing = m_system.GetCoreTiming();
-  const u64 idle_ticks = core_timing.GetIdleTicks();
-  const u64 busy_ticks = core_timing.GetTicks() - m_last_frame_end - idle_ticks + m_last_idle_ticks;
-  if (IsFrameRecent())
-  {
-    FrameTimes& frames = m_num_skipped == 0 ? m_shown_frames : m_hidden_frames;
-    frames.ticks += busy_ticks;
-    ++frames.frames;
-  }
-  m_last_frame_end = core_timing.GetTicks();
-  m_last_idle_ticks = idle_ticks;
+  CountFrameTicks();
   m_last_frame_count = CountFrames();
-
   const u64 now = Common::Timer::NowUs();
   const u64 spare = FrameSkip::s_cpu_spare_us.load(std::memory_order_relaxed);
-  const u64 frame_time = now - std::exchange(m_last_time_us, now);
-  const u64 spare_time = spare - std::exchange(m_last_spare_us, spare);
-  if (m_num_skipped == 0)
+  const FrameTime time{.now_us = now,
+                       .frame_us = now - std::exchange(m_last_time_us, now),
+                       .spare_us = spare - std::exchange(m_last_spare_us, spare)};
+  if (m_is_hidden)
+  {
+    ++m_num_hidden;
+  }
+  else
+  {
+    m_num_hidden = 0;
+    ++m_num_shown;
     m_last_drawn_us = now;
-  const bool skips = !m_has_doubts && ShouldSkip(now, frame_time, spare_time);
-  m_num_skipped = skips ? m_num_skipped + 1 : 0;
+  }
+
+  if (m_plans_ahead)
+  {
+    m_is_hidden = m_is_next_hidden;
+    m_is_next_hidden = ShouldHide(time, m_is_hidden ? m_num_hidden + 1 : 0, 1);
+  }
+  else
+  {
+    m_is_hidden = ShouldHide(time, m_num_hidden, 0);
+  }
 
   auto& gpfifo = m_system.GetGPFifo();
-  const auto next_frame = skips ? FrameSkip::NextFrame::Skip : FrameSkip::NextFrame::Draw;
+  const auto next_frame = m_is_hidden ? FrameSkip::NextFrame::Skip : FrameSkip::NextFrame::Draw;
   gpfifo.Write8(static_cast<u8>(OpcodeDecoder::Opcode::GX_LOAD_BP_REG));
   gpfifo.Write32(BPMEM_NEXT_FRAME << 24 | static_cast<u32>(next_frame));
-  return skips;
 }
 
-bool Skipper::IsFrameRecent() const
+u32 Skipper::GetSkippedKinds()
 {
-  const u64 max_age = m_system.GetSystemTimers().GetTicksPerSecond() / 8;
-  return m_system.GetCoreTiming().GetTicks() - m_last_frame_end < max_age;
+  // The game ends its frames somewhere else now, so it doesn't use what was prepared before. (The
+  // video thread may still have been a few frames behind. And as long as there are no pictures, the
+  // game may only be loading something, before it goes on with this one.)
+  constexpr u32 MAX_FRAMES_BEHIND = 8;
+  if (CountFrames() - m_last_frame_count > MAX_FRAMES_BEHIND)
+    m_is_hidden = m_is_next_hidden = false;
+
+  const auto get_mask = [](CallKind kind) { return 1U << static_cast<u32>(kind); };
+  u32 kinds = 0;
+  if (m_is_hidden)
+    kinds |= get_mask(CallKind::ThisPicture);
+  if (m_is_next_hidden)
+    kinds |= get_mask(CallKind::NextPicture);
+  if (m_is_hidden && m_is_next_hidden)
+    kinds |= get_mask(CallKind::BothPictures);
+  // What draws on its own can run at any time. For everything else, something would be missing.
+  const u32 prepared_kinds = kinds << static_cast<u32>(CallKind::PreparedThisPicture);
+  const u64 ticks = m_system.GetCoreTiming().GetTicks() - m_last_frame_end;
+  const bool is_long = ticks >= m_system.GetSystemTimers().GetTicksPerSecond() / LONG_FRAME;
+  return is_long ? prepared_kinds : kinds | prepared_kinds;
 }
 
 // --- The file ---
@@ -430,6 +584,7 @@ bool Skipper::Load()
   if (!file.ReadBytes(data.data(), data.size()))
     return false;
   m_is_on = header.is_on != 0;
+  m_is_careful = header.is_careful != 0;
   // If the file comes from an older version, it learns everything again.
   if (m_knowledge.Load(data))
   {
@@ -450,8 +605,10 @@ void Skipper::Save() const
   File::CreateFullPath(s_file);
   File::IOFile file(s_file, "wb");
   const u64 distance_s = std::min<u64>(m_distance_ms / 1000, std::numeric_limits<u16>::max());
-  const FileHeader header{
-      .is_on = m_is_on, .distance_s = static_cast<u16>(distance_s), .ratio = m_ratio_after};
+  const FileHeader header{.is_on = m_is_on,
+                          .is_careful = m_is_careful,
+                          .distance_s = static_cast<u16>(distance_s),
+                          .ratio = m_ratio_after};
   const std::vector<u8> data = m_knowledge.Save();
   if (!file || !file.WriteArray(&header, 1) || !file.WriteBytes(data.data(), data.size()))
     WriteLog(fmt::format("Boost: can't write {}", s_file));

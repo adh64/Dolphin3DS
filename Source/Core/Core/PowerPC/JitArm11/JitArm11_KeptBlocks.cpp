@@ -116,7 +116,8 @@ bool JitArm11::CanBeKept(const JitBlock& block) const
 {
   return !m_is_compatible && !IsDebuggingEnabled() && !IsBranchWatchEnabled() && !jo.memcheck &&
          IsSupervisorMode() && m_ppc_state.spr[SPR_SDR] == 0 &&
-         block.effectiveAddress == (block.physicalAddress | CACHED_MEMORY) && !HasHook(block);
+         block.effectiveAddress == (block.physicalAddress | CACHED_MEMORY) && !HasHook(block) &&
+         !HasFunctionCheck(block);
 }
 
 bool JitArm11::KeepBlock(JitBlock* block)
@@ -245,18 +246,21 @@ bool JitArm11::MayHaveKeptBlock(u32 address, bool is_first_run) const
 
 bool JitArm11::CanRevive(const JitBlock& block) const
 {
-  if (block.assumptions != m_assumptions || HasHook(block) ||
+  if (block.assumptions != m_assumptions || HasHook(block) || HasFunctionCheck(block) ||
       GetCodeChecksum(block) != block.code_checksum)
   {
     return false;
   }
   return !m_skipper.IsOn() || std::ranges::all_of(block.calls, [this](u32 call) {
-    const u32 address = call & ~CHECKED_DRAW_CALL;
+    const u32 address = call & ~CALL_CHECKS;
     const UGeckoInstruction inst = analyzer.ReadInstruction(address).hex;
     const u32 function = SignExt26(inst.LI << 2) + (inst.AA ? 0 : address);
-    const bool has_check = (call & CHECKED_DRAW_CALL) != 0;
-    return has_check == (inst.OPCD == 18 && m_skipper.GetCallKind(address + 4, function) ==
-                                                DrawCode::CallKind::Skippable);
+    const DrawCode::CallKind kind =
+        inst.OPCD == 18 ? m_skipper.GetCallKind(address + 4, function) : DrawCode::CallKind::Other;
+    // (There's no room for more about the kind.)
+    const u32 check = call & CALL_CHECKS;
+    return kind == DrawCode::CallKind::ThisPicture ? check == CHECKED_DRAW_CALL :
+                                                     !DrawCode::CanBeSkipped(kind) && check == 0;
   });
 }
 

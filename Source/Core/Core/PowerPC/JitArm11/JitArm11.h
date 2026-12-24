@@ -1233,7 +1233,9 @@ private:
   void WriteCheckBreakpoint(u32 address);
   void WriteHLECall(u32 address, u32 hook_index);
   bool HandleFunctionHooking(u32 address);
+  bool DependOnFunction(u32 function);
   void EmitDrawCallCheck(u32 function, u32 return_address, u32 cycles);
+  void EmitFunctionCheck(u32 function, u32 cycles);
   void FallBackToInterpreter(const PPCAnalyst::CodeOp& op, bool check_exceptions);
   void EmitInterpreterCall(UGeckoInstruction inst, const GekkoOPInfo* info);
   void StorePC(u32 pc, u32 npc);
@@ -1583,9 +1585,11 @@ private:
     const u8* entries_code = nullptr;
   };
   std::vector<FollowedCall> m_followed_calls;
-  // The addresses of all the calls in the block, plus CHECKED_DRAW_CALL if there's a check in front
-  // of it (see EmitDrawCallCheck).
-  static constexpr u32 CHECKED_DRAW_CALL = 1;
+  // The addresses of all the calls in the block, plus one of these if there's a check in front of
+  // it (see EmitDrawCallCheck).
+  static constexpr u32 CHECKED_DRAW_CALL = 1;   // for CallKind::ThisPicture
+  static constexpr u32 OTHER_CHECKED_CALL = 2;  // for others
+  static constexpr u32 CALL_CHECKS = CHECKED_DRAW_CALL | OTHER_CHECKED_CALL;
   std::vector<u32> m_calls;
   s16 m_call_at_end = NO_CALL;
   u32 m_op_index = 0;
@@ -1796,23 +1800,31 @@ private:
   // Calls through pointers, by hashes of the function's address and the return address.
   struct PointerCall
   {
-    PowerPC::BigEndian<u32> function_and_kind;  // DrawCode::CallKind
-    PowerPC::BigEndian<u32> tag;                // of the return address
+    PowerPC::BigEndian<u32> function;
+    PowerPC::BigEndian<u32> tag;   // of the return address
+    PowerPC::BigEndian<u32> kind;  // the bit for its DrawCode::CallKind
+    u32 unused;
   };
-  static constexpr u32 POINTER_CALL_BITS = 11;
+  static constexpr u32 POINTER_CALL_BITS = 10;
   static constexpr u32 POINTER_CALL_TAG_SHIFT = 5;
 
+  static constexpr u32 GetMask(DrawCode::CallKind kind) { return 1U << static_cast<u32>(kind); }
+
   void GenerateCallDispatcher();
+  // Whether something in it depends on a check at the start of a function.
+  bool HasFunctionCheck(const JitBlock& block) const;
   PointerCall& GetPointerCall(u32 function, u32 tag);
   void ForgetPointerCalls();
   void OnCodeChange(u32 address, u32 length);
   void CheckInterpretedDrawCall(u32 address);
+  bool SkipFunction();
   bool CheckCall(DrawCode::CallKind kind, u32 return_address, u32 function, bool through_pointer);
   bool IsInInterruptHandler() const;
   void DoubtCallers(u32 return_address, u32 function);
   // A word in emulated RAM, or 0 if the address is somewhere else.
   u32 ReadRam(u32 address) const;
   void UpdateSkipper();
+  void UpdateSkippedKinds();
 
   DrawCode::Skipper m_skipper;
   std::array<PointerCall, 1U << POINTER_CALL_BITS> m_pointer_calls;

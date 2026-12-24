@@ -1319,7 +1319,8 @@ void JitArm11::AnalyzeBlock(u32 next_pc)
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
     OpInfo& info = m_op_info[i];
     info = OpInfo{};
-    info.hooked = HLE::GetHookByAddress(op.address) != 0;
+    info.hooked = HLE::GetHookByAddress(op.address) != 0 ||
+                  m_skipper.HasFunctionCheck(op.address, sizeof(UGeckoInstruction));
     if (op.skip)
     {
       // A return that's followed doesn't read LR, but it will if the block is left before it.

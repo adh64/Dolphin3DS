@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,13 +39,19 @@ void AddDifference(std::vector<u8>* data, u32 value, u32 other)
 }  // namespace
 
 // Tools/Dolphin3DS/draw-code.py reads this.
-void LogRecord(const CallRecord& record)
+void LogRecording(const CallRecord::Recording& recording)
 {
-  const std::vector<CallRecord::Path>& paths = record.GetPaths();
-  const std::vector<CallRecord::Use>& uses = record.GetUses();
-  const std::vector<CallRecord::CallSite>& call_sites = record.GetCallSites();
+  const std::span<const CallRecord::Path> paths = recording.paths;
+  const std::span<const CallRecord::Use> uses = recording.uses;
+  const std::span<const CallRecord::CallSite> call_sites = recording.call_sites;
   std::vector<u8> data;
-  data.reserve(paths.size() * 12 + uses.size() * 14 + call_sites.size() * 5);
+  data.reserve(paths.size() * 14 + uses.size() * 14 + call_sites.size() * 5);
+  // (The first version had no number, but it always had paths.)
+  constexpr u32 VERSION = 2;
+  AddNumber(&data, 0);
+  AddNumber(&data, VERSION);
+  AddNumber(&data, recording.num_frames);
+  AddNumber(&data, recording.is_incomplete);
   AddNumber(&data, static_cast<u32>(paths.size()));
   AddNumber(&data, static_cast<u32>(uses.size()));
   CallRecord::Path last_path;
@@ -56,6 +63,8 @@ void LogRecord(const CallRecord& record)
     AddNumber(&data, path.calls);
     AddNumber(&data, path.thread);
     AddNumber(&data, path.flags);
+    AddNumber(&data, path.frames);
+    AddNumber(&data, path.drawn_frames);
     AddNumber(&data, static_cast<u32>(path.side_effect));
     if (path.side_effect != CallRecord::SideEffect::None)
       AddDifference(&data, path.side_effect_pc / 4, path.function / 4);
@@ -67,7 +76,7 @@ void LogRecord(const CallRecord& record)
     AddDifference(&data, use.from, last_use.from);
     AddDifference(&data, use.to, last_use.to);
     AddDifference(&data, use.also, last_use.also);
-    AddNumber(&data, static_cast<u32>(use.kind));
+    AddNumber(&data, static_cast<u32>(use.kind) << 1 | (use.is_address ? 1 : 0));
     AddDifference(&data, use.word, last_use.word);
     AddDifference(&data, use.reader_pc / 4, paths[use.to].function / 4);
     last_use = use;

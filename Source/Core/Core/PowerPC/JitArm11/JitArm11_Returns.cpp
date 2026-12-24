@@ -335,7 +335,7 @@ void JitArm11::CheckCalls()
 bool JitArm11::CheckCallsOf(const JitBlock& block)
 {
   return !m_follows_convention || std::ranges::all_of(block.calls, [this](u32 call) {
-    const u32 address = call & ~CHECKED_DRAW_CALL;
+    const u32 address = call & ~CALL_CHECKS;
     return CheckCall(analyzer.ReadInstruction(address).hex, address);
   });
 }

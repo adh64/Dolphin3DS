@@ -1,18 +1,23 @@
 // Copyright 2026 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Leaves out calls of functions that only draw, while the game makes a frame that nobody will see.
+// Skips calls of functions that only draw, while the game makes a frame that nobody will see.
 // DrawCode::Skipper knows which ones.
 //
 // `bl` instructions that call such a function are compiled with a check in front of them. All calls
 // through pointers go through the same few instructions, which look for the call in a table of the
 // last ones.
 //
-// While a frame is shown, all of them run. Then this has a look at what is called through pointers:
-// if a function that is left out in other frames calls something unknown, it can't be left out any
-// more.
+// The calls that aren't skipped, such as those in frames that are shown, may have something new in
+// them. So this has a look at what they call through pointers: if it's unknown, they can't be
+// skipped any more.
+//
+// Some functions go through lists that other calls have prepared. They have a check of their own at
+// their start, for calls that nobody knows about. If the list is missing, they return right away.
 
 #include <algorithm>
+#include <cstddef>
+#include <optional>
 
 #include "Common/CTR/CpuProfile.h"
 #include "Common/CommonTypes.h"
@@ -33,13 +38,14 @@ namespace
 {
 constexpr u32 STACK_POINTER = 1;
 // What addresses of instructions don't use.
-constexpr u32 KIND_BITS = 3;
 constexpr u32 TAG_BITS = 3;
 // No return address has this one.
 constexpr u32 NO_TAG = 0xFFFFFFFF;
 constexpr u32 CODE_LINE_SIZE = 32;
 // Of a called function. DrawCode::GameKnowledge looks at these.
 constexpr u32 WATCHED_LINES = 2;
+// Programs run at these addresses in MEM1 and MEM2.
+constexpr u32 CACHED_MEMORY = 0x80000000;
 
 u32 CheckPointerCallHelper(JitArm11* jit, u32 function, u32 tag)
 {
@@ -49,31 +55,59 @@ u32 CheckPointerCallHelper(JitArm11* jit, u32 function, u32 tag)
 
 // --- Generated code ---
 
+// If other code comes to the place of this function, the block isn't right any more. Returns false
+// if it isn't clear where that is.
+bool JitArm11::DependOnFunction(u32 function)
+{
+  const auto line = m_mmu.JitCache_TranslateAddress(function & ~(CODE_LINE_SIZE - 1));
+  if (!line.valid)
+    return false;
+  code_block.m_physical_addresses.insert(line.address,
+                                         line.address + WATCHED_LINES * CODE_LINE_SIZE);
+  return true;
+}
+
 // Comes before a call at the current instruction. Keeps nothing in r0-r3.
 void JitArm11::EmitDrawCallCheck(u32 function, u32 return_address, u32 cycles)
 {
-  if (m_skipper.GetCallKind(return_address, function) != CallKind::Skippable)
+  const CallKind kind = m_skipper.GetCallKind(return_address, function);
+  if (!DrawCode::CanBeSkipped(kind) || !DependOnFunction(function))
     return;
-  // The answer is only right for this function.
-  const auto line = m_mmu.JitCache_TranslateAddress(function & ~(CODE_LINE_SIZE - 1));
-  if (!line.valid)
-    return;
-  code_block.m_physical_addresses.insert(line.address,
-                                         line.address + WATCHED_LINES * CODE_LINE_SIZE);
-  std::ranges::replace(m_calls, js.compilerPC, js.compilerPC | CHECKED_DRAW_CALL);
+  const u32 check = kind == CallKind::ThisPicture ? CHECKED_DRAW_CALL : OTHER_CHECKED_CALL;
+  std::ranges::replace(m_calls, js.compilerPC, js.compilerPC | check);
 
-  static_assert(JitArm11Context::HIDDEN_FRAME == 0xFFFFFFFF);
+  LDR(R0, PPC_REG, CTX_OFF(skipped_kinds));
+  TST(R0, Operand2::Imm(GetMask(kind)));
+  const SlowBranch skip = BranchToSlow(CC_NE);
   const Reg stack_pointer = ReadStateGuest(m_regs, STACK_POINTER, R1);
   LDR(R0, PPC_REG, CTX_OFF(outer_draw_call));
   CMP(stack_pointer, Op(R0));
   STR(stack_pointer, PPC_REG, CTX_OFF(outer_draw_call), CC_HS);
-  CMN(R0, Operand2::Imm(1));
-  const SlowBranch skip = BranchToSlow(CC_EQ);
   AddFarCode(skip.branch,
              [this, regs = skip.regs, compares = m_compares, return_address, cycles]() mutable {
                EmitPendingCompares(compares, regs);
                SetConstant(&regs, GUEST_LR, return_address);
                EmitExit(regs, return_address, cycles, LIVE_ALL);
+             });
+}
+
+// Comes before the first instruction of a function, wherever the block has got there from. Keeps
+// nothing in r0-r3.
+void JitArm11::EmitFunctionCheck(u32 function, u32 cycles)
+{
+  const std::optional<CallKind> kind = m_skipper.GetFunctionCheck(function);
+  if (!kind || !DependOnFunction(function))
+    return;
+  LDR(R0, PPC_REG, CTX_OFF(skipped_kinds));
+  TST(R0, Operand2::Imm(GetMask(*kind)));
+  const SlowBranch skip = BranchToSlow(CC_NE);
+  AddFarCode(skip.branch,
+             [this, regs = skip.regs, compares = m_compares, function, cycles]() mutable {
+               EmitPendingCompares(compares, regs);
+               MOVI2R(R0, function);
+               STR(R0, PPC_REG, CTX_OFF(unknown_call));
+               BIC(R0, ReadStateGuest(regs, GUEST_LR, R0), Operand2::Imm(3));
+               EmitIndirectExit(regs, cycles);
              });
 }
 
@@ -83,7 +117,6 @@ void JitArm11::GenerateCallDispatcher()
 {
   constexpr Reg ENTRY_REG = R12;
   constexpr Reg KIND_REG = R2;
-  constexpr Reg OUTER_REG = R3;
 
   m_dispatch_call = GetCodePtr();
   LDR(ENTRY_REG, PPC_REG, CTX_OFF(pointer_calls));
@@ -95,41 +128,33 @@ void JitArm11::GenerateCallDispatcher()
 
   // See GetPointerCall().
   SetJumpTarget(look_up);
+  static_assert(sizeof(PointerCall) == 16);
   EOR(R2, R0, Operand2::Reg(R1, ST_LSL, POINTER_CALL_TAG_SHIFT));
   LSL(R2, R2, 30 - POINTER_CALL_BITS);
-  ADD(ENTRY_REG, ENTRY_REG, Operand2::Reg(R2, ST_LSR, 29 - POINTER_CALL_BITS));
+  ADD(ENTRY_REG, ENTRY_REG, Operand2::Reg(R2, ST_LSR, 28 - POINTER_CALL_BITS));
+  static_assert(offsetof(PointerCall, function) == 0 && offsetof(PointerCall, tag) == 4);
   LDRD(R2, ENTRY_REG);
   CMP(R3, Op(R1));
-  const FixupBranch other_place = B(CC_NE);
-  EOR(KIND_REG, KIND_REG, Op(R0));
-  CMP(KIND_REG, Operand2::Imm(static_cast<u32>(CallKind::Harmless)));
-  B(run, CC_EQ);
-  CMP(KIND_REG, Operand2::Imm(static_cast<u32>(CallKind::Other)));
-  const FixupBranch other_function = B(CC_HI);
+  CMP(R2, Op(R0), CC_EQ);
+  const FixupBranch is_new = B(CC_NE);
+  LDR(KIND_REG, ENTRY_REG, offsetof(PointerCall, kind));
+  LDR(R3, PPC_REG, CTX_OFF(skipped_kinds));
+  TST(KIND_REG, Op(R3));
+  const FixupBranch is_skipped = B(CC_NE);
+  LDR(R3, PPC_REG, CTX_OFF(outer_draw_call));
   LDR(R12, PPC_REG, GuestOffset(STACK_POINTER));
-  LDR(OUTER_REG, PPC_REG, CTX_OFF(outer_draw_call));
-  const FixupBranch is_other = B(CC_EQ);
+  CMP(R12, Op(R3));
+  const FixupBranch is_part = B(CC_LO);
+  CMP(KIND_REG, Operand2::Imm(GetMask(CallKind::Harmless)));
+  STR(R12, PPC_REG, CTX_OFF(outer_draw_call), CC_LO);
+  B(run);
 
-  // It can be skipped.
-  static_assert(static_cast<u32>(CallKind::Skippable) < static_cast<u32>(CallKind::Other));
-  CMP(R12, Op(OUTER_REG));
-  STR(R12, PPC_REG, CTX_OFF(outer_draw_call), CC_HS);
-  CMN(OUTER_REG, Operand2::Imm(1));
-  B(run, CC_NE);
-  const u8* const skip = GetCodePtr();
-  CMP(DOWNCOUNT_REG, Operand2::Imm(0));
-  BX(LR, CC_GT);
-  BIC(R0, R1, Operand2::Imm(TAG_BITS));
-  B(m_dispatch_r0);
+  // Something unknown is only of interest in a call that could be skipped.
+  SetJumpTarget(is_part);
+  TST(KIND_REG, Operand2::Imm(GetMask(CallKind::Other)));
+  B(run, CC_EQ);
 
-  // It's only of interest in a call that could be skipped, but isn't.
-  SetJumpTarget(is_other);
-  CMP(R12, Op(OUTER_REG));
-  CMN(OUTER_REG, Operand2::Imm(1), CC_LO);  // (sets the carry for HIDDEN_FRAME, and only then)
-  B(run, CC_HS);
-
-  SetJumpTarget(other_place);
-  SetJumpTarget(other_function);
+  SetJumpTarget(is_new);
   constexpr u32 KEPT_REGS = (1U << 0) | (1U << 1) | (1U << 2) | (1U << LR);
   PUSH(KEPT_REGS);
   MOV(R2, Op(R1));
@@ -141,7 +166,12 @@ void JitArm11::GenerateCallDispatcher()
   CMP(R0, Operand2::Imm(0));
   POP(KEPT_REGS);
   B(run, CC_EQ);
-  B(skip);
+
+  SetJumpTarget(is_skipped);
+  CMP(DOWNCOUNT_REG, Operand2::Imm(0));
+  BX(LR, CC_GT);
+  BIC(R0, R1, Operand2::Imm(TAG_BITS));
+  B(m_dispatch_r0);
 }
 
 // --- What it asks ---
@@ -173,7 +203,7 @@ void JitArm11::OnCodeChange(u32 address, u32 length)
   const auto is_in_code = [&](u32 other) { return other - address < length; };
   for (PointerCall& call : m_pointer_calls)
   {
-    const u32 function = call.function_and_kind & ~KIND_BITS;
+    const u32 function = call.function;
     const u32 instruction = (call.tag & ~TAG_BITS) - sizeof(UGeckoInstruction);
     if (is_in_code(function) || is_in_code(function + CODE_LINE_SIZE) || is_in_code(instruction))
       call.tag = NO_TAG;
@@ -188,37 +218,57 @@ bool JitArm11::CheckPointerCall(u32 function, u32 tag)
   m_block_cache.WatchCode(function, WATCHED_LINES * CODE_LINE_SIZE);
   m_block_cache.WatchCode(return_address - sizeof(UGeckoInstruction), sizeof(UGeckoInstruction));
   PointerCall& call = GetPointerCall(function, tag);
-  call.function_and_kind = function | static_cast<u32>(kind);
+  call.function = function;
   call.tag = tag;
+  call.kind = GetMask(kind);
   return CheckCall(kind, return_address, function, true);
+}
+
+// The program is about to run the instruction at pc. If that's a function that can't run now, this
+// returns from it.
+bool JitArm11::SkipFunction()
+{
+  const u32 function = m_ppc_state.pc;
+  const std::optional<CallKind> kind = m_skipper.GetFunctionCheck(function);
+  if (!kind || (m_context.skipped_kinds & GetMask(*kind)) == 0)
+    return false;
+  m_context.unknown_call = function;
+  m_ppc_state.pc = m_ppc_state.npc = LR(m_ppc_state) & ~3;
+  return true;
 }
 
 // The same for the interpreter, after a branch that was taken.
 void JitArm11::CheckInterpretedDrawCall(u32 address)
 {
+  if (!m_skipper.IsOn())
+    return;
   const u32 return_address = address + sizeof(UGeckoInstruction);
-  if (!m_skipper.IsOn() || LR(m_ppc_state) != return_address)
-    return;
-  const UGeckoInstruction inst = m_mmu.TryReadInstruction(address).hex;
-  const bool through_pointer = inst.OPCD == 19;
-  if (!through_pointer && inst.OPCD != 18)
-    return;
-  const u32 function = m_ppc_state.pc;
-  if (CheckCall(m_skipper.GetCallKind(return_address, function), return_address, function,
-                through_pointer))
+  if (LR(m_ppc_state) == return_address)
   {
-    m_ppc_state.pc = m_ppc_state.npc = return_address;
+    const UGeckoInstruction inst = m_mmu.TryReadInstruction(address).hex;
+    const bool through_pointer = inst.OPCD == 19;
+    const u32 function = m_ppc_state.pc;
+    if ((through_pointer || inst.OPCD == 18) &&
+        CheckCall(m_skipper.GetCallKind(return_address, function), return_address, function,
+                  through_pointer))
+    {
+      m_ppc_state.pc = m_ppc_state.npc = return_address;
+      return;
+    }
   }
+  // (This takes whoever is left for an unknown caller, so it comes last, as in generated code.)
+  if (m_context.skipped_kinds != 0)
+    SkipFunction();
 }
 
 bool JitArm11::CheckCall(CallKind kind, u32 return_address, u32 function, bool through_pointer)
 {
-  if (m_context.outer_draw_call == JitArm11Context::HIDDEN_FRAME)
-    return kind == CallKind::Skippable;
+  if ((m_context.skipped_kinds & GetMask(kind)) != 0)
+    return true;
 
   const u32 stack_pointer = m_ppc_state.gpr[STACK_POINTER];
   const bool is_part = stack_pointer < m_context.outer_draw_call;
-  if (kind == CallKind::Skippable && !is_part)
+  if (DrawCode::CanBeSkipped(kind) && !is_part)
     m_context.outer_draw_call = stack_pointer;
   else if (kind == CallKind::Other && is_part && through_pointer && !IsInInterruptHandler())
     DoubtCallers(return_address, function);
@@ -273,7 +323,6 @@ void JitArm11::DoubtCallers(u32 return_address, u32 function)
 void JitArm11::UpdateSkipper()
 {
   const CpuProfile::Scope learning(CpuProfile::Activity::Compile, LEARNING);
-  // Whatever it does, all functions run until the end of the frame.
   if (!m_skipper.Update())
     return;
   ForgetPointerCalls();
@@ -281,7 +330,26 @@ void JitArm11::UpdateSkipper()
   m_context.outer_draw_call = 0;
 }
 
+void JitArm11::UpdateSkippedKinds()
+{
+  m_context.skipped_kinds = m_skipper.GetSkippedKinds();
+  if (const u32 function = m_context.unknown_call; function != 0)
+  {
+    m_skipper.OnUnknownCall(function);
+    m_context.unknown_call = 0;
+  }
+}
+
 void JitArm11::OnFrameEnd()
 {
-  m_context.outer_draw_call = m_skipper.OnFrameEnd() ? JitArm11Context::HIDDEN_FRAME : 0;
+  m_skipper.OnFrameEnd();
+  m_context.skipped_kinds = m_skipper.GetSkippedKinds();
+  m_context.outer_draw_call = 0;
+}
+
+bool JitArm11::HasFunctionCheck(const JitBlock& block) const
+{
+  return std::ranges::any_of(block.physical_addresses, [this](const auto& range) {
+    return m_skipper.HasFunctionCheck(range.first | CACHED_MEMORY, range.second - range.first);
+  });
 }

@@ -294,6 +294,10 @@ const FrameRecorder::Instruction& FrameRecorder::Decode(u32 address, u32 hex)
                     inst.SUBOP10 == 235 || inst.SUBOP10 == 982;  // mtspr, mtsr, mtsrin, mullw, icbi
     break;
   case 32:  // lwz
+    if (IsPivotCounter(address, inst))
+      m_record->IgnoreWord(Translate(m_ppc_state.gpr[inst.RA] + inst.SIMM_16) / 4);
+    op.moved_register = static_cast<u8>(inst.RD);
+    break;
   case 36:  // stw
     op.moved_register = static_cast<u8>(inst.RD);
     break;
@@ -313,6 +317,39 @@ const FrameRecorder::Instruction& FrameRecorder::Decode(u32 address, u32 hex)
     op.moved_register = NO_REGISTER;
   }
   return op;
+}
+
+// The function that sorts things in the library of Metrowerks' compiler has a counter that goes
+// from -4 to 4. It decides which of the things it begins with, but in the end, they are sorted in
+// any case. This is about the instruction that loads the counter.
+bool FrameRecorder::IsPivotCounter(u32 address, UGeckoInstruction inst) const
+{
+  constexpr u32 SMALL_DATA_POINTER = 13;
+  if (inst.RA != SMALL_DATA_POINTER)
+    return false;
+  // addi next, counter, 1; cmpwi next, 5; li next, -4
+  constexpr u32 MAX_DISTANCE = 20;
+  u32 next = 0;
+  u32 num_found = 0;
+  for (u32 i = 1; i <= MAX_DISTANCE && num_found < 3; ++i)
+  {
+    const UGeckoInstruction other(ReadWord(address + i * sizeof(UGeckoInstruction)));
+    if (num_found == 0 && other.OPCD == 14 && other.RA == inst.RD && other.SIMM_16 == 1)
+    {
+      next = other.RD;
+      ++num_found;
+    }
+    else if (num_found == 1 && other.OPCD == 11 && other.RA == next && other.SIMM_16 == 5)
+    {
+      ++num_found;
+    }
+    else if (num_found == 2 && other.OPCD == 14 && other.RA == 0 && other.RD == next &&
+             other.SIMM_16 == -4)
+    {
+      ++num_found;
+    }
+  }
+  return num_found == 3;
 }
 
 bool FrameRecorder::RunInstruction()
@@ -490,10 +527,23 @@ void FrameRecorder::OnTransfer(u32 dmal_value)
     num_words = 128 * 8;
   const CallRecord::Word memory = GetPhysicalAddress(dmau.MEM_ADDR << 5) / 4;
   const CallRecord::Word cache = GetPhysicalAddress(dmal.LC_ADDR << 5) / 4;
+  // Only whole lines can be copied. If the data ends somewhere in the last one, what comes after it
+  // is left from something else that was in the cache before.
+  constexpr u32 WORDS_PER_LINE = 8;
+  const u32 num_certain_words = dmal.DMA_LD ? num_words : num_words - WORDS_PER_LINE;
   for (u32 i = 0; i < num_words; ++i)
   {
-    m_record->Read((dmal.DMA_LD ? memory : cache) + i);
-    m_record->Write((dmal.DMA_LD ? cache : memory) + i);
+    const CallRecord::Word from = (dmal.DMA_LD ? memory : cache) + i;
+    const CallRecord::Word to = (dmal.DMA_LD ? cache : memory) + i;
+    if (i < num_certain_words)
+    {
+      m_record->Read(from);
+      m_record->Write(to);
+    }
+    else
+    {
+      m_record->CopyDoubtfulWord(from, to);
+    }
   }
   m_loop.has_changed_memory = true;
 }
@@ -639,14 +689,16 @@ void FrameRecorder::OnInterrupt()
   }
   const CallRecord::Stack stack = m_record->GetStack();
   Interrupt& interrupt = m_interrupts[m_num_interrupts];
+  // (The handler starts without address translation.)
+  const u32 stack_pointer = Translate(m_ppc_state.gpr[1]);
   if (m_num_interrupts == m_num_interrupt_threads)
   {
-    interrupt.thread = m_record->AddThread(stack);
+    interrupt.thread = m_record->AddThread(stack, stack_pointer);
     ++m_num_interrupt_threads;
   }
   else
   {
-    m_record->RestartThread(interrupt.thread, stack);
+    m_record->RestartThread(interrupt.thread, stack, stack_pointer);
   }
   ++m_num_interrupts;
   interrupt.interrupted_thread = m_thread;

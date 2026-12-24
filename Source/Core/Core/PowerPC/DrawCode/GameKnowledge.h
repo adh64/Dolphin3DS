@@ -7,14 +7,21 @@
 // Only calls that a recording has seen are skipped: the same function may have been called from
 // somewhere else for its result. Games also load parts of their code while they run, so there can
 // be something else in the same place later. That's why addresses come with a checksum of the code.
+//
+// Some calls prepare something that others use, such as the list of the models to draw. If the
+// first ones are skipped, the others have to be skipped as well, or they might go through a list
+// whose models don't exist any more. No recording sees everything that a game does, so functions
+// that go through such things don't run either while those are missing, whoever calls them.
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/DrawCode/CallRecord.h"
 
 namespace PowerPC
 {
@@ -23,17 +30,37 @@ class MMU;
 
 namespace DrawCode
 {
-class CallRecord;
 class DrawFunctions;
 
 enum class CallKind : u8
 {
-  Skippable,
+  // It can be skipped if nobody will see the picture of the frame that it's made in, the one after
+  // that, or either of them.
+  ThisPicture,
+  NextPicture,
+  BothPictures,
+  // The same for a call that has prepared something, or that uses what others have prepared.
+  PreparedThisPicture,
+  PreparedNextPicture,
+  PreparedBothPictures,
   // The game needs it unless the call is skipped that it's a part of. It has never done anything
   // that matters outside of drawing code.
   Harmless,
   // It has to run, or nobody knows what it does.
   Other,
+};
+constexpr bool CanBeSkipped(CallKind kind)
+{
+  return kind < CallKind::Harmless;
+}
+
+// Where the program needs a check whether something is to be skipped.
+struct Check
+{
+  u32 address = 0;
+  CallKind kind = CallKind::Other;
+
+  auto operator<=>(const Check&) const = default;
 };
 
 class GameKnowledge
@@ -42,7 +69,8 @@ public:
   explicit GameKnowledge(PowerPC::MMU& mmu) : m_mmu(mmu) {}
 
   // From a recording that has just ended. The last function is the one that ends each frame.
-  void Add(const CallRecord& record, const DrawFunctions& functions, u32 frame_end_function);
+  void Add(const CallRecord::Recording& recording, const DrawFunctions& functions,
+           u32 frame_end_function);
   void Clear();
   bool IsEmpty() const { return m_functions.empty(); }
   size_t GetNumFunctions() const { return m_functions.size(); }
@@ -54,20 +82,33 @@ public:
 
   // 0 if it isn't there at the moment.
   u32 GetFrameEndFunction() const;
-  // Whether the function has ever drawn something.
-  bool HasDrawn(u32 function) const;
+  // Whether such a call has ever drawn something.
+  bool HasDrawn(u32 return_address, u32 function) const;
   CallKind GetCallKind(u32 return_address, u32 function) const;
-  // The return addresses of `bl` instructions that may be Skippable. The code that has been seen
-  // there isn't always there.
-  std::vector<u32> GetSkippableCalls() const;
+  // For a function that goes through something that calls of this kind have prepared. If such calls
+  // are skipped, it must not run.
+  std::optional<CallKind> GetFunctionCheck(u32 function) const;
+
+  // For all the `bl` instructions that may be skipped, by their return addresses, and for all
+  // functions like that. The code that has been seen there isn't always there.
+  std::vector<Check> GetCallChecks() const;
+  std::vector<Check> GetFunctionChecks() const;
+  // Whether there are calls that prepare something and can be skipped, or could until there was a
+  // doubt about these.
+  bool HasPreparations() const;
+  // Whether there's anything that depends on the picture after the current one.
+  bool HasCallsForNextPicture() const;
 
   // A function with calls through pointers may call one that no recording has seen. Then it isn't
   // known any more what the function does.
   //
-  // For the function that was called from the instruction before return_address, and that this
-  // address is in: if it could be skipped so far, it can't until a recording has seen it again, and
-  // this returns where it is.
-  std::optional<u32> DoubtFunction(u32 return_address, u32 address);
+  // This finds the function that was called from the instruction before return_address, and that
+  // the other address is in, if there are calls of it that can be skipped.
+  std::optional<u32> FindSkippableFunction(u32 return_address, u32 address) const;
+  // From now on, they can't, until a recording has seen them again.
+  void DoubtFunction(u32 function);
+  // Something needs what others prepare, so all of those have to run until the next recording.
+  void DoubtPreparations() { m_doubts_preparations = true; }
 
 private:
   // The number of recordings that count. Something that a function has done in one of them may
@@ -81,17 +122,17 @@ private:
   {
     u32 address = 0;
     u32 checksum = 0;
-    // Of a call, with those of the functions that it calls.
-    u16 instructions = 0;
     // One bit for each of the last recordings that have seen it, with the last one in bit 0:
-    // whether it had to run, and whether it has done something that matters outside of drawing
-    // code.
-    u8 was_needed : HISTORY = 0;
+    // whether it has done something that matters outside of drawing code.
     u8 was_harmful : HISTORY = 0;
-    bool has_drawn = false;
-    bool is_in_doubt = false;
-
-    bool CanBeSkipped() const;
+    // Whose pictures its calls are for (see DrawFunctions.h), if all of them were skipped.
+    u8 pictures : 2 = 0;
+    // See DrawFunctions::Function.
+    bool needs_preparations : 1 = false;
+    bool has_result : 1 = false;
+    // Not all of its calls can be skipped.
+    bool runs_elsewhere = false;
+    u16 unused = 0;
   };
   struct Call
   {
@@ -99,9 +140,22 @@ private:
     u32 function = 0;
     // Of the code in both places.
     u32 checksum = 0;
-    bool through_pointer = false;
+    // One bit for each of the last recordings, like above: whether it had to run.
+    u8 was_needed : HISTORY = 0;
+    u8 pictures : 2 = 0;
+    // Whether a recording has found that it can be skipped, and whether the last one has.
+    bool is_skippable : 1 = false;
+    bool is_confirmed : 1 = false;
+    // See DrawFunctions::Group.
+    bool prepares : 1 = false;
+    bool needs_preparations : 1 = false;
+    bool has_drawn : 1 = false;
+    bool through_pointer : 1 = false;
     // It has been a part of a call that can be skipped.
-    bool is_part = false;
+    bool is_part : 1 = false;
+    bool is_in_doubt : 1 = false;
+    u8 unused1 : 2 = 0;
+    u16 unused2 = 0;
   };
   // Where the function is that ends a frame.
   struct FrameEnd
@@ -113,7 +167,7 @@ private:
   // Of some lines of the instruction cache, from the one with this address.
   u32 GetChecksum(u32 address, u32 num_lines) const;
   u32 GetFunctionChecksum(u32 address) const { return GetChecksum(address, 2); }
-  u32 GetCallChecksum(u32 return_address, u32 function_checksum) const;
+  u32 GetCallChecksum(u32 return_address, u32 function) const;
   // The code is the same as it was.
   bool IsUnchanged(const Function& function) const;
   bool IsUnchanged(const Call& call) const;
@@ -124,10 +178,18 @@ private:
   Call* FindCall(u32 return_address, u32 function);
   const Call* FindCall(u32 return_address, u32 function) const;
 
+  void AddFunctions(const DrawFunctions& functions);
+  void AddCalls(const CallRecord::Recording& recording, const DrawFunctions& functions);
+
+  bool CanBeSkipped(const Call& call) const;
+  bool HasCheck(const Function& function) const;
+  CallKind GetKind(u32 pictures, bool is_prepared) const;
+
   PowerPC::MMU& m_mmu;
   // Sorted by their addresses. There can be several with the same ones.
   std::vector<Function> m_functions;
   std::vector<Call> m_calls;
   FrameEnd m_frame_end;
+  bool m_doubts_preparations = false;
 };
 }  // namespace DrawCode

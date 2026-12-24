@@ -8,6 +8,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,9 @@
 
 namespace DrawCode
 {
+using CallSite = CallRecord::CallSite;
+using Verdict = DrawFunctions::Verdict;
+
 namespace
 {
 // FNV-1a, but for words.
@@ -39,13 +43,14 @@ u32 GetDataChecksum(std::span<const u8> data)
 struct Header
 {
   // Another one if anything about the data changes, or if the recordings were wrong so far.
-  static constexpr u32 MAGIC = 0x3242524B;
+  static constexpr u32 MAGIC = 0x3342524B;
   u32 magic = MAGIC;
   u32 checksum = 0;  // of the rest
   u32 num_functions = 0;
   u32 num_calls = 0;
   u32 frame_end_address = 0;
   u32 frame_end_checksum = 0;
+  u32 doubts_preparations = 0;
 };
 constexpr size_t CHECKSUM_END = offsetof(Header, num_functions);
 }  // namespace
@@ -64,9 +69,9 @@ u32 GameKnowledge::GetChecksum(u32 address, u32 num_lines) const
   return checksum;
 }
 
-u32 GameKnowledge::GetCallChecksum(u32 return_address, u32 function_checksum) const
+u32 GameKnowledge::GetCallChecksum(u32 return_address, u32 function) const
 {
-  return AddToChecksum(GetChecksum(return_address - 4, 1), function_checksum);
+  return AddToChecksum(GetChecksum(return_address - 4, 1), GetFunctionChecksum(function));
 }
 
 bool GameKnowledge::IsUnchanged(const Function& function) const
@@ -76,7 +81,7 @@ bool GameKnowledge::IsUnchanged(const Function& function) const
 
 bool GameKnowledge::IsUnchanged(const Call& call) const
 {
-  return GetCallChecksum(call.return_address, GetFunctionChecksum(call.function)) == call.checksum;
+  return GetCallChecksum(call.return_address, call.function) == call.checksum;
 }
 
 // --- Functions and calls ---
@@ -108,45 +113,92 @@ GameKnowledge::Call* GameKnowledge::FindCall(u32 return_address, u32 function)
   return const_cast<Call*>(std::as_const(*this).FindCall(return_address, function));
 }
 
-bool GameKnowledge::Function::CanBeSkipped() const
+bool GameKnowledge::CanBeSkipped(const Call& call) const
 {
-  // It takes some time as well to find out whether a call is to be skipped.
-  constexpr u32 MIN_INSTRUCTIONS = 32;
-  return has_drawn && was_needed == 0 && !is_in_doubt && instructions >= MIN_INSTRUCTIONS;
+  return call.is_skippable && call.was_needed == 0 && !call.is_in_doubt &&
+         !(call.prepares && m_doubts_preparations);
 }
 
-bool GameKnowledge::HasDrawn(u32 address) const
+bool GameKnowledge::HasCheck(const Function& function) const
 {
-  const Function* const function = FindFunction(address);
-  return function && function->has_drawn;
+  return function.needs_preparations && !function.has_result && !function.runs_elsewhere &&
+         !m_doubts_preparations;
+}
+
+CallKind GameKnowledge::GetKind(u32 pictures, bool is_prepared) const
+{
+  static_assert(DrawFunctions::THIS_PICTURE == 1 && DrawFunctions::NEXT_PICTURE == 2);
+  static_assert(static_cast<u32>(CallKind::ThisPicture) == 0);
+  static_assert(static_cast<u32>(CallKind::PreparedBothPictures) == 5);
+  return static_cast<CallKind>(pictures - 1 + (is_prepared && !m_doubts_preparations ? 3 : 0));
+}
+
+bool GameKnowledge::HasDrawn(u32 return_address, u32 function) const
+{
+  const Call* const call = FindCall(return_address, function);
+  return call && call->has_drawn;
 }
 
 CallKind GameKnowledge::GetCallKind(u32 return_address, u32 address) const
 {
-  const Function* const function = FindFunction(address);
   const Call* const call = FindCall(return_address, address);
-  if (function && call && function->CanBeSkipped())
-    return CallKind::Skippable;
+  if (call && CanBeSkipped(*call))
+    return GetKind(call->pictures, call->prepares || call->needs_preparations);
   // What is harmless in one place should be so in others.
+  const Function* const function = FindFunction(address);
   if ((function && function->was_harmful == 0) || (call && call->is_part))
     return CallKind::Harmless;
   return CallKind::Other;
 }
 
-std::vector<u32> GameKnowledge::GetSkippableCalls() const
+std::optional<CallKind> GameKnowledge::GetFunctionCheck(u32 address) const
 {
-  std::vector<u32> addresses;
-  for (const Call& call : m_calls)
-  {
-    const auto functions =
-        std::ranges::equal_range(m_functions, call.function, {}, &Function::address);
-    if (!call.through_pointer && std::ranges::any_of(functions, &Function::CanBeSkipped))
-      addresses.push_back(call.return_address);
-  }
-  return addresses;
+  const Function* const function = FindFunction(address);
+  if (!function || !HasCheck(*function))
+    return {};
+  return GetKind(function->pictures, true);
 }
 
-std::optional<u32> GameKnowledge::DoubtFunction(u32 return_address, u32 address)
+std::vector<Check> GameKnowledge::GetCallChecks() const
+{
+  std::vector<Check> checks;
+  for (const Call& call : m_calls)
+  {
+    if (!call.through_pointer && CanBeSkipped(call))
+    {
+      checks.push_back(
+          {call.return_address, GetKind(call.pictures, call.prepares || call.needs_preparations)});
+    }
+  }
+  return checks;
+}
+
+std::vector<Check> GameKnowledge::GetFunctionChecks() const
+{
+  std::vector<Check> checks;
+  for (const Function& function : m_functions)
+  {
+    if (HasCheck(function))
+      checks.push_back({function.address, GetKind(function.pictures, true)});
+  }
+  return checks;
+}
+
+bool GameKnowledge::HasPreparations() const
+{
+  return std::ranges::any_of(m_calls, [](const Call& call) {
+    return call.prepares && call.is_skippable && call.was_needed == 0;
+  });
+}
+
+bool GameKnowledge::HasCallsForNextPicture() const
+{
+  return std::ranges::any_of(m_calls, [this](const Call& call) {
+    return (call.pictures & DrawFunctions::NEXT_PICTURE) != 0 && CanBeSkipped(call);
+  });
+}
+
+std::optional<u32> GameKnowledge::FindSkippableFunction(u32 return_address, u32 address) const
 {
   // Behind a pointer, there can be several. This one begins closest before the address.
   const auto calls = std::ranges::equal_range(m_calls, return_address, {}, &Call::return_address);
@@ -158,11 +210,26 @@ std::optional<u32> GameKnowledge::DoubtFunction(u32 return_address, u32 address)
     if ((!closest || get_distance(call) < get_distance(*closest)) && IsUnchanged(call))
       closest = &call;
   }
-  Function* const function = closest ? FindFunction(closest->function) : nullptr;
-  if (!function || !function->CanBeSkipped())
+  if (!closest)
     return {};
-  function->is_in_doubt = true;
-  return function->address;
+  const u32 function = closest->function;
+  const bool can_be_skipped = std::ranges::any_of(m_calls, [&](const Call& call) {
+    return call.function == function && CanBeSkipped(call) && IsUnchanged(call);
+  });
+  return can_be_skipped ? std::optional(function) : std::nullopt;
+}
+
+void GameKnowledge::DoubtFunction(u32 function)
+{
+  for (Call& call : m_calls)
+  {
+    if (call.function != function || !CanBeSkipped(call) || !IsUnchanged(call))
+      continue;
+    call.is_in_doubt = true;
+    // It runs in all frames now, and nobody knows who has prepared something for it.
+    if (call.needs_preparations)
+      m_doubts_preparations = true;
+  }
 }
 
 u32 GameKnowledge::GetFrameEndFunction() const
@@ -178,68 +245,125 @@ void GameKnowledge::Clear()
   m_functions.clear();
   m_calls.clear();
   m_frame_end = {};
+  m_doubts_preparations = false;
 }
 
-void GameKnowledge::Add(const CallRecord& record, const DrawFunctions& functions,
+void GameKnowledge::Add(const CallRecord::Recording& recording, const DrawFunctions& functions,
                         u32 frame_end_function)
 {
   // These are a lot more than any part of a game needs.
   if (m_functions.size() > MAX_OLD_FUNCTIONS || m_calls.size() > MAX_OLD_CALLS)
     Clear();
   m_frame_end = {frame_end_function, GetFunctionChecksum(frame_end_function)};
+  AddFunctions(functions);
+  AddCalls(recording, functions);
+}
 
+void GameKnowledge::AddFunctions(const DrawFunctions& functions)
+{
   std::vector<Function> new_functions;
-  for (const DrawFunctions::Function& seen : functions.Get())
+  for (const DrawFunctions::Function& seen : functions.GetFunctions())
   {
     Function* function = FindFunction(seen.address);
     if (!function)
     {
       // Nobody has to know about the others.
-      if (!seen.draws && !seen.is_harmless)
+      if (!seen.is_harmless)
         continue;
       function = &new_functions.emplace_back();
       function->address = seen.address;
       function->checksum = GetFunctionChecksum(seen.address);
     }
-    function->instructions =
-        static_cast<u16>(std::min<u64>(seen.instructions / std::max(seen.calls, 1u), 0xFFFF));
-    function->was_needed = function->was_needed << 1 | (seen.is_needed ? 1 : 0);
     function->was_harmful = function->was_harmful << 1 | (seen.is_harmless ? 0 : 1);
-    function->has_drawn |= seen.draws;
-    function->is_in_doubt = false;
+    function->pictures |= seen.pictures;
+    function->needs_preparations |= seen.needs_preparations;
+    function->has_result |= seen.has_result;
+    function->runs_elsewhere |= !seen.is_always_skipped;
   }
   m_functions.insert(m_functions.end(), new_functions.begin(), new_functions.end());
   std::ranges::sort(m_functions, {}, &Function::address);
+}
 
-  std::vector<Call> new_calls;
-  for (const CallRecord::CallSite& site : record.GetCallSites())
-  {
-    // Nobody asks about others than those that may be skipped, and unusual ones behind pointers.
-    const DrawFunctions::Function* const function = functions.GetFunction(site.path);
-    const bool is_part = functions.IsSkipped(site.path);
-    if (!function || (!function->draws && !(site.through_pointer && is_part)))
-      continue;
-    const u32 address = function->address;
-    if (Call* const call = FindCall(site.return_address, address))
-    {
-      call->is_part |= is_part;
-      continue;
-    }
-    new_calls.push_back(
-        {.return_address = site.return_address,
-         .function = address,
-         .checksum = GetCallChecksum(site.return_address, GetFunctionChecksum(address)),
-         .through_pointer = site.through_pointer,
-         .is_part = is_part});
-  }
+void GameKnowledge::AddCalls(const CallRecord::Recording& recording, const DrawFunctions& functions)
+{
+  for (Call& call : m_calls)
+    call.is_confirmed = false;
+  bool forgets_preparations = std::exchange(m_doubts_preparations, false);
+
   // The same call can have come about in several ways.
-  std::ranges::sort(new_calls, {}, [](const Call& call) {
-    return std::pair(u64{call.return_address} << 32 | call.function, !call.is_part);
+  std::vector<CallSite> sites;
+  for (const CallSite& site : recording.call_sites)
+  {
+    if (functions.GetGroup(site.path) != DrawFunctions::NO_GROUP)
+      sites.push_back(site);
+  }
+  const auto get_function = [&](const CallSite& site) {
+    return functions.GetGroups()[functions.GetGroup(site.path)].function;
+  };
+  std::ranges::sort(sites, {}, [&](const CallSite& site) {
+    return std::tuple(site.return_address, get_function(site));
   });
-  const auto rest = std::ranges::unique(new_calls, {}, [](const Call& call) {
-    return std::pair(call.return_address, call.function);
-  });
-  m_calls.insert(m_calls.end(), new_calls.begin(), rest.begin());
+  std::vector<Call> new_calls;
+  for (auto site = sites.begin(); site != sites.end();)
+  {
+    const u32 return_address = site->return_address;
+    const u32 function = get_function(*site);
+    const DrawFunctions::Group& group = functions.GetGroups()[functions.GetGroup(site->path)];
+    const bool through_pointer = site->through_pointer;
+    bool is_part = false;
+    for (; site != sites.end() && site->return_address == return_address &&
+           get_function(*site) == function;
+         ++site)
+    {
+      is_part |= functions.IsSkipped(site->path);
+    }
+
+    // Something that prepares a part of another call's work is of no interest on its own.
+    const bool is_skippable =
+        group.verdict == Verdict::Skippable && (group.is_outermost || !group.Prepares());
+    Call* call = FindCall(return_address, function);
+    if (!call)
+    {
+      // Nobody asks about the others.
+      if (!is_skippable && !group.draws && !(through_pointer && is_part) &&
+          (group.verdict != Verdict::Needed || group.is_small))
+      {
+        continue;
+      }
+      call = &new_calls.emplace_back();
+      call->return_address = return_address;
+      call->function = function;
+      call->checksum = GetCallChecksum(return_address, function);
+      call->through_pointer = through_pointer;
+    }
+    call->has_drawn |= group.draws;
+    call->is_part |= is_part;
+    if (is_skippable)
+    {
+      call->is_skippable = call->is_confirmed = true;
+      call->prepares = group.Prepares();
+      call->needs_preparations |= group.needs_preparations;
+      call->pictures |= group.pictures;
+    }
+    else if (group.verdict == Verdict::Needed)
+    {
+      forgets_preparations |= call->needs_preparations && CanBeSkipped(*call);
+    }
+    if (is_skippable || group.verdict == Verdict::Needed)
+    {
+      call->was_needed = call->was_needed << 1 | (is_skippable ? 0 : 1);
+      call->is_in_doubt = false;
+    }
+  }
+
+  // If something runs after all that uses preparations, it isn't known who has made them, except
+  // that it's none of the calls that can be skipped in this recording.
+  if (forgets_preparations)
+  {
+    for (Call& call : m_calls)
+      call.is_skippable = call.is_skippable && (call.is_confirmed || !call.prepares);
+  }
+  m_calls.insert(m_calls.end(), new_calls.begin(), new_calls.end());
   std::ranges::sort(m_calls, {}, &Call::return_address);
 }
 
@@ -252,6 +376,7 @@ std::vector<u8> GameKnowledge::Save() const
   header.num_calls = static_cast<u32>(m_calls.size());
   header.frame_end_address = m_frame_end.address;
   header.frame_end_checksum = m_frame_end.checksum;
+  header.doubts_preparations = m_doubts_preparations;
   const size_t functions_size = m_functions.size() * sizeof(Function);
   const size_t calls_size = m_calls.size() * sizeof(Call);
   std::vector<u8> data(sizeof(header) + functions_size + calls_size);
@@ -283,6 +408,7 @@ bool GameKnowledge::Load(std::span<const u8> data)
   std::memcpy(m_functions.data(), data.data() + sizeof(header), functions_size);
   std::memcpy(m_calls.data(), data.data() + sizeof(header) + functions_size, calls_size);
   m_frame_end = {header.frame_end_address, header.frame_end_checksum};
+  m_doubts_preparations = header.doubts_preparations != 0;
   return true;
 }
 }  // namespace DrawCode

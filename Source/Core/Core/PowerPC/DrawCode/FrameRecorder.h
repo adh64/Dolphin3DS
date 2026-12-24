@@ -38,7 +38,7 @@ class FrameRecorder
 {
 public:
   // Frames differ a bit from each other. One alone would say less about what a function does.
-  static constexpr u32 NUM_FRAMES = 3;
+  static constexpr u32 NUM_FRAMES = CallRecord::MAX_FRAMES;
   // If there's no room for another one, these have to do.
   static constexpr u32 MIN_FRAMES = 2;
 
@@ -51,6 +51,7 @@ public:
   const CallRecord& GetRecord() const { return *m_record; }
   // How many of them are complete.
   u32 GetNumFrames() const { return m_num_frame_ends - 1; }
+  CallRecord::Recording GetRecording() const { return m_record->GetRecording(GetNumFrames()); }
   // The function that the game calls once in each frame, for the command that makes it visible.
   u32 GetFrameEndFunction() const { return m_frame_end_function; }
 
@@ -337,6 +338,7 @@ private:
     m_first_uncounted = end;
   }
   void OnMemoryAccess(const Instruction& op, u64* reads, u64* writes);
+  bool IsPivotCounter(u32 address, UGeckoInstruction inst) const;
   void OnTransfer(u32 dmal_value);
   void BeforeSpecial(UGeckoInstruction inst);
   void OnJump(UGeckoInstruction inst, u32 address);

@@ -15,7 +15,9 @@
 #include <array>
 #include <bit>
 #include <memory>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -47,13 +49,15 @@ public:
   // How a call uses another one.
   enum class UseKind : u8
   {
-    Memory,
-    Register,      // such as the function's result
+    Memory,        // that it has written in the same frame
+    Result,        // in a register or a local variable
     VertexFormat,  // it draws with a format that the other call has set
     SameCommand,   // both have sent parts of the same graphics command
     GameState,     // memory from the last frame that changes from frame to frame
+    LastFrame,     // other memory from the last frame
+    OlderFrame,    // memory from one before that
   };
-  static constexpr u32 NUM_USE_KINDS = 5;
+  static constexpr u32 NUM_USE_KINDS = 7;
 
   // What a call does besides writing to memory and sending graphics commands.
   enum class SideEffect : u8
@@ -93,6 +97,10 @@ public:
     u8 thread = 0;
     u8 flags = 0;
     SideEffect side_effect = SideEffect::None;
+    // Bit n is set if there was a call in frame n.
+    u8 frames = 0;
+    // The same for calls that have drawn something.
+    u8 drawn_frames = 0;
   };
   // The first one stands for nothing at all.
   static constexpr u16 NO_PATH = 0;
@@ -113,8 +121,22 @@ public:
     // Another one that has written the same value again in between.
     u16 also = NO_PATH;
     UseKind kind = UseKind::Memory;
+    // It's the address of something in memory. Old ones may not be right any more.
+    bool is_address = false;
     Word word = 0;      // an example
     u32 reader_pc = 0;  // where it was read
+  };
+
+  // Everything that is known about the recorded frames.
+  struct Recording
+  {
+    std::span<const Path> paths;
+    std::span<const Use> uses;
+    // Only those in these frames.
+    std::span<const CallSite> call_sites;
+    u32 num_frames = 0;
+    // There was no room for some of the uses or call sites.
+    bool is_incomplete = false;
   };
 
   struct MemoryAreas
@@ -147,9 +169,11 @@ public:
   // Interrupts are threads of their own, so that they don't count as calls of the function that
   // they came in.
   static constexpr u32 MAX_THREADS = 32;
-  u32 AddThread(const Stack& stack);
-  // The handler of an interrupt starts over, on the stack of the thread that it has interrupted.
-  void RestartThread(u32 thread, const Stack& stack);
+  // The handler of an interrupt uses the stack of the thread that it has interrupted. Then this
+  // needs the physical address that the stack pointer had.
+  u32 AddThread(const Stack& stack, u32 interrupted_stack_pointer = 0);
+  // If it starts over.
+  void RestartThread(u32 thread, const Stack& stack, u32 interrupted_stack_pointer = 0);
   void SwitchThread(u32 thread);
   const Stack& GetStack() const { return m_thread->stack; }
 
@@ -180,6 +204,7 @@ public:
 
   // Before this, only the calls are of interest. It's also for the start of each frame after the
   // first one, and the end of the last one.
+  static constexpr u32 MAX_FRAMES = 3;
   void StartFrame();
 
   // --- What instructions do ---
@@ -271,7 +296,7 @@ public:
   }
   bool ReadRegister(u32 reg)
   {
-    return IsUse(reg) && AddUse(m_register_writers[reg], 0, UseKind::Register, reg);
+    return IsUse(reg) && AddUse({.number = m_register_writers[reg], .kind = UseKind::Result}, reg);
   }
   void WriteRegister(u32 reg) { m_register_writers[reg] = m_number; }
   // A register that's only moved to the function's own part of the stack or back isn't used yet.
@@ -290,6 +315,10 @@ public:
   }
   void UseFormat(u32 index);
 
+  // Copies a word along with others, so it may mean nothing. The innermost call only uses it if
+  // someone reads the copy.
+  void CopyDoubtfulWord(Word from, Word to);
+
   // The function might be a generator of random numbers. It doesn't matter much who uses those.
   void NoteMultiplication() { m_call->multiplies = true; }
   void AddSideEffect(SideEffect side_effect);
@@ -299,6 +328,12 @@ public:
   {
     m_ignored_start = start;
     m_ignored_words = count;
+  }
+  // The same for a single one. There can be some of them.
+  void IgnoreWord(Word word)
+  {
+    if (!IsIgnored(word))
+      m_other_ignored_words.push_back(word);
   }
 
   // The innermost call sends graphics commands.
@@ -313,10 +348,15 @@ public:
   // --- Results ---
 
   const std::vector<Path>& GetPaths() const { return m_paths; }
-  const std::vector<Use>& GetUses() const { return m_uses; }
-  // Only those in recorded frames. If there are too many of them, some are missing.
-  const std::vector<CallSite>& GetCallSites() const { return m_call_sites; }
-  // Of the last one, if the instruction wasn't known when it was added.
+  Recording GetRecording(u32 num_frames) const
+  {
+    return {.paths = m_paths,
+            .uses = m_uses,
+            .call_sites = m_call_sites,
+            .num_frames = num_frames,
+            .is_incomplete = m_is_incomplete};
+  }
+  // Of the last use, if the instruction wasn't known when it was added.
   void SetLastReader(u32 pc) { m_uses.back().reader_pc = pc; }
   // How much there is, for the log.
   std::string DescribeSize() const;
@@ -332,6 +372,10 @@ private:
   // The bytes that this call hasn't written. For those, m_old_writers knows more.
   static constexpr u32 OTHER_BYTES_SHIFT = 24;
   static constexpr u32 OTHER_BYTES = ALL_BYTES << OTHER_BYTES_SHIFT;
+  // The last frame in which another call has written the same value again: its number + 1, or 0.
+  static constexpr u32 REWRITTEN_SHIFT = 20;
+  static constexpr u32 REWRITTEN_MASK = 3U << REWRITTEN_SHIFT;
+  static_assert(MAX_FRAMES <= REWRITTEN_MASK >> REWRITTEN_SHIFT);
   static constexpr u32 NUMBER_MASK = (1U << 20) - 1;
 
   static constexpr u32 PAGES_PER_BLOCK = 64;
@@ -347,9 +391,11 @@ private:
   static constexpr u32 MAX_OTHER_USES = 44 * 1024;
   static constexpr u32 USE_TABLE_SIZE = 128 * 1024;
   static constexpr u32 REWRITE_TABLE_SIZE = 16 * 1024;
+  static constexpr u32 COPY_TABLE_SIZE = 4 * 1024;
   static constexpr u32 MAX_OLD_WRITERS = 8 * 1024;
   static constexpr u32 OLD_WRITER_TABLE_SIZE = 4 * 1024;
   static constexpr u32 LAST_USES_SIZE = 256;
+  static constexpr u32 MAX_CHANGES = 32 * 1024;
   static constexpr u32 MAX_DEPTH = 200;
 
   struct RunningCall
@@ -377,9 +423,18 @@ private:
     u32 old_writer;
   };
 
+  // A word that had another value at the end of a frame than before.
+  struct Change
+  {
+    Word word;
+    u32 old_value;
+  };
+
   struct Thread
   {
     Stack stack;
+    // What is below this on the stack means nothing if it's older than the first call.
+    Word rubbish_end = 0;
     std::vector<RunningCall> calls;
     std::vector<WordWrite> writes;
     std::array<u32, NUM_REGISTERS> register_writers{};
@@ -400,6 +455,16 @@ private:
     u32 number = 0;
   };
 
+  // See CopyDoubtfulWord().
+  struct DoubtfulCopy
+  {
+    Word word = 0;
+    u32 number = 0;  // of the call that has copied it
+    // How that call would use the original.
+    Use use;
+    bool is_about_drawing = false;
+  };
+
   // The one that had written a word before another call wrote a part of it.
   struct OldWriter
   {
@@ -413,15 +478,16 @@ private:
     u8 bytes = 0;
   };
 
-  Area* FindArea(Word word)
+  const Area* FindArea(Word word) const
   {
-    for (Area& area : m_areas)
+    for (const Area& area : m_areas)
     {
       if (word - area.start < area.words)
         return &area;
     }
     return nullptr;
   }
+  Area* FindArea(Word word) { return const_cast<Area*>(std::as_const(*this).FindArea(word)); }
   // Returns nullptr if nobody has written there.
   u32* FindWriter(Word word)
   {
@@ -435,7 +501,7 @@ private:
   // Returns nullptr if there's no such memory, or no room.
   u32* GetWriter(Word word);
   // The same bytes as in memory.
-  u32 GetValue(Word word)
+  u32 GetValue(Word word) const
   {
     const Area* const area = FindArea(word);
     return area->values[word - area->start];
@@ -445,7 +511,13 @@ private:
   {
     return word >= m_thread->stack.start / 4 && word < m_thread->stack.end / 4;
   }
+  bool IsIgnored(Word word) const
+  {
+    return word - m_ignored_start < m_ignored_words ||
+           std::ranges::find(m_other_ignored_words, word) != m_other_ignored_words.end();
+  }
   static u32 GetRewriteIndex(Word word) { return word * 0x9E3779B1U / (1U << 18); }
+  static u32 GetCopyIndex(Word word) { return word * 0x9E3779B1U / (1U << 20); }
   static u32 GetOldWriterIndex(Word word) { return word % OLD_WRITER_TABLE_SIZE; }
 
   u32 AddNumber(u16 path);
@@ -455,6 +527,16 @@ private:
   void Return(bool interrupts_on);
   void KeepChanges(const RunningCall& call, u32 caller);
   void MarkChanges();
+  // Someone has written the same value again in this frame.
+  static u32 GetRewrittenMark(u32 frame) { return (frame % MAX_FRAMES + 1) << REWRITTEN_SHIFT; }
+  u32 MarkAsRewritten(u32 writer) const
+  {
+    // (If nobody knows who has written it before, it stays like that.)
+    return (writer & NUMBER_MASK) != 0 ? (writer & ~REWRITTEN_MASK) | GetRewrittenMark(m_frame) :
+                                         writer;
+  }
+  // Whether the word has changed back to what it was before the last frame.
+  bool HasTakenTurns(Word word, u32 value) const;
   void ForgetCalls();
 
   void AddWrite(Word word, u32 old_writer);
@@ -462,8 +544,25 @@ private:
   bool AddOldWriter(Word word, u32 writer, u32 bytes);
   // The innermost call has written all of the word now.
   void RemoveOldWriters(Word word);
+  // Where something comes from that the innermost call reads.
+  struct Source
+  {
+    u32 number = 0;  // of the call that has written it
+    u32 also = 0;    // of the other one, see Use
+    UseKind kind = UseKind::Memory;
+    bool is_address = false;
+  };
+  // Returns false if the word means nothing to anyone.
+  bool FindSource(Word word, u32 writer, UseKind kind, Source* source) const;
+  UseKind GetMemoryKind(u32 writer, u32 last_number) const;
+  // Returns false if the innermost call wouldn't happen without the other one.
+  bool MakeUse(const Source& source, Word word, Use* use) const;
+  // Whether the call from which something is used has sent graphics commands, or whatever it was a
+  // part of.
+  bool IsAboutDrawing(const Source& source, const Use& use) const;
+
   // These return whether it's a new one.
-  bool AddUse(u32 writer, u32 also, UseKind kind, Word word);
+  bool AddUse(const Source& source, Word word);
   bool AddUse(const Use& use, u16* slot, bool is_important);
   // Where it is in m_use_table, or where it would be.
   u16* FindUse(const Use& use);
@@ -482,6 +581,7 @@ private:
   u32 m_pc = 0;
   bool m_is_recording = false;
   bool m_failed = false;
+  bool m_is_incomplete = false;
 
   static constexpr u32 STATE_AREA = 3;
   std::array<Area, 4> m_areas;
@@ -493,8 +593,12 @@ private:
   std::vector<u16> m_path_table;
   // By the number of the call.
   std::vector<u16> m_paths_of_calls;
-  // The number of the first call in this frame.
+  // The number of the first call in this frame, and in the one before.
   u32 m_frame_start = 0;
+  u32 m_last_frame_start = 0;
+  u32 m_frame = 0;
+  // Those of the last frame, sorted by the word.
+  std::vector<Change> m_changes;
   std::array<Thread, MAX_THREADS> m_threads;
   u32 m_num_threads = 0;
 
@@ -505,6 +609,7 @@ private:
   std::vector<u16> m_use_table;
   std::array<u64, LAST_USES_SIZE> m_last_uses{};
   std::vector<Rewrite> m_rewrites;
+  std::vector<DoubtfulCopy> m_doubtful_copies;
   // In the order in which they were added.
   std::vector<OldWriter> m_old_writers;
   // The last one for each word: its index + 1, or 0.
@@ -512,7 +617,7 @@ private:
 
   Word m_ignored_start = 0;
   u32 m_ignored_words = 0;
-  std::vector<Word> m_random_seeds;
+  std::vector<Word> m_other_ignored_words;
 
   std::array<u32, PAGE_WORDS> m_no_writers{};
 };

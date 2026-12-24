@@ -90,7 +90,7 @@ cd "$out"
     echo "build game/game-$level $guest/game.cpp crt0 clang -$level"
   done
   # (The compiler that games are made with doesn't turn calls into jumps.)
-  for program in frames scenes; do
+  for program in frames scenes pictures; do
     for settings in "gcc -O0" "gcc -O1" "gcc -O2" "gcc -Os" "gcc -Os -mmultiple" \
       "gcc -O2 -DNO_STATE_POINTER" "clang -O1" "clang -O2"; do
       echo "build frames/$program-${settings// /} $guest/$program.c os $settings -fno-optimize-sibling-calls"
