@@ -220,10 +220,10 @@ bool JitArm11::FoldInteger(UGeckoInstruction inst)
 }
 
 // For rD = rA + value: when both are the same register, its host address in the base cache moves
-// along if it's still needed. Returns whether it did.
+// along if it's still needed. Returns whether it did. (li r0 doesn't add anything to r0.)
 bool JitArm11::MoveBaseWithGuest(u32 rd, u32 ra, u32 value)
 {
-  if (rd != ra || !IsRamArea(MoveFacts({Target::MEM1}, value).area))
+  if (rd != ra || ra == 0 || !IsRamArea(MoveFacts({Target::MEM1}, value).area))
     return false;
   const int index = FindBase(ra);
   if (index < 0 || (!m_bases[index].pinned && NextBaseUse(ra) == NEVER))

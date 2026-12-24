@@ -234,8 +234,7 @@ JitArm11::Address JitArm11::GetGuestAddress(u32 ra, u32 rb)
   return address;
 }
 
-// (rA|0) + rB, for an access that finds out itself whether that's in RAM. Neither is known to be 0,
-// and at most one is known.
+// rA + rB, for an access that finds out itself whether that's in RAM. At most one is known.
 JitArm11::Address JitArm11::GetTrappingIndexedAddress(u32 ra, u32 rb)
 {
   const Target area = m_info->target;
@@ -298,11 +297,12 @@ JitArm11::Address JitArm11::GetTrappingIndexedAddress(u32 ra, u32 rb)
 // (rA|0) + rB
 JitArm11::Address JitArm11::GetIndexedAddress(u32 ra, u32 rb, bool update)
 {
-  if (!update && !IsConstant(rb))
+  // One register alone may have a host address, or be known to point somewhere. (But r0 stands for
+  // the number 0 there.)
+  if (!update && rb != 0 && !IsConstant(rb) &&
+      (ra == 0 || (IsConstant(ra) && ConstantValue(ra) == 0)))
   {
-    // One register alone may have a host address, or be known to point somewhere.
-    if (ra == 0 || (IsConstant(ra) && ConstantValue(ra) == 0))
-      return GetAddress(rb, 0, false);
+    return GetAddress(rb, 0, false);
   }
   Address address;
   const bool known = IsConstant(rb) && (ra == 0 || IsConstant(ra));
@@ -920,12 +920,15 @@ bool JitArm11::CompileLoadStore(UGeckoInstruction inst)
   }
 
   StoreValue value = ReadStoreValue(inst.RS, size, byte_reverse);
-  if (update && inst.RS == inst.RA && !value.is_known && (indexed || IsUpdatedFirst(inst.RA)))
+  if (update && !value.is_known && (indexed || IsUpdatedFirst(inst.RA)))
   {
-    // stwu r1, -32(r1) stores the old value.
-    if (value.reg != R2)
+    // rA changes before the store. If the value to store is in the same register, that's the old
+    // one: stwu r1, -32(r1), or mr r0, r6 and stwux r0, r6, r4.
+    if (const s8 home = m_regs.host[inst.RA]; home >= 0 && value.reg == HOME_REGS[home])
+    {
       MOV(R2, Op(value.reg));
-    value.reg = R2;
+      value.reg = R2;
+    }
   }
   const Address address = indexed ? GetIndexedAddress(inst.RA, inst.RB, update) :
                                     GetAddress(inst.RA, inst.SIMM_16, update);
