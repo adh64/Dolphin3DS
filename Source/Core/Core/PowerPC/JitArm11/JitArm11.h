@@ -208,6 +208,12 @@ public:
   // Asks for a report in dolphin.log of what the CPU thread spends its time on, and of the game's
   // busiest code. There's one at the end, too.
   static void RequestProfile() { s_profile_requested.store(true, std::memory_order_relaxed); }
+  // The next report starts with what the game is doing at that time. `is_frozen`: in detail.
+  static void RequestGameState(bool is_frozen)
+  {
+    s_requested_state.store(is_frozen ? GameState::InDetail : GameState::Threads,
+                            std::memory_order_relaxed);
+  }
 
   // Where the compiled code of the next game is between two sessions, or nothing. It's only used by
   // the same build.
@@ -512,6 +518,7 @@ private:
   void LogPaths();
   void LogCalls();
   void LogProfile();
+  void LogGameState(bool is_frozen);
 
   void RememberInDispatchTable(u32 address, const u8* entry);
   void ForgetInDispatchTable(const JitBlock& block);
@@ -1764,6 +1771,13 @@ private:
   u32 m_short_breaks = 0;                   // between two of those slices, by StartNextSlice()
   std::unordered_set<u32> m_logged_blocks;  // their code is in the log
   static inline std::atomic<bool> s_profile_requested{false};
+  enum class GameState
+  {
+    Unwanted,
+    Threads,
+    InDetail,
+  };
+  static inline std::atomic<GameState> s_requested_state{GameState::Unwanted};
 
   // How often blocks ran in the interpreter, by a part of their addresses. This many are enough, or
   // up to twice as many: if the number was the same for all blocks, everything that a new scene
@@ -1780,6 +1794,9 @@ private:
   static u32 GetRunsIndex(u32 address) { return ((address >> 2) ^ (address >> 18)) & 0xFFFF; }
   static u32 GetMaxFirstRuns(u32 index) { return MIN_FIRST_RUNS + index % MIN_FIRST_RUNS; }
   bool m_interprets_first_runs = false;
+  // Where the last ones started. In the log of a frozen game, that's what it did before it froze.
+  std::array<u32, 0x2000> m_interpreted_blocks{};
+  u32 m_num_interpreted = 0;
 
   CodeRing m_usual_code;
   CodeRing m_hot_code;

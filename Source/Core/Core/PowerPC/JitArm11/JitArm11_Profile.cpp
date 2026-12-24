@@ -308,6 +308,7 @@ void JitArm11::InterpretBlock()
   const CpuProfile::Scope interpreting(CpuProfile::Activity::Compile, INTERPRETING);
   ++m_first_runs;
   const u32 start = m_ppc_state.pc;
+  m_interpreted_blocks[m_num_interpreted++ % m_interpreted_blocks.size()] = start;
   const u32 address = m_system.GetInterpreter().RunUntilJump(MAX_INTERPRETED_INSTRUCTIONS);
   if (m_ppc_state.pc != address + 4)
   {
@@ -360,6 +361,12 @@ void JitArm11::LogProfile()
 {
   const CpuProfile::Scope reporting(CpuProfile::Activity::Compile, REPORTING);
   s_profile_requested.store(false, std::memory_order_relaxed);
+  if (const GameState wanted =
+          s_requested_state.exchange(GameState::Unwanted, std::memory_order_relaxed);
+      wanted != GameState::Unwanted)
+  {
+    LogGameState(wanted == GameState::InDetail);
+  }
   if (const std::string activities = DescribeActivities(); !activities.empty())
   {
     LogReport(fmt::format("{}\n  CPU events {}", activities,

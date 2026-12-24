@@ -714,6 +714,7 @@ elseif(NINTENDO_3DS)
     PowerPC/JitArm11/JitArm11_DrawCode.cpp
     PowerPC/JitArm11/JitArm11_FloatingPoint.cpp
     PowerPC/JitArm11/JitArm11_FPRCache.cpp
+    PowerPC/JitArm11/JitArm11_GameState.cpp
     PowerPC/JitArm11/JitArm11_Integer.cpp
     PowerPC/JitArm11/JitArm11_KeptBlocks.cpp
     PowerPC/JitArm11/JitArm11_LastSteps.cpp

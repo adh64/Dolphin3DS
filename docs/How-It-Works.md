@@ -48,6 +48,7 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 | Lines | What they say |
 | --- | --- |
 | `Profile:` | After a minute, then every five minutes, and when you stop the game: the speed since the last of these reports, also of every five seconds, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, where its branches usually lead, and a tree of the functions that call each other with the share of the time that each of them takes |
+| `Game:` | What the game was doing when you stopped it: the CPU's registers, the game's threads, and which functions they were in. If the game looks frozen, because it hasn't shown a new picture for 10 seconds (or for 2 when you stop it), there's more: the lists and objects that it was working with, the code around, how often that ran before it was compiled, and what the game did for the first time just before |
 | `JitArm11:` | How many blocks of compiled code there were from the last session, how many are kept for the next one, and what else the JIT has to say |
 | `Boost:` | When and why Boost watched the game, and how much that has helped |
 | `Drawing code:` | What it found each time. For the first few times, there are also the functions that can be left out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
