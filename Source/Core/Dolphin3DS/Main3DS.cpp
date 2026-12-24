@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <malloc.h>
 
 #include "Common/CTR/BackgroundLog.h"
 #include "Common/CTR/CTRInclude.h"
@@ -34,6 +35,7 @@
 #include "Core/Boot/Boot.h"
 #include "Core/BootManager.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/ConfigLoaders/BaseConfigLoader.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/SystemTimers.h"
@@ -50,12 +52,12 @@
 
 #include "Dolphin3DS/BusyScreen.h"
 #include "Dolphin3DS/CodeInfo.h"
-#include "Dolphin3DS/CpuBenchmark.h"
 #include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Fatal.h"
 #include "Dolphin3DS/Frontend.h"
 #include "Dolphin3DS/GameList.h"
 #include "Dolphin3DS/GameScreen.h"
+#include "Dolphin3DS/LogFile.h"
 #include "Dolphin3DS/MemoryMode.h"
 #include "Dolphin3DS/Menu.h"
 #include "Dolphin3DS/Messages.h"
@@ -74,7 +76,6 @@
 extern "C" ctru_u32 __stacksize__;
 extern "C" ctru_u32 __ctru_heap_size;  // libctru; HeapCTR.cpp keeps it up to date.
 // HeapCensus.cpp
-extern "C" size_t Dolphin3DS_HeapInUseBytes(void);
 extern "C" size_t Dolphin3DS_HeapCensus(char* out, size_t out_size, int max_entries,
                                         int max_callers);
 ctru_u32 __stacksize__ = 1024 * 1024;
@@ -590,26 +591,65 @@ std::string GetCacheFile(const Dolphin3DS::GameList::Entry& entry, std::string_v
   return fmt::format("{}{}/{}.bin", File::GetUserPath(D_CACHE_IDX), folder, entry.game_id);
 }
 
-// Where the memory went, in dolphin.log, each time Dolphin's own use has grown by a good bit: the
-// heap, the big blocks (emulated RAM, ARAM, FIFO), and which allocations fill the heap.
-void LogMemoryUse(size_t* logged_heap_use)
+// Where the memory went: the heap, and the big blocks (emulated RAM, ARAM, FIFO). (This can take
+// some milliseconds, as mallinfo() looks at each free piece of the heap.)
+void LogMemoryUse()
 {
-  constexpr size_t STEP = 4 * 1024 * 1024;
-  const size_t heap_use = Dolphin3DS_HeapInUseBytes();
-  if (heap_use < *logged_heap_use + STEP)
-    return;
-  *logged_heap_use = heap_use;
-
-  static char census[4096];
-  Dolphin3DS_HeapCensus(census, sizeof(census), 24, 6);
+  const struct mallinfo heap = mallinfo();
   NOTICE_LOG_FMT(COMMON,
-                 "Memory: {} KiB free, heap {} KiB, big blocks {} KiB, linear {} KiB free\n{}",
+                 "Memory: {} KiB free, heap {} KiB with {} KiB in use and {} free pieces, of them "
+                 "{} KiB at its end, big blocks {} KiB, linear {} KiB free",
                  osGetMemRegionFree(MEMREGION_APPLICATION) >> 10, __ctru_heap_size >> 10,
-                 Common::CTR::GetLargeBlockTotal() >> 10, linearSpaceFree() >> 10, census);
+                 heap.uordblks >> 10, heap.ordblks, heap.keepcost >> 10,
+                 Common::CTR::GetLargeBlockTotal() >> 10, linearSpaceFree() >> 10);
 }
 
-void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& wsi,
-             u32 code_checksum)
+// The same, and which allocations fill the heap, each time that has grown by a good bit.
+void LogHeapGrowth(size_t* logged_heap_size)
+{
+  constexpr size_t STEP = 4 * 1024 * 1024;
+  if (__ctru_heap_size < *logged_heap_size + STEP)
+    return;
+  *logged_heap_size = __ctru_heap_size;
+  LogMemoryUse();
+  static char census[4096];
+  Dolphin3DS_HeapCensus(census, sizeof(census), 24, 6);
+  NOTICE_LOG_FMT(COMMON, "Memory: {}", census);
+}
+
+void LogCardUse(std::string_view what, u64 start)
+{
+  const Dolphin3DS::Storage::CardUse use = Dolphin3DS::Storage::TakeCardUse();
+  NOTICE_LOG_FMT(
+      COMMON, "{} took {} ms, of it the SD card {} ms for {} requests, up to {} ms for one: {}",
+      what, osGetTime() - start, use.time_ms, use.num_answers, use.longest_ms, use.longest);
+}
+
+bool s_is_ready_for_games = false;
+
+// Does what the first game needs, but not the list of games. Returns false if something is missing.
+// (Tools/Dolphin3DS/elf/start.cpp looks for this function in the finished app.)
+[[gnu::noinline]] bool PrepareForGames(const WindowSystemInfo& wsi)
+{
+  if (s_is_ready_for_games)
+    return true;
+  const u64 start = osGetTime();
+  // (What the list of games has asked for isn't a part of this.)
+  Dolphin3DS::Storage::TakeCardUse();
+  if (!Dolphin3DS::Storage::MountBundledFiles())
+  {
+    ERROR_LOG_FMT(COMMON, "Dolphin's own files are missing. Install the CIA of Dolphin3DS again, "
+                          "which has them inside.");
+    return false;
+  }
+  ConfigLoaders::LoadSYSCONF();
+  UICommon::InitControllers(wsi);
+  LogCardUse("Getting ready for games", start);
+  s_is_ready_for_games = true;
+  return true;
+}
+
+void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& wsi)
 {
   namespace Menu = Dolphin3DS::Menu;
   auto& system = Core::System::GetInstance();
@@ -628,13 +668,14 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   });
   std::optional<GameMonitor> monitor(std::in_place, system, entry);
 
+  Dolphin3DS::LogFile::Open();
+  const u32 code_checksum = Dolphin3DS::CodeInfo::GetChecksum();
   NOTICE_LOG_FMT(
       COMMON,
       "Dolphin3DS, code {:08x}: video on core {}, sound, disc reads and the like on core "
       "{}",
       code_checksum, std::max(Common::CTR::GetVideoCore(), 0),
       std::max(Common::CTR::GetHelperCore(), 0));
-  Dolphin3DS::LogCpuSpeed();
 
   s_stop_requested = false;
   // Draw at least every fourth frame.
@@ -643,7 +684,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   JitArm11::SetCodeFile(GetCacheFile(entry, "JIT"), code_checksum);
 
   Common::CTR::BackgroundLog::Start();
-  if (!BootManager::BootCore(system, std::move(boot), wsi))
+  if (!PrepareForGames(wsi) || !BootManager::BootCore(system, std::move(boot), wsi))
   {
     Common::CTR::BackgroundLog::Stop();
     monitor.reset();
@@ -682,11 +723,12 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     const auto trace = Dolphin3DS::TraceReport::Take(num_trace_entries);
     JitArm11::RequestProfile();
     load_report.Log(get_progress());
+    LogMemoryUse();
     Dolphin3DS::TraceReport::Log(trace);
     next_profile = osGetTime() + PROFILE_INTERVAL_MS;
   };
   bool is_frozen = false;
-  size_t logged_heap_use = 0;
+  size_t logged_heap_size = 0;
   std::array<u32, 3> last_input_counts{
       Common::CTR::InputDebug::s_device_reads.load(std::memory_order_relaxed),
       Common::CTR::InputDebug::s_gc_polls.load(std::memory_order_relaxed),
@@ -729,7 +771,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
         JitArm11::RequestGameState(true);
         log_profile(NUM_TRACE_ENTRIES);
       }
-      LogMemoryUse(&logged_heap_use);
+      LogHeapGrowth(&logged_heap_size);
       LogInput(entry.platform == "Wii", double(now - last_tick) / 1000.0, &last_input_counts);
       last_tick = now;
     }
@@ -776,17 +818,15 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   }
 }
 
+// Does only what the list of games needs: the SD card takes several milliseconds for each request.
 // Returns false (with an error message on the screen) if Dolphin can't run.
-bool StartDolphin(const WindowSystemInfo& wsi)
+bool StartDolphin(u64 start)
 {
   namespace Settings = Dolphin3DS::Settings;
   namespace Storage = Dolphin3DS::Storage;
-  const u64 start = osGetTime();
   std::string error;
   {
-    Dolphin3DS::BusyScreen screen("Starting");
-    // Dolphin's Sys files.
-    Storage::MountBundledFiles();
+    Dolphin3DS::BusyScreen screen("Starting", Dolphin3DS::BusyScreen::Appears::Later);
     screen.SetStep("Looking at the folders on the SD card");
     // An earlier build may have set them up (unpacked Sys/, data in User/).
     Storage::MigrateOldLayout([&screen](const std::string& text) { screen.SetStep(text); });
@@ -796,17 +836,14 @@ bool StartDolphin(const WindowSystemInfo& wsi)
       Dolphin3DS::ThreadHooks::Initialize();
       UICommon::SetUserDirectory(Settings::UserDir());
       Settings::ApplyUserLayout();
-      Settings::PrepareLogFile();
+      // Dolphin looks for more files with settings than there are.
+      Storage::LookInto(Settings::ConfigDir());
       UICommon::Init();
-      Settings::EnableLogFile();
+      Dolphin3DS::LogFile::ListenToLog();
       Dolphin3DS::Messages::ListenToLog();
       Settings::ApplyDefaultsOnce();
-      screen.SetStep("Getting the controls ready");
-      UICommon::InitControllers(wsi);
       Dolphin3DS::Present::Initialize();
-      const Storage::CardUse card_use = Storage::GetCardUse();
-      NOTICE_LOG_FMT(COMMON, "Dolphin3DS started in {} ms. The SD card took {} ms for {} requests",
-                     osGetTime() - start, card_use.time_ms, card_use.num_answers);
+      LogCardUse("The start of Dolphin3DS", start);
       return true;
     }
   }
@@ -817,14 +854,18 @@ bool StartDolphin(const WindowSystemInfo& wsi)
 void StopDolphin()
 {
   Dolphin3DS::Present::Shutdown();
-  UICommon::ShutdownControllers();
+  if (s_is_ready_for_games)
+    UICommon::ShutdownControllers();
   UICommon::Shutdown();
-  Dolphin3DS::Storage::RemoveUnusedFolders();
+  // Only games make Dolphin create folders.
+  if (s_is_ready_for_games)
+    Dolphin3DS::Storage::RemoveUnusedFolders();
   Dolphin3DS::Storage::UnmountBundledFiles();
+  s_is_ready_for_games = false;
 }
 
 // Shows the menu until the user starts a game, which is returned, or leaves Dolphin3DS.
-std::optional<Dolphin3DS::GameList::Entry> ChooseGame(std::string_view about)
+std::optional<Dolphin3DS::GameList::Entry> ChooseGame()
 {
   if (Dolphin3DS::Storage::WasCardFull())
   {
@@ -834,7 +875,7 @@ std::optional<Dolphin3DS::GameList::Entry> ChooseGame(std::string_view about)
         "or you can lose your progress in games.",
         {"A", "OK"}, KEY_A);
   }
-  return Dolphin3DS::Menu::ChooseGame(about);
+  return Dolphin3DS::Menu::ChooseGame();
 }
 }  // namespace
 
@@ -848,6 +889,7 @@ void RequestStop()
 
 int main()
 {
+  const u64 start = osGetTime();
   Dolphin3DS::Storage::WatchCard();
   Dolphin3DS::Display::Initialize();
   Dolphin3DS::Fatal::Install();
@@ -856,19 +898,12 @@ int main()
   // New 3DS: 804 MHz and the L2 cache.
   osSetSpeedupEnable(true);
 
-  const Dolphin3DS::MemoryMode::MemoryInfo memory = Dolphin3DS::MemoryMode::Query();
-  WindowSystemInfo wsi;
-  wsi.type = WindowSystemType::Headless;
-  if (CheckMemoryMode(memory) && StartDolphin(wsi))
+  if (CheckMemoryMode(Dolphin3DS::MemoryMode::Query()) && StartDolphin(start))
   {
-    const u32 code_checksum = Dolphin3DS::CodeInfo::GetChecksum();
-    const std::string about =
-        fmt::format("GameCube and Wii games on the New 3DS, made from the emulator Dolphin.\n\n"
-                    "Build {:08x}\n{} MB of memory\n\ngithub.com/adh64/Dolphin3DS\n"
-                    "discord.gg/BSwpVhjmMV",
-                    code_checksum, memory.app_region_size >> 20);
-    while (const std::optional<Dolphin3DS::GameList::Entry> game = ChooseGame(about))
-      RunGame(*game, wsi, code_checksum);
+    WindowSystemInfo wsi;
+    wsi.type = WindowSystemType::Headless;
+    while (const std::optional<Dolphin3DS::GameList::Entry> game = ChooseGame())
+      RunGame(*game, wsi);
     StopDolphin();
   }
 

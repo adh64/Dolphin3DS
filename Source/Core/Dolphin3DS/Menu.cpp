@@ -12,8 +12,10 @@
 
 #include "Common/CTR/CTRInclude.h"
 #include "Dolphin3DS/BusyScreen.h"
+#include "Dolphin3DS/CodeInfo.h"
 #include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Fatal.h"
+#include "Dolphin3DS/MemoryMode.h"
 #include "Dolphin3DS/Settings.h"
 #include "Dolphin3DS/Storage.h"
 #include "Dolphin3DS/UI/ScrollList.h"
@@ -39,7 +41,15 @@ enum class Row
   About,
 };
 
-std::vector<UI::Setting> MakeSettings(std::string_view about)
+std::string DescribeBuild()
+{
+  return fmt::format("GameCube and Wii games on the New 3DS, made from the emulator Dolphin.\n\n"
+                     "Build {:08x}\n{} MB of memory\n\ngithub.com/adh64/Dolphin3DS\n"
+                     "discord.gg/BSwpVhjmMV",
+                     CodeInfo::GetChecksum(), MemoryMode::Query().app_region_size >> 20);
+}
+
+std::vector<UI::Setting> MakeSettings()
 {
   return {
       {.icon = UI::Icon::Cpu,
@@ -75,7 +85,7 @@ std::vector<UI::Setting> MakeSettings(std::string_view about)
        .action = "Reset"},
       {.icon = UI::Icon::Info,
        .name = "About Dolphin3DS",
-       .description = std::string(about),
+       .description = DescribeBuild(),
        .action = ""},
   };
 }
@@ -145,8 +155,8 @@ bool WaitForInput()
 class MainMenu
 {
 public:
-  explicit MainMenu(std::string_view about)
-      : m_about(about), m_game_list(UI::LIST_AREA, UI::GAME_ROW_HEIGHT),
+  MainMenu()
+      : m_game_list(UI::LIST_AREA, UI::GAME_ROW_HEIGHT),
         m_setting_list(UI::LIST_AREA, UI::SETTING_ROW_HEIGHT)
   {
   }
@@ -202,7 +212,7 @@ private:
     m_games.clear();
     ShowWelcome();
     {
-      BusyScreen screen("Looking for games");
+      BusyScreen screen("Looking for games", BusyScreen::Appears::Later);
       m_games = GameList::Scan(m_games_folder,
                                [&screen](const std::string& name) { screen.SetStep(name); });
     }
@@ -231,7 +241,7 @@ private:
 
     if (button == UI::ListButton::Settings)
     {
-      m_settings = MakeSettings(m_about);
+      m_settings = MakeSettings();
       m_setting_list.SetSize(m_settings.size());
       m_page = Page::Settings;
       m_top_changed = m_bottom_changed = true;
@@ -316,7 +326,7 @@ private:
     {
       const BusyScreen screen("Resetting the settings");
       Settings::RestoreDefaults();
-      m_settings = MakeSettings(m_about);
+      m_settings = MakeSettings();
     }
     m_top_changed = m_bottom_changed = true;
     return Result::Continue;
@@ -356,7 +366,6 @@ private:
     }
   }
 
-  std::string_view m_about;
   std::string m_games_folder = Settings::GamesDir();
   Page m_page = Page::Games;
   std::vector<GameList::Entry> m_games;
@@ -370,9 +379,9 @@ private:
 };
 }  // namespace
 
-std::optional<GameList::Entry> ChooseGame(std::string_view about)
+std::optional<GameList::Entry> ChooseGame()
 {
-  return MainMenu(about).Run();
+  return MainMenu().Run();
 }
 
 void ShowWelcome()

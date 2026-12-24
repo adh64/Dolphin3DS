@@ -23,22 +23,84 @@
 #include "Core/Config/SYSCONFSettings.h"
 #include "Core/ConfigLoaders/IsSettingSaveable.h"
 #include "Core/ConfigManager.h"
+#include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/USB/Bluetooth/BTBase.h"
 #include "Core/SysConf.h"
 #include "Core/System.h"
+#include "Core/WiiRoot.h"
 
 static bool s_sysconf_controlled_by_guest = false;
+static bool s_guest_can_change_sysconf = false;
+#ifdef __3DS__
+static bool s_is_sysconf_loaded = false;
+#else
+static bool s_is_sysconf_loaded = true;
+#endif
 static std::recursive_mutex s_sysconf_lock;
 
 namespace ConfigLoaders
 {
+static void LoadFromSYSCONF(Config::Layer* layer)
+{
+  std::lock_guard lock(s_sysconf_lock);
+  if (s_sysconf_controlled_by_guest)
+    return;
+
+  // Not an IOS::HLE::Kernel: that one would also create the folders of a Wii and empty the one for
+  // temporary files, and changes take even longer than reading on an SD card.
+  SysConf sysconf{IOS::HLE::FS::MakeFileSystem(IOS::HLE::FS::Location::Configured)};
+  for (const Config::SYSCONFSetting& setting : Config::SYSCONF_SETTINGS)
+  {
+    std::visit(
+        [&](auto* info) {
+          const Config::Location location = info->GetLocation();
+          const std::string key = location.section + "." + location.key;
+          if (setting.type == SysConf::Entry::Type::Long)
+          {
+            layer->Set(location, sysconf.GetData<u32>(key, info->GetDefaultValue()));
+          }
+          else if (setting.type == SysConf::Entry::Type::Byte)
+          {
+            layer->Set(location, sysconf.GetData<u8>(key, info->GetDefaultValue()));
+          }
+          else if (setting.type == SysConf::Entry::Type::BigArray)
+          {
+            // Somewhat hacky support for IPL.SADR. The setting only stores the
+            // first 4 bytes even thought the SYSCONF entry is much bigger.
+            u32 value = info->GetDefaultValue();
+            SysConf::Entry* entry = sysconf.GetEntry(key);
+            if (entry)
+            {
+              std::memcpy(&value, entry->bytes.data(), std::min(entry->bytes.size(), sizeof(u32)));
+            }
+            layer->Set(location, value);
+          }
+        },
+        setting.config_info);
+  }
+}
+
+void LoadSYSCONF()
+{
+  {
+    std::lock_guard lock(s_sysconf_lock);
+    if (s_is_sysconf_loaded)
+      return;
+    s_is_sysconf_loaded = true;
+    Core::RestoreWiiSettings(Core::RestoreReason::CrashRecovery);
+    Config::GetLayer(Config::LayerType::Base)->LoadMore(LoadFromSYSCONF);
+  }
+  Config::OnConfigChanged();
+}
+
 void TransferSYSCONFControlToGuest()
 {
   std::lock_guard lock(s_sysconf_lock);
 
   ASSERT(!s_sysconf_controlled_by_guest);
   s_sysconf_controlled_by_guest = true;
+  s_guest_can_change_sysconf = Core::System::GetInstance().IsWii();
 }
 
 void TransferSYSCONFControlFromGuest(WriteBackChangedValues write_back_changed_values)
@@ -48,7 +110,7 @@ void TransferSYSCONFControlFromGuest(WriteBackChangedValues write_back_changed_v
   ASSERT(s_sysconf_controlled_by_guest);
   s_sysconf_controlled_by_guest = false;
 
-  if (write_back_changed_values == WriteBackChangedValues::No)
+  if (write_back_changed_values == WriteBackChangedValues::No || !s_guest_can_change_sysconf)
     return;
 
   // SYSCONF can be modified during emulation by the user and internally, which makes it
@@ -62,8 +124,7 @@ void TransferSYSCONFControlFromGuest(WriteBackChangedValues write_back_changed_v
 
   // This layer contains the new SYSCONF settings (including any temporary settings).
   Config::Layer temp_layer(Config::LayerType::Base);
-  // Use a separate loader so the temp layer doesn't automatically save
-  GenerateBaseConfigLoader()->Load(&temp_layer);
+  LoadFromSYSCONF(&temp_layer);
 
   for (const auto& setting : Config::SYSCONF_SETTINGS)
   {
@@ -150,7 +211,8 @@ public:
         &Config::MAIN_MEMORY_CARD_SIZE.GetLocation(),
     };
 
-    LoadFromSYSCONF(layer);
+    if (s_is_sysconf_loaded)
+      LoadFromSYSCONF(layer);
     for (const auto& system : system_to_ini)
     {
       Common::IniFile ini;
@@ -178,7 +240,8 @@ public:
 
   void Save(Config::Layer* layer) override
   {
-    SaveToSYSCONF(layer->GetLayer(), SkipIfControlledByGuest::Yes);
+    if (s_is_sysconf_loaded)
+      SaveToSYSCONF(layer->GetLayer(), SkipIfControlledByGuest::Yes);
 
     std::map<Config::System, Common::IniFile> inis;
     std::map<Config::System, std::string> old_contents;
@@ -232,47 +295,6 @@ public:
       // Most files stay the same, and writing one takes long on an SD card.
       if (inis[system.first].GetFileContents() != old_contents[system.first])
         inis[system.first].Save(File::GetUserPath(system.second));
-    }
-  }
-
-private:
-  void LoadFromSYSCONF(Config::Layer* layer)
-  {
-    std::lock_guard lock(s_sysconf_lock);
-    if (s_sysconf_controlled_by_guest)
-      return;
-
-    IOS::HLE::Kernel ios;
-    SysConf sysconf{ios.GetFS()};
-    for (const Config::SYSCONFSetting& setting : Config::SYSCONF_SETTINGS)
-    {
-      std::visit(
-          [&](auto* info) {
-            const Config::Location location = info->GetLocation();
-            const std::string key = location.section + "." + location.key;
-            if (setting.type == SysConf::Entry::Type::Long)
-            {
-              layer->Set(location, sysconf.GetData<u32>(key, info->GetDefaultValue()));
-            }
-            else if (setting.type == SysConf::Entry::Type::Byte)
-            {
-              layer->Set(location, sysconf.GetData<u8>(key, info->GetDefaultValue()));
-            }
-            else if (setting.type == SysConf::Entry::Type::BigArray)
-            {
-              // Somewhat hacky support for IPL.SADR. The setting only stores the
-              // first 4 bytes even thought the SYSCONF entry is much bigger.
-              u32 value = info->GetDefaultValue();
-              SysConf::Entry* entry = sysconf.GetEntry(key);
-              if (entry)
-              {
-                std::memcpy(&value, entry->bytes.data(),
-                            std::min(entry->bytes.size(), sizeof(u32)));
-              }
-              layer->Set(location, value);
-            }
-          },
-          setting.config_info);
     }
   }
 };

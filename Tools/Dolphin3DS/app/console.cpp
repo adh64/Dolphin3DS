@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <sys/iosupport.h>
@@ -66,6 +67,11 @@ u32 s_repeat_interval = 15;
 u32 s_repeat_countdown = 0;
 u32 s_repeated_keys = 0;
 
+bool s_has_bundled_files = true;
+bool s_has_memory_for_threads = true;
+// The device "romfs:".
+const devoptab_t* s_bundled_files = nullptr;
+
 int GetBytesPerPixel(GSPGPU_FramebufferFormat format)
 {
   return format == GSP_RGBA8_OES ? 4 : format == GSP_BGR8_OES ? 3 : 2;
@@ -90,6 +96,16 @@ void SetMemory(u32 megabytes)
   if (config == MAP_FAILED)
     std::abort();
   config->memregion_sz[0] = megabytes << 20;
+}
+
+void SetBundledFiles(bool exist)
+{
+  s_has_bundled_files = exist;
+}
+
+void SetMemoryForThreads(bool exists)
+{
+  s_has_memory_for_threads = exists;
 }
 
 void Start(std::function<void()> script)
@@ -416,6 +432,8 @@ u32 linearSpaceFree()
 
 Thread threadCreate(ThreadFunc function, void* arg, size_t, int, int, bool)
 {
+  if (!s_has_memory_for_threads)
+    return nullptr;
   return reinterpret_cast<Thread>(new std::thread(function, arg));
 }
 
@@ -476,17 +494,33 @@ void __sync_fini()
 // The files of the CIA are a folder here, next to the one for the SD card.
 Result romfsMountSelf(const char*)
 {
+  if (!s_has_bundled_files)
+    return -1;
+  if (s_bundled_files)
+    Fail("The CIA's files were mounted twice");
+  // Its functions aren't called here, as the folder has the name "romfs:".
+  static const devoptab_t s_device{
+      .name = "romfs",
+      .open_r = [](_reent*, void*, const char*, int, int) { return -1; },
+      .stat_r = [](_reent*, const char*, struct stat*) { return -1; },
+      .diropen_r = [](_reent*, DIR_ITER*, const char*) -> DIR_ITER* { return nullptr; },
+  };
+  s_bundled_files = &s_device;
   return 0;
 }
 
 Result romfsUnmount(const char*)
 {
+  if (!s_bundled_files)
+    Fail("The CIA's files weren't mounted");
+  s_bundled_files = nullptr;
   return 0;
 }
 
-const devoptab_t* GetDeviceOpTab(const char*)
+// (The SD card is also just a folder here.)
+const devoptab_t* GetDeviceOpTab(const char* name)
 {
-  return nullptr;
+  return std::strcmp(name, "romfs:") == 0 ? s_bundled_files : nullptr;
 }
 
 int AddDevice(const devoptab_t*)

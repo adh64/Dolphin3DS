@@ -27,8 +27,13 @@ const Config::Info<bool> LOGGER_WRITE_TO_CONSOLE{
     {Config::System::Logger, "Options", "WriteToConsole"}, true};
 const Config::Info<bool> LOGGER_WRITE_TO_WINDOW{
     {Config::System::Logger, "Options", "WriteToWindow"}, true};
+#ifdef __3DS__
+constexpr LogLevel DEFAULT_VERBOSITY = LogLevel::LWARNING;
+#else
+constexpr LogLevel DEFAULT_VERBOSITY = LogLevel::LNOTICE;
+#endif
 const Config::Info<LogLevel> LOGGER_VERBOSITY{{Config::System::Logger, "Options", "Verbosity"},
-                                              LogLevel::LNOTICE};
+                                              DEFAULT_VERBOSITY};
 
 class FileLogListener : public LogListener
 {
@@ -147,8 +152,11 @@ LogManager::LogManager()
   m_log[LogType::WIIMOTE] = {"Wiimote", "Wii Remote"};
   m_log[LogType::WII_IPC] = {"WII_IPC", "WII IPC"};
 
+#ifndef __3DS__
+  // (Dolphin3DS has its own: there, just opening a file takes long.)
   RegisterListener(LogListener::FILE_LISTENER,
                    std::make_unique<FileLogListener>(File::GetUserPath(F_MAINLOG_IDX)));
+#endif
   RegisterListener(LogListener::CONSOLE_LISTENER, std::make_unique<ConsoleListener>());
 
   // Set up log listeners
@@ -298,8 +306,11 @@ void LogManager::Init()
 
 void LogManager::Shutdown()
 {
+#ifndef __3DS__
+  // (Nobody can change them there.)
   if (s_log_manager)
     s_log_manager->SaveSettings();
+#endif
   s_log_manager.reset();
 }
 }  // namespace Common::Log

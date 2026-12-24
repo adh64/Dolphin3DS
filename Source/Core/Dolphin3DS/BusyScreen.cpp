@@ -25,27 +25,29 @@ constexpr size_t STACK_SIZE = 32 * 1024;
 // Everything else on that core is more urgent.
 constexpr int PRIORITY = 0x35;
 constexpr std::chrono::milliseconds TIME_PER_PICTURE(50);
+// What's done by then doesn't need a screen.
+constexpr std::chrono::milliseconds SHORT_TIME(500);
 // No step takes this long if everything is all right.
 constexpr u64 SLOW_STEP_MS = 10'000;
 
-// What the main thread does, for somebody who knows the source code.
-std::string DescribeMainThread(u64 now, u64 step_start)
+// What the main thread is waiting for, with a line for somebody who has the source code.
+std::string DescribeMainThread(u64 now)
 {
-  static const u32 s_checksum = CodeInfo::GetChecksum();
-  std::string text =
-      fmt::format("Build {:08x}, {} s so far\n", s_checksum, (now - step_start) / 1000);
-  if (const Storage::CardAccess access = Storage::GetLastCardAccess(); access.stack)
-  {
-    const u64 seconds = (now - access.time) / 1000;
-    text += access.is_waiting ? fmt::format("{}: no answer for {} s\n", access.what, seconds) :
-                                fmt::format("{}: done, {} s ago\n", access.what, seconds);
-    text += fmt::format("Called from {}\n", CodeInfo::DescribeCalls(access.stack));
-  }
-  return text;
+  const u32 checksum = CodeInfo::GetChecksum();
+  const Storage::CardAccess access = Storage::GetLastCardAccess();
+  if (!access.stack)
+    return fmt::format("For the developers: build {:08x}\n", checksum);
+  const u64 seconds = (now - access.time) / 1000;
+  return fmt::format("{}: {}.\nFor the developers: build {:08x}, {}\n", access.what,
+                     access.is_waiting ?
+                         fmt::format("the SD card hasn't answered for {} seconds", seconds) :
+                         fmt::format("the SD card was done with that {} seconds ago", seconds),
+                     checksum, CodeInfo::DescribeCalls(access.stack));
 }
 }  // namespace
 
-BusyScreen::BusyScreen(std::string title) : m_title(std::move(title)), m_step_start(osGetTime())
+BusyScreen::BusyScreen(std::string title, Appears appears)
+    : m_title(std::move(title)), m_appears(appears), m_step_start(osGetTime())
 {
   m_thread = threadCreate([](void* screen) { static_cast<BusyScreen*>(screen)->Run(); }, this,
                           STACK_SIZE, PRIORITY, Common::CTR::GetHelperCore(), false);
@@ -77,6 +79,8 @@ void BusyScreen::SetStep(std::string step)
 
 void BusyScreen::Run()
 {
+  if (m_appears == Appears::Later && m_is_done.WaitFor(SHORT_TIME))
+    return;
   do
   {
     Draw();
@@ -100,7 +104,7 @@ void BusyScreen::Draw()
       text += '\n';
     text += "This takes longer than usual. If it doesn't go on, a photo of this screen would help.";
     // (What doesn't fit on the screen is left out.)
-    details = DescribeMainThread(now, step_start) + Messages::GetAlerts();
+    details = DescribeMainThread(now) + Messages::GetAlerts();
   }
   UI::DrawBusyMessage(Display::Picture(Display::Screen::Bottom).GetCanvas(),
                       {.icon = UI::Icon::Wait,

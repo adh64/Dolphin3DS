@@ -16,8 +16,8 @@
 namespace Dolphin3DS::Menu
 {
 // Shows the games and the settings until the user starts a game, which is returned, or leaves
-// Dolphin3DS. `about` is a text about this build.
-std::optional<GameList::Entry> ChooseGame(std::string_view about);
+// Dolphin3DS.
+std::optional<GameList::Entry> ChooseGame();
 
 // The top screen, without a game and with one.
 void ShowWelcome();

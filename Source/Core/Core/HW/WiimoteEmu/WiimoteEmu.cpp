@@ -82,7 +82,10 @@ void Wiimote::Reset()
   // TODO: This feels sketchy, this needs to properly handle the case where the load and the write
   // happen under different Wii Roots and/or determinism modes.
 
-  std::string eeprom_file = (File::GetUserPath(D_SESSION_WIIROOT_IDX) + "/" + GetName() + ".bin");
+  const std::string wii_root = File::GetUserPath(D_SESSION_WIIROOT_IDX);
+  // Without a Wii root, nothing is running yet, and there are no files either.
+  const bool has_files = !want_determinism && !wii_root.empty();
+  std::string eeprom_file = wii_root + "/" + GetName() + ".bin";
   if (!want_determinism && m_eeprom_dirty)
   {
     // Write out existing EEPROM
@@ -96,7 +99,7 @@ void Wiimote::Reset()
   }
   m_eeprom = {};
 
-  if (!want_determinism && File::Exists(eeprom_file))
+  if (has_files && File::Exists(eeprom_file))
   {
     // Read existing EEPROM
     std::ifstream file;
@@ -151,8 +154,8 @@ void Wiimote::Reset()
         0x00, 0x00, 0x66, 0x99, 0x77, 0x88, 0x00, 0x00, 0x2B, 0x01, 0xE8, 0x13};
     m_eeprom.unk_2 = EEPROM_DATA_16D0;
 
-    std::string mii_file = File::GetUserPath(D_SESSION_WIIROOT_IDX) + "/mii.bin";
-    if (File::Exists(mii_file))
+    std::string mii_file = wii_root + "/mii.bin";
+    if (!wii_root.empty() && File::Exists(mii_file))
     {
       // Import from the existing mii.bin file, if present
       std::ifstream file;

@@ -88,6 +88,13 @@ void Layer::Save()
   m_is_dirty = false;
 }
 
+void Layer::LoadMore(const std::function<void(Layer*)>& load)
+{
+  const bool was_dirty = m_is_dirty;
+  load(this);
+  m_is_dirty = was_dirty;
+}
+
 LayerType Layer::GetLayer() const
 {
   return m_layer;

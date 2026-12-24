@@ -238,6 +238,8 @@ if(NINTENDO_3DS)
   list(REMOVE_ITEM _common_sources MemoryUtil.cpp)
   set_target_properties(common PROPERTIES SOURCES "${_common_sources}")
   target_sources(common PRIVATE
+    CTR/BackgroundFile.cpp
+    CTR/BackgroundFile.h
     CTR/BackgroundLog.cpp
     CTR/BackgroundLog.h
     CTR/CodeMemory.cpp

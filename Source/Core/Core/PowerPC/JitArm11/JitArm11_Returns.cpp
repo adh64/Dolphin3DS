@@ -11,7 +11,7 @@
 // - CheckCall looks at the code after each call before it runs for the first time, in a block or in
 //   the interpreter. If that reads an undefined register, or returns from an exception with it,
 //   that register is stored at the returns of the function that was called, or at all returns if
-//   that isn't known.
+//   that isn't known. Blocks that have left it out until then are erased.
 // - The stores are only left out if the function returns to where it was called from. A jump to
 //   anywhere else through LR does them (see EmitReturnExit).
 // - What a function has loaded from memory and not used counts as needed: it gives a thread its
@@ -304,33 +304,44 @@ JitArm11::LiveSet JitArm11::LiveAt(const BlockExit& exit) const
 }
 
 // What may be needed after the return instruction at address.
-JitArm11::LiveSet JitArm11::LiveAfterReturn(u32 address) const
+JitArm11::LiveSet JitArm11::LiveAfterReturn(u32 address)
 {
-  const auto it = m_more_after_return.find(address);
-  return it == m_more_after_return.end() ? m_live_after_return : m_live_after_return | it->second;
+  LiveSet live = m_live_after_return;
+  if (const auto it = m_more_after_return.find(address); it != m_more_after_return.end())
+    live |= it->second;
+  m_undefined |= ~live;
+  return live;
 }
 
 // --- The calling convention ---
 
-// Called before a block is compiled, and so before its calls run. Returns false if code that was
-// compiled before may have left out stores that are needed after all.
-bool JitArm11::CheckCalls()
+// Called before a block is compiled, and so before its calls run.
+void JitArm11::CheckCalls()
 {
   m_calls.clear();
-  bool is_fine = true;
   for (u32 i = 0; i < code_block.m_num_instructions; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
     if (!SetsLR(op.inst) || op.branchTo == op.address + 4)
       continue;
     m_calls.push_back(op.address);
-    if (m_follows_convention && !IsDebuggingEnabled() && !CheckCall(op.inst, op.address))
-      is_fine = false;
+    if (m_follows_convention && !IsDebuggingEnabled())
+      CheckCall(op.inst, op.address);
   }
-  return is_fine;
 }
 
-// The same for the call at address.
+// Before a block is used again: other code may come after its calls now. If this returns false, the
+// block may have been erased.
+bool JitArm11::CheckCallsOf(const JitBlock& block)
+{
+  return !m_follows_convention || std::ranges::all_of(block.calls, [this](u32 call) {
+    const u32 address = call & ~CHECKED_DRAW_CALL;
+    return CheckCall(analyzer.ReadInstruction(address).hex, address);
+  });
+}
+
+// For the call at address. Returns false if functions return more than what was known, which erases
+// the blocks that leave it out.
 bool JitArm11::CheckCall(UGeckoInstruction inst, u32 address)
 {
   CheckedCall& checked_call = m_checked_calls[(address / 4) % m_checked_calls.size()];
@@ -370,14 +381,37 @@ bool JitArm11::CheckCall(UGeckoInstruction inst, u32 address)
     m_live_after_return |= reads;
     is_news = !reads.IsEmpty();
   }
-  if (is_news)
+  if (!is_news)
+    return true;
+  const u32 num_erased = EraseBlocksThatLeaveOut(reads, function ? &*function : nullptr);
+  NOTICE_LOG_FMT(DYNA_REC,
+                 "JitArm11: the code after the call at {:08x} uses more than what functions "
+                 "usually return ({:x} {:x}, {} function). {} blocks have left that out",
+                 address, reads.regs, reads.fprs, function ? "this" : "any", num_erased);
+  return false;
+}
+
+// Erases the blocks that leave out one of these registers where a function returns, or any function
+// if it isn't given. Returns how many that were.
+u32 JitArm11::EraseBlocksThatLeaveOut(const LiveSet& registers, const SimpleFunction* function)
+{
+  // (A block depends on all code that was looked at for it.)
+  std::vector<u32> returns;
+  if (function)
   {
-    NOTICE_LOG_FMT(DYNA_REC,
-                   "JitArm11: the code after the call at {:08x} uses more than what functions "
-                   "usually return ({:x} {:x}, {} function)",
-                   address, reads.regs, reads.fprs, function ? "this" : "any");
+    for (const u32 address : function->returns)
+    {
+      if (const auto translated = m_mmu.JitCache_TranslateAddress(address); translated.valid)
+        returns.push_back(translated.address);
+    }
   }
-  return !is_news;
+  const u32 mask = GetUndefinedMask(registers);
+  return EraseBlocks([&](const JitBlock& block) {
+    return (block.undefined_after_returns & mask) != 0 &&
+           (!function || std::ranges::any_of(returns, [&block](u32 address) {
+             return block.physical_addresses.contains(address);
+           }));
+  });
 }
 
 // Called when the interpreter has run a branch at address that was taken. If that was a call, the
@@ -391,8 +425,8 @@ void JitArm11::CheckInterpretedCall(u32 address)
     return;
   analyzer.ForgetInstructions();
   const UGeckoInstruction inst = analyzer.ReadInstruction(address).hex;
-  if (SetsLR(inst) && !CheckCall(inst, address))
-    ClearCache();
+  if (SetsLR(inst))
+    CheckCall(inst, address);
 }
 
 // Which of these registers the code at address reads before it overwrites them, as far as a look at

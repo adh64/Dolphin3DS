@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -12,10 +13,10 @@
 
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
+#include "Common/Config/Layer.h"
 #include "Common/FileUtil.h"
 #include "Common/IniFile.h"
 #include "Common/Logging/Log.h"
-#include "Common/Logging/LogManager.h"
 
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
@@ -38,16 +39,6 @@ const Config::Info<bool> SHOW_DETAILS{{Config::System::Main, "Dolphin3DS", "Show
 std::string RootDir()
 {
   return DOLPHIN_3DS_ROOT_DIR DIR_SEP;
-}
-
-std::string SysDir()
-{
-  return File::GetSysDirectory();
-}
-
-bool SysIsBundled()
-{
-  return SysDir().starts_with("romfs:");
 }
 
 std::string UserDir()
@@ -114,31 +105,8 @@ void ApplyUserLayout()
   File::SetUserPath(D_RESOURCEPACK_IDX, load + RESOURCEPACK_DIR);
 }
 
-void PrepareLogFile()
-{
-  File::CreateFullPath(File::GetUserPath(D_LOGS_IDX));
-  // Only the last session: the file is reopened for appending and is never rotated.
-  File::Delete(File::GetUserPath(F_MAINLOG_IDX), File::IfAbsentBehavior::NoConsoleWarning);
-}
-
-void EnableLogFile()
-{
-  auto* log_manager = Common::Log::LogManager::GetInstance();
-  for (int type = 0; type < static_cast<int>(Common::Log::LogType::NUMBER_OF_LOGS); ++type)
-    log_manager->SetEnable(static_cast<Common::Log::LogType>(type), true);
-  log_manager->SetConfigLogLevel(Common::Log::LogLevel::LWARNING);
-  log_manager->EnableListener(Common::Log::LogListener::FILE_LISTENER, true);
-}
-
 bool EnsureDirectories(std::string* error)
 {
-  if (!File::IsDirectory(SysDir()) || !File::Exists(SysDir() + GAMESETTINGS_DIR))
-  {
-    *error = "Dolphin's own files are missing. Install the CIA of Dolphin3DS again, which has them "
-             "inside.";
-    return false;
-  }
-
   for (const std::string& dir : {GamesDir(), ConfigDir(), SavesDir(), CacheDir()})
   {
     if (!File::CreateFullPath(dir) && !File::IsDirectory(dir))
@@ -156,13 +124,8 @@ bool EnsureDirectories(std::string* error)
 using ControlMapping = std::initializer_list<std::pair<const char*, std::string>>;
 
 static void WriteControllerProfile(const std::string& path, const std::string& section_name,
-                                   const ControlMapping& mapping, bool overwrite)
+                                   const ControlMapping& mapping)
 {
-  // Dolphin creates these files empty when it saves its settings, so a file alone isn't a profile.
-  Common::IniFile existing;
-  if (!overwrite && existing.Load(path) && existing.Exists(section_name, "Device"))
-    return;
-
   Common::IniFile ini;
   Common::IniFile::Section* const section = ini.GetOrCreateSection(section_name);
   for (const auto& [key, value] : mapping)
@@ -173,7 +136,7 @@ static void WriteControllerProfile(const std::string& path, const std::string& s
 
 // Maps the 3DS controls (InputCommon/ControllerInterface/CTR) to GameCube controller 1. SELECT is
 // kept free for Dolphin3DS itself.
-static void WriteDefaultGCPadProfile(bool overwrite)
+static void WriteDefaultGCPadProfile()
 {
   WriteControllerProfile(File::GetUserPath(F_GCPADCONFIG_IDX), "GCPad1",
                          {
@@ -202,13 +165,12 @@ static void WriteDefaultGCPadProfile(bool overwrite)
                              {"D-Pad/Down", "`D-Pad Down`"},
                              {"D-Pad/Left", "`D-Pad Left`"},
                              {"D-Pad/Right", "`D-Pad Right`"},
-                         },
-                         overwrite);
+                         });
 }
 
 // Emulated Wii Remote 1 with a Nunchuk. The touch screen is the pointer, the C-Stick (New 3DS nub)
 // shakes the remote. SELECT is kept free for Dolphin3DS itself.
-static void WriteDefaultWiimoteProfile(bool overwrite)
+static void WriteDefaultWiimoteProfile()
 {
   WriteControllerProfile(File::GetUserPath(F_WIIPADCONFIG_IDX), "Wiimote1",
                          {
@@ -240,14 +202,19 @@ static void WriteDefaultWiimoteProfile(bool overwrite)
                              {"Nunchuk/Stick/Down", "`Circle Pad Down`"},
                              {"Nunchuk/Stick/Left", "`Circle Pad Left`"},
                              {"Nunchuk/Stick/Right", "`Circle Pad Right`"},
-                         },
-                         overwrite);
+                         });
 }
 
-static void WriteDefaultControls(bool overwrite)
+// In case the files were deleted. (Dolphin has created them empty in the past, so a file alone
+// doesn't mean anything.)
+static void WriteMissingControls()
 {
-  WriteDefaultGCPadProfile(overwrite);
-  WriteDefaultWiimoteProfile(overwrite);
+  // UICommon::Init() has read all files, so this doesn't need the SD card.
+  const std::shared_ptr<Config::Layer> settings = Config::GetLayer(Config::LayerType::Base);
+  if (!settings->Exists({Config::System::GCPad, "GCPad1", "Device"}))
+    WriteDefaultGCPadProfile();
+  if (!settings->Exists({Config::System::WiiPad, "Wiimote1", "Device"}))
+    WriteDefaultWiimoteProfile();
 }
 
 static void SetDefaults()
@@ -308,31 +275,40 @@ void ApplyDefaultsOnce()
   constexpr const char* OLD_MARKERS[] = {"Dolphin3DS.defaults-v2", "Dolphin3DS.speed-v1",
                                          "Dolphin3DS.speed-v2", "Dolphin3DS.jit-v1",
                                          "Dolphin3DS.input-v3"};
-  if (Config::Get(DEFAULTS_VERSION) != CURRENT_VERSION)
+  if (Config::Get(DEFAULTS_VERSION) == CURRENT_VERSION)
   {
-    const bool has_settings = std::ranges::all_of(
-        OLD_MARKERS, [](const char* name) { return File::Exists(ConfigDir() + name); });
-    if (!has_settings)
-      SetDefaults();
-    else if (!Config::Get(Config::MAIN_JIT_CALLING_CONVENTION))  // the compatible JIT of old builds
-      SetGameCode(GameCode::CompatibleJit);
-    Config::SetBase(Config::MAIN_JIT_CALLING_CONVENTION, true);
-    WriteDefaultControls(!has_settings);
-    Config::SetBase(DEFAULTS_VERSION, CURRENT_VERSION);
-    Config::Save();
-    NOTICE_LOG_FMT(COMMON, "Dolphin3DS: {} settings",
-                   has_settings ? "Took over the" : "Wrote the default");
-    for (const char* const name : OLD_MARKERS)
-      File::Delete(ConfigDir() + name, File::IfAbsentBehavior::NoConsoleWarning);
+    WriteMissingControls();
+    return;
   }
-  // In case the files were deleted.
-  WriteDefaultControls(false);
+
+  const bool has_settings = std::ranges::all_of(
+      OLD_MARKERS, [](const char* name) { return File::Exists(ConfigDir() + name); });
+  if (has_settings)
+  {
+    if (!Config::Get(Config::MAIN_JIT_CALLING_CONVENTION))  // the compatible JIT of old builds
+      SetGameCode(GameCode::CompatibleJit);
+    WriteMissingControls();
+  }
+  else
+  {
+    SetDefaults();
+    WriteDefaultGCPadProfile();
+    WriteDefaultWiimoteProfile();
+  }
+  Config::SetBase(Config::MAIN_JIT_CALLING_CONVENTION, true);
+  Config::SetBase(DEFAULTS_VERSION, CURRENT_VERSION);
+  Config::Save();
+  NOTICE_LOG_FMT(COMMON, "Dolphin3DS: {} settings",
+                 has_settings ? "Took over the" : "Wrote the default");
+  for (const char* const name : OLD_MARKERS)
+    File::Delete(ConfigDir() + name, File::IfAbsentBehavior::NoConsoleWarning);
 }
 
 void RestoreDefaults()
 {
   SetDefaults();
-  WriteDefaultControls(true);
+  WriteDefaultGCPadProfile();
+  WriteDefaultWiimoteProfile();
   Config::Save();
   Pad::LoadConfig();
   Wiimote::LoadConfig();

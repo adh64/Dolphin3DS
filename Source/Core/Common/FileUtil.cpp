@@ -363,6 +363,17 @@ bool CopyRegularFile(std::string_view source_path, std::string_view destination_
 {
   DEBUG_LOG_FMT(COMMON, "{}: {} --> {}", __func__, source_path, destination_path);
 
+#ifdef __3DS__
+  // The function below would also copy the file's permissions, and fail because there are none.
+  std::string contents;
+  if (ReadFileToString(std::string(source_path), contents) &&
+      WriteStringToFile(std::string(destination_path), contents))
+  {
+    return true;
+  }
+  ERROR_LOG_FMT(COMMON, "{}: failed {} --> {}", __func__, source_path, destination_path);
+  return false;
+#else
   auto src_path = StringToPath(source_path);
   auto dst_path = StringToPath(destination_path);
   std::error_code error;
@@ -373,6 +384,7 @@ bool CopyRegularFile(std::string_view source_path, std::string_view destination_
                   error.message());
   }
   return copied;
+#endif
 }
 
 // Returns the size of a file (or returns 0 if the path isn't a file that exists)
@@ -821,11 +833,8 @@ static std::string CreateSysDirectoryPath()
   sys_directory = s_android_sys_directory + DIR_SEP;
   ASSERT_MSG(COMMON, !s_android_sys_directory.empty(), "Sys directory has not been set");
 #elif defined(__3DS__)
-  // Dolphin3DS embeds Data/Sys in its CIA's RomFS and reads it in place. The frontend mounts
-  // romfs:/ before anything asks for this path. A Sys folder on the SD card is the fallback.
+  // It's in the RomFS of Dolphin3DS's CIA.
   sys_directory = "romfs:/" SYS_FOLDER_NAME DIR_SEP;
-  if (!IsDirectory(sys_directory + "GameSettings"))
-    sys_directory = DOLPHIN_3DS_ROOT_DIR DIR_SEP SYS_FOLDER_NAME DIR_SEP;
 #else
   const std::string local_sys_directory = GetExeDirectory() + DIR_SEP SYS_FOLDER_NAME DIR_SEP;
   if (IsDirectory(local_sys_directory))

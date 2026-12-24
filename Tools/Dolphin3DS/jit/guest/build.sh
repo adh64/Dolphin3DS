@@ -72,7 +72,7 @@ export -f build random
 
 cd "$out"
 {
-  for program in asmops cache cache2 calls fp indexed integer structs; do
+  for program in asmops cache cache2 calls fp indexed integer returns structs; do
     for settings in "gcc -O0" "gcc -O1" "gcc -O2" "gcc -Os -mmultiple" "gcc -O3 -mmultiple -mupdate" \
       "clang -O1" "clang -O2" "clang -O3"; do
       echo "build programs/$program-${settings// /} $guest/$program.c crt0 $settings"

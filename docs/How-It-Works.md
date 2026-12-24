@@ -42,11 +42,14 @@ list of files it opens, and the reports for the log are left out.
 
 ## The log
 
-`sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log` is about the last session. Its first line names the build, with
-a checksum of its code. Besides Dolphin's warnings and errors, it has these lines:
+`sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log` is about the last session with a game or an error. Its first line
+names the build, with a checksum of its code. A thread on core 3 writes it, so that nothing has to wait for
+the SD card. (If the console itself crashes, the last lines before that may be missing.) Besides Dolphin's
+warnings and errors, it has these lines:
 
 | Lines | What they say |
 | --- | --- |
+| `The start of Dolphin3DS took`, `Getting ready for games took` | How long that was, and how much of it the SD card needed |
 | `Profile:` | After a minute, then every five minutes, and when you stop the game: the speed since the last of these reports, also of every five seconds, what the video core and the emulated CPU spent their time on, how long they waited for each other and why, the busiest pieces of the game's code, where its branches usually lead, and a tree of the functions that call each other with the share of the time that each of them takes |
 | `Game:` | What the game was doing when you stopped it: the CPU's registers, the game's threads, and which functions they were in. If the game looks frozen, because it hasn't shown a new picture for 10 seconds (or for 2 when you stop it), there's more: the lists and objects that it was working with, the code around, how often that ran before it was compiled, and what the game did for the first time just before |
 | `JitArm11:` | How many blocks of compiled code there were from the last session, how many are kept for the next one, and what else the JIT has to say |
@@ -58,14 +61,8 @@ a checksum of its code. Besides Dolphin's warnings and errors, it has these line
 | `EFB copy to` | A copy of the picture that the game needs in its memory. The game has to wait for the video core before each of these |
 | `Invalid read`, `Invalid write` | The game used an address where there's nothing, so the emulator has probably made a mistake somewhere before. With the place in the game's code, the CPU's registers, the functions that led there, their code and the memory around it |
 | `The game went on at` | The game jumped to an address where there's no code. The next lines say what the CPU's registers and the stack looked like, which exceptions and interrupts came last, and which blocks of code ran last |
+| `Memory:` | How much is free, how much Dolphin itself uses (the heap), and in how many pieces the free memory in between is. Each time the heap has grown by 4 MB, also what holds it |
 | `Input:` | Your buttons, on their way from the 3DS to the game |
-| `CPU speed`, `CPU settings` | How many cycles the 3DS's CPU needs for some instructions, and how fast its caches and its memory are |
-
-It also lists what holds Dolphin's memory each time that has grown by 4 MB.
-
-The `CPU speed` lines are measured when the first game starts, which takes about a tenth of a second. They
-show which way of writing fast code really is fast on a 3DS. If the console ever stops there, the next start
-leaves it out (marker `Config/Dolphin3DS.speed-test`; delete it to measure again).
 
 If Dolphin3DS has to stop, it shows the reason and Dolphin's last messages on the bottom screen, and waits
 for START.
@@ -102,11 +99,20 @@ for START.
 * **Frontend** (`Source/Core/Dolphin3DS/`): the console UI, game list, first-run settings, the
   memory mode check, the heap manager, the RomFS mount and SD folder layout (`Storage.cpp`,
   `Settings.cpp`), and the CIA RSF, icon and banner.
-* **SD card:** each request to it takes a few milliseconds, even for a few bytes. So the port reads
-  and writes Dolphin's small files in one go, and leaves files alone that haven't changed. With a full,
-  write-protected or damaged card, nothing is tried again forever. While the app is busy, something
-  moves on the bottom screen, and it names the current step. If a step takes more than 10 seconds, it
-  also says which file it's waiting for and where in the code, so a photo is enough to find the reason.
+* **SD card:** each request to it takes almost 10 milliseconds, even for a few bytes. Looking for a file
+  that isn't there takes two of them, and Dolphin looks for hundreds at its start. So the port
+  * asks what's in a folder once, and remembers it (`CardFolders.cpp`, a layer between the C library and
+    libctru). Nothing else writes to Dolphin's folder while Dolphin3DS runs.
+  * reads and writes small files in one go, and leaves files alone that haven't changed.
+  * only does what the list of games needs at its start. The emulated Wii's folders and settings, the
+    controls and Dolphin's `Sys` folder come with the first game.
+  * lets a thread on core 3 write the log and `fst.bin`, the list of the emulated Wii's files, which
+    changes whenever a game makes or deletes one (`Common/CTR/BackgroundFile.cpp`).
+
+  A folder isn't deleted while it's open: the 3DS doesn't answer that for a long time. With a full,
+  write-protected or damaged card, nothing is tried again forever. While the app is busy, something moves
+  on the bottom screen, and it names the current step. If a step takes more than 10 seconds, it also says
+  which file it's waiting for and where in the code, so a photo is enough to find the reason.
 
 ## Memory
 
@@ -284,9 +290,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     in such a way that others fill these gaps, also across the short exits and the game's memory
     accesses. To have more freedom for that, it takes the ARM CPU's registers in turn.
   * **Code cache:** when its 8 MB are full (6 MB for normal blocks and 2 MB for busy ones), the oldest
-    blocks make room for new ones, a little at a time. The rest stays compiled. After compiling a
-    block, only that block's lines are thrown out of the ARM CPU's instruction cache, and not
-    everything in it (that takes Luma3DS's `svcCustomBackdoor`).
+    blocks make room for new ones, a little at a time. The rest stays compiled. If the game gets to a
+    block again that was dropped, the interpreter runs it 8 more times before it's compiled again:
+    otherwise, code that hardly runs would keep dropping code that the game needs all the time. After
+    compiling a block, only that block's lines are thrown out of the ARM CPU's instruction cache, and
+    not everything in it (that takes Luma3DS's `svcCustomBackdoor`).
   * **Code that comes back:** games load the code of a level or a menu over that of the last one. The
     old code's blocks stay in the code cache, out of use. When the game gets to an address again that
     there's such a block for, the JIT compares checksums of the game's code, and looks at whether
@@ -537,8 +545,7 @@ How it draws:
   vertices and indices, and the texture cache. If a picture has more vertices, the renderer waits for the
   GPU once and then makes more room for them. That size puts the emulated RAM at an address that the JIT can
   work with best. Before the GPU starts, only the parts of it that are new are written from the CPU's
-  cache to the memory. (citro3d does that with the whole heap. Going by the CPU speed test, that takes
-  up to 9 ms.)
+  cache to the memory. (citro3d does that with the whole heap, which takes up to 9 ms.)
 
 ## Ideas for making it faster
 

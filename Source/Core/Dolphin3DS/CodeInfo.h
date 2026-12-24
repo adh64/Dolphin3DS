@@ -10,7 +10,8 @@
 // About the app's own code, for reports about problems.
 namespace Dolphin3DS::CodeInfo
 {
-// Tells builds apart. Tools/Dolphin3DS/code-checksum.py gets the same number from an .elf file.
+// Tells builds apart. Tools/Dolphin3DS/code-checksum.py gets the same number from an .elf file. The
+// first call goes through all of the code, which takes a moment.
 u32 GetChecksum();
 
 // Where the functions whose data is on a stack were called from, the innermost first. `stack` is

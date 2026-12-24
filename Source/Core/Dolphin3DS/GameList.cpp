@@ -8,9 +8,13 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "Common/Align.h"
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/FileSearch.h"
@@ -18,9 +22,11 @@
 #include "Common/Hash.h"
 #include "Common/StringUtil.h"
 #include "Core/TimePlayed.h"
+#include "DiscIO/Blob.h"
 #include "DiscIO/Enums.h"
 #include "DiscIO/Volume.h"
 #include "DiscIO/WiiSaveBanner.h"
+#include "Dolphin3DS/Storage.h"
 #include "Dolphin3DS/UI/Screens.h"
 
 namespace Dolphin3DS::GameList
@@ -110,6 +116,78 @@ std::string GetEnglish(const std::map<DiscIO::Language, std::string>& texts)
   return texts.empty() ? std::string() : texts.begin()->second;
 }
 
+// A disc's title, banner and so on take about twenty small reads, and the SD card about a hundredth
+// of a second for each. Most of them are close to each other.
+class ReadAheadReader final : public DiscIO::BlobReader
+{
+public:
+  explicit ReadAheadReader(std::unique_ptr<DiscIO::BlobReader> reader)
+      : m_reader(std::move(reader)), m_data_size(m_reader->GetDataSize())
+  {
+  }
+
+  DiscIO::BlobType GetBlobType() const override { return m_reader->GetBlobType(); }
+  std::unique_ptr<DiscIO::BlobReader> CopyReader() const override
+  {
+    return std::make_unique<ReadAheadReader>(m_reader->CopyReader());
+  }
+  u64 GetRawSize() const override { return m_reader->GetRawSize(); }
+  u64 GetDataSize() const override { return m_data_size; }
+  DiscIO::DataSizeType GetDataSizeType() const override { return m_reader->GetDataSizeType(); }
+  u64 GetBlockSize() const override { return m_reader->GetBlockSize(); }
+  bool HasFastRandomAccessInBlock() const override
+  {
+    return m_reader->HasFastRandomAccessInBlock();
+  }
+  std::string GetCompressionMethod() const override { return m_reader->GetCompressionMethod(); }
+  std::optional<int> GetCompressionLevel() const override
+  {
+    return m_reader->GetCompressionLevel();
+  }
+  bool SupportsReadWiiDecrypted(u64 offset, u64 size, u64 partition_data_offset) const override
+  {
+    return m_reader->SupportsReadWiiDecrypted(offset, size, partition_data_offset);
+  }
+  bool ReadWiiDecrypted(u64 offset, u64 size, u8* out, u64 partition_data_offset) override
+  {
+    return m_reader->ReadWiiDecrypted(offset, size, out, partition_data_offset);
+  }
+
+  bool Read(u64 offset, u64 size, u8* out) override
+  {
+    const u64 start = Common::AlignDown(offset, PIECE_SIZE);
+    if (offset + size > std::min(start + PIECE_SIZE, m_data_size))
+      return m_reader->Read(offset, size, out);
+
+    auto piece = std::ranges::find(m_pieces, start, &Piece::start);
+    if (piece == m_pieces.end())
+    {
+      std::vector<u8> data(std::min(PIECE_SIZE, m_data_size - start));
+      if (!m_reader->Read(start, data.size(), data.data()))
+        return m_reader->Read(offset, size, out);
+      piece = m_pieces.begin() + m_next_piece;
+      *piece = {.start = start, .data = std::move(data)};
+      m_next_piece = (m_next_piece + 1) % m_pieces.size();
+    }
+    std::memcpy(out, piece->data.data() + (offset - start), size);
+    return true;
+  }
+
+private:
+  struct Piece
+  {
+    u64 start = UINT64_MAX;
+    std::vector<u8> data;
+  };
+
+  static constexpr u64 PIECE_SIZE = 16 * 1024;
+
+  const std::unique_ptr<DiscIO::BlobReader> m_reader;
+  const u64 m_data_size;
+  std::array<Piece, 4> m_pieces;
+  size_t m_next_piece = 0;
+};
+
 Entry ReadGame(const std::string& path, u64 size)
 {
   Entry game{.path = path, .size = size};
@@ -122,7 +200,9 @@ Entry ReadGame(const std::string& path, u64 size)
     return game;
   }
 
-  const std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(path);
+  std::unique_ptr<DiscIO::Volume> volume;
+  if (std::unique_ptr<DiscIO::BlobReader> reader = DiscIO::CreateBlobReader(path))
+    volume = DiscIO::CreateVolume(std::make_unique<ReadAheadReader>(std::move(reader)));
   if (!volume)
   {
     game.platform = "?";
@@ -154,8 +234,11 @@ Entry ReadGame(const std::string& path, u64 size)
 void ImproveTitles(std::vector<Entry>& games)
 {
   std::string titles;
-  if (!File::ReadFileToString(File::GetSysDirectory() + "wiitdb-en.txt", titles))
+  if (!Storage::MountBundledFiles() ||
+      !File::ReadFileToString(File::GetSysDirectory() + "wiitdb-en.txt", titles))
+  {
     return;
+  }
   for (Entry& game : games)
   {
     if (game.game_id.empty())

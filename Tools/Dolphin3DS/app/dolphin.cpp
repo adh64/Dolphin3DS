@@ -9,6 +9,8 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <sys/iosupport.h>
+#include <utility>
 #include <variant>
 
 #include "AudioCommon/AudioCommon.h"
@@ -30,6 +32,7 @@
 #include "Core/BootManager.h"
 #include "Core/Config/DefaultLocale.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/ConfigLoaders/BaseConfigLoader.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/GCPad.h"
@@ -44,7 +47,6 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "DiscIO/DirectoryBlob.h"
-#include "Dolphin3DS/CpuBenchmark.h"
 #include "Dolphin3DS/ThreadHooks.h"
 #include "Dolphin3DS/TraceReport.h"
 #include "UICommon/UICommon.h"
@@ -58,6 +60,9 @@
 namespace
 {
 std::function<void()> s_start_up_work;
+// What games need, but the list of games doesn't.
+bool s_has_wii_settings = false;
+bool s_has_controllers = false;
 std::string s_game;
 bool s_is_running = false;
 int s_num_starts = 0;
@@ -99,7 +104,7 @@ public:
 
   void Load(Config::Layer* layer) override
   {
-    for (const auto& [system, file] : FILES)
+    for (const auto& [system, file, is_saved] : FILES)
     {
       Common::IniFile ini;
       ini.Load(File::GetUserPath(file));
@@ -119,14 +124,25 @@ public:
       if (value)
         inis[location.system].GetOrCreateSection(location.section)->Set(location.key, *value);
     }
-    for (const auto& [system, file] : FILES)
-      inis[system].Save(File::GetUserPath(file));
+    for (const auto& [system, file, is_saved] : FILES)
+    {
+      if (is_saved)
+        inis[system].Save(File::GetUserPath(file));
+    }
   }
 
 private:
-  static constexpr std::pair<Config::System, unsigned int> FILES[] = {
-      {Config::System::Main, F_DOLPHINCONFIG_IDX},
-      {Config::System::GFX, F_GFXCONFIG_IDX},
+  struct IniFile
+  {
+    Config::System system;
+    unsigned int file;
+    bool is_saved;
+  };
+  static constexpr IniFile FILES[] = {
+      {Config::System::Main, F_DOLPHINCONFIG_IDX, true},
+      {Config::System::GFX, F_GFXCONFIG_IDX, true},
+      {Config::System::GCPad, F_GCPADCONFIG_IDX, false},
+      {Config::System::WiiPad, F_WIIPADCONFIG_IDX, false},
   };
 };
 }  // namespace
@@ -177,6 +193,8 @@ std::unique_ptr<BootParameters> BootParameters::GenerateFromFile(std::string pat
 bool BootManager::BootCore(Core::System&, std::unique_ptr<BootParameters> boot,
                            const WindowSystemInfo&)
 {
+  if (!s_has_wii_settings || !s_has_controllers || !GetDeviceOpTab("romfs:"))
+    Console::Fail("A game started before everything was ready for it");
   s_game = std::get<BootParameters::DFF>(boot->parameters).dff_path;
   ++s_num_starts;
   if (IsGame(Emulator::DOES_NOT_START))
@@ -412,10 +430,20 @@ void UICommon::Shutdown()
 
 void UICommon::InitControllers(const WindowSystemInfo&)
 {
+  if (std::exchange(s_has_controllers, true))
+    Console::Fail("InitControllers() was called twice");
 }
 
 void UICommon::ShutdownControllers()
 {
+  if (!std::exchange(s_has_controllers, false))
+    Console::Fail("ShutdownControllers() was called without InitControllers()");
+}
+
+void ConfigLoaders::LoadSYSCONF()
+{
+  if (std::exchange(s_has_wii_settings, true))
+    Console::Fail("LoadSYSCONF() was called twice");
 }
 
 void Pad::LoadConfig()
@@ -499,10 +527,6 @@ std::string DescribeEvents(Core)
 }  // namespace Common::CTR
 
 void Dolphin3DS::ThreadHooks::Initialize()
-{
-}
-
-void Dolphin3DS::LogCpuSpeed()
 {
 }
 

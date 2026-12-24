@@ -354,18 +354,10 @@ void JitArm11::SaveCode()
 std::vector<JitBlock*> JitArm11::FindBlocksToSave() const
 {
   std::vector<JitBlock*> blocks;
-  for (const CodeRing* const ring : {&m_usual_code, &m_hot_code})
-  {
-    for (const auto& [part_begin, part_end] : ring->GetUsedParts())
-    {
-      for (u8* begin = part_begin; begin != part_end; begin = GetHeader(begin)->next)
-      {
-        JitBlock* const block = GetHeader(begin)->block;
-        if (block && block->can_be_kept)
-          blocks.push_back(block);
-      }
-    }
-  }
+  ForEachHeader([&blocks](const BlockHeader* header) {
+    if (header->block && header->block->can_be_kept)
+      blocks.push_back(header->block);
+  });
   return blocks;
 }
 

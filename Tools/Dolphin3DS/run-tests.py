@@ -195,6 +195,15 @@ def tests(programs, guests, elf, scale, seed):
     yield "voices-arm11", [program("voices-arm11", count(20000), seeds[0])]
 
     yield "app", [program("app", programs.parent / "sd-card")]
+    yield "folders", [
+        program("folders", "cases", "0", "0"),
+        program("folders", "random", seeds[0], count(1000)),
+        program("folders", "threads", seeds[0], count(20)),
+    ]
+    yield "nand", [
+        *[program("nand", str(seed + 10000 * i), count(300)) for i in range(3)],
+        program("nand", "time"),
+    ]
 
     # These need a build for the 3DS.
     yield "buttons", [program("buttons", elf)] if elf.exists() else []

@@ -37,8 +37,11 @@ bool IsReturnAddress(const MemInfo& code, u32 address)
 
 u32 GetChecksum()
 {
-  const MemInfo code = GetCode();
-  return Common::ComputeCRC32(reinterpret_cast<const u8*>(uintptr_t{code.base_addr}), code.size);
+  static const u32 s_checksum = [] {
+    const MemInfo code = GetCode();
+    return Common::ComputeCRC32(reinterpret_cast<const u8*>(uintptr_t{code.base_addr}), code.size);
+  }();
+  return s_checksum;
 }
 
 std::string DescribeCalls(const u32* stack)

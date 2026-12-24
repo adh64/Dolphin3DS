@@ -74,6 +74,7 @@ struct JitBlockData
   bool is_redirected = false;
   u8 unchecked_guests = 0;
   u16 assumptions = 0;
+  u32 undefined_after_returns = 0;  // see JitArm11::GetUndefinedMask
   u64 code_checksum = 0;
 #endif
 };

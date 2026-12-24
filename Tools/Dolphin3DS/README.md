@@ -63,7 +63,9 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
 | `app` | The whole app with buttons, touch and made-up games: the first start, the list of games, the settings, playing, games that don't start, stop by themselves or freeze, and SD cards of earlier builds, whose settings and saves have to stay |
 | `buttons` | The 3DS build itself: each button arrives at the GameCube controller, the Wii Remote and the Nunchuk |
-| `start` | The 3DS build from its first instruction to the list of games, and out again, with stand-ins for the parts of the 3DS's system that it uses: threads on four cores, memory, time and files. The SD card is empty, used, slow, damaged, write-protected, full, or stops answering. The app has to get to the list in time. Until then, something has to move on the screen, and if it takes long, the app has to say what it's waiting for |
+| `folders` | The layer that remembers what's in Dolphin's folders on the SD card (`CardFolders.cpp`): random requests, also from several threads and with failures, have to get the same answers as without it |
+| `nand` | The emulated Wii's files: made-up Wiis with random requests, each started several times. All has to be as it was before, also the owners and the order of the files, which another thread writes to the SD card later |
+| `start` | The 3DS build from its first instruction to the list of games, through what it does before the first Wii game starts, and out again, with stand-ins for the parts of the 3DS's system that it uses: threads on four cores, memory, time and files. The SD card is empty, used, slow, damaged, write-protected, full, or stops answering. The app has to get to the list in time, and with few requests to the SD card. Until then, something has to move on the screen, and if it takes long, the app has to say what it's waiting for |
 
 The JIT's tests run in five ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
 compiled again along the usual path, as `compatible`, like the app's `JIT, compatible`, and with `sessions`:
@@ -124,13 +126,12 @@ REPORT=report.txt TIERS=1 JITONLY=1 MAX=60000000 bin/jit guest-programs/game/gam
 # How long the JIT itself takes: it compiles all blocks of a real game 5 times. The checksums say
 # whether another version of it makes the same code, and CODE=file writes that.
 time bin/jit compile 5 dolphin.log
-# Reading the controls, converting vertices, and the "CPU speed" lines of the log
+# Reading the controls, and converting vertices
 bin/control-cost
 env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost
-bin/cpu-speed
 ```
 
-The last three run functions of the finished 3DS build, so they need one. `wii-remote ELF` prints what the
+The last two run functions of the finished 3DS build, so they need one. `wii-remote ELF` prints what the
 emulated Wii Remote reports for a random sequence of buttons, to compare two builds.
 
 ## Tools

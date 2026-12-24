@@ -390,12 +390,26 @@ private:
       oldest_block = end;
     }
   };
+  // Calls function(BlockHeader*) for each header in the rings, which may erase its block.
+  template <typename Function>
+  void ForEachHeader(const Function& function) const
+  {
+    for (const CodeRing* const ring : {&m_usual_code, &m_hot_code})
+    {
+      for (const auto& [part_begin, part_end] : ring->GetUsedParts())
+      {
+        for (u8* begin = part_begin; begin != part_end; begin = GetHeader(begin)->next)
+          function(GetHeader(begin));
+      }
+    }
+  }
   bool MakeRoom(CodeRing* ring, size_t size);
   bool CompileBlock(u32 address, CodeRing* ring, size_t room);
 
   // Much of a game's code runs only a few times, above all while it's loading. Compiling a block
   // takes as long as some dozens of runs in the interpreter, so that's where the first runs go.
   bool IsFirstRun(u32 address);
+  void CountRunsAgain(u32 address);
   void InterpretBlock();
 
   // A game spends most of its time in a few hundred blocks. Those are compiled a second time, with
@@ -493,6 +507,7 @@ private:
   bool CanBeKept(const JitBlock& block) const;
   bool KeepBlock(JitBlock* block);
   void EraseKeptBlocks();
+  u32 EraseBlocks(const std::function<bool(const JitBlock&)>& is_wrong);
   static bool HasHook(const JitBlock& block);
   u64 GetCodeChecksum(const JitBlock& block) const;
   bool MayHaveKeptBlock(u32 address, bool is_first_run) const;
@@ -681,7 +696,8 @@ private:
   void ReadCodeAhead(u16 index, int* instructions_left);
   void LookAhead();
   LiveSet LiveAt(const BlockExit& exit) const;
-  bool CheckCalls();
+  void CheckCalls();
+  bool CheckCallsOf(const JitBlock& block);
   bool CheckCall(UGeckoInstruction inst, u32 address);
   void CheckInterpretedCall(u32 address);
   struct ReadsAfterCall
@@ -690,13 +706,14 @@ private:
     LiveSet interrupted;  // what the program that was interrupted gets back
   };
   ReadsAfterCall FindReads(u32 address, LiveSet registers, int branches, bool has_jumped = false);
-  LiveSet LiveAfterReturn(u32 address) const;
+  LiveSet LiveAfterReturn(u32 address);
   struct SimpleFunction
   {
     LiveSet writes;
     std::vector<u32> returns;  // the addresses of its return instructions
   };
   std::optional<SimpleFunction> LookAtFunction(u32 address) const;
+  u32 EraseBlocksThatLeaveOut(const LiveSet& registers, const SimpleFunction* function);
 
   // The registers for arguments, apart from those that are for results, too: r5-r10 and f2-f8.
   static constexpr LiveSet GetArguments() { return {0x000007E0, 0x000001FC000001FC}; }
@@ -707,6 +724,18 @@ private:
     return {0x00001FE1 | LiveGuest(GUEST_CTR) | LiveGuest(GUEST_LR) | LIVE_CA | LiveCR(0) |
                 LiveCR(5) | LiveCR(6) | LiveCR(7),
             0x00003FFD00003FFD};
+  }
+  // A short form of a set of these registers. Some of them share a bit.
+  static constexpr u32 GetUndefinedMask(const LiveSet& registers)
+  {
+    const auto get_bit = [&](u64 guests, u32 bit) {
+      return (registers.regs & guests) != 0 ? 1U << bit : 0;
+    };
+    // (r1 to r4 are none of them.)
+    return (static_cast<u32>(registers.regs) & 0x1FE1) | get_bit(LiveGuest(GUEST_LR), 1) |
+           get_bit(LiveGuest(GUEST_CTR), 2) | get_bit(LIVE_CA, 3) |
+           get_bit(LiveCR(0) | LiveCR(5) | LiveCR(6) | LiveCR(7), 4) |
+           (static_cast<u32>(registers.fprs | (registers.fprs >> 32)) & 0x3FFD) << 16;
   }
 
   // --- The register cache (JitArm11_RegCache.cpp) ---
@@ -1572,6 +1601,7 @@ private:
   std::vector<CodeAhead> m_code_ahead;
   std::vector<u16> m_waiting_code;  // the pieces that LookAhead still has to go through
   LiveSet m_changes;                // the registers that the block may change
+  LiveSet m_undefined;              // what LiveAfterReturn hasn't returned for the block
 
   RegState m_regs;
   std::array<u64, HOME_REGS.size()> m_guests_in{};  // the guests that each home register has
@@ -1739,7 +1769,7 @@ private:
   u8* m_new_block_begin = nullptr;
   u8* m_new_block_end = nullptr;
   bool m_skip_patches = false;
-  bool m_making_room = false;
+  bool m_skip_redirects = false;
   static inline std::atomic<u64> s_compile_time{0};
 
   // Where the code was at the SampleClock's samples, until they're assigned to blocks, and how long
@@ -1811,6 +1841,7 @@ private:
   // up to twice as many: if the number was the same for all blocks, everything that a new scene
   // needs would be compiled for the same frame.
   static constexpr u32 MIN_FIRST_RUNS = 16;
+  static constexpr u32 RUNS_TO_RETURN = 8;  // of a block that has made room for others
   static constexpr u32 MAX_INTERPRETED_INSTRUCTIONS = 512;
   struct FirstRuns
   {
