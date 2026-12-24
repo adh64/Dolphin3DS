@@ -14,7 +14,6 @@
 
 [Download](https://github.com/adh64/Dolphin3DS/releases) •
 [Discord](https://discord.gg/BSwpVhjmMV) •
-[Speed](#how-fast-is-it) •
 [Install](#install) •
 [Boost](#boost) •
 [Controls](#controls) •
@@ -31,21 +30,15 @@ Dolphin3DS runs GameCube and Wii games on the 3DS itself. Nothing is streamed fr
 real Dolphin with a new JIT that turns the games' PowerPC code into code for the 3DS's ARM11 CPU, and
 a new renderer that draws with the 3DS's GPU.
 
-> [!IMPORTANT]
-> **This is an experiment, not a way to play through your library.** Menus can reach full speed, but levels
-> run at about half of it or less. Some games crash, and some effects look wrong. A 3DS is far slower than
-> the consoles it emulates here, so every bit of speed counts, and it's still getting faster.
-
 ## Features
 
-- **GameCube and Wii games** in one list, with their names and banners. All of it works with the buttons
-  and by touch
+- **GameCube and Wii games** in one list, with their names, banners and sizes, and how long you've played
+  them. All of it works with the buttons and by touch
 - **ARM11 JIT** made for the New 3DS: busy code is compiled again along the path that the game really
   takes
-- **Compiles each part of a game once:** the compiled code stays on the SD card for the next time, so
-  there should be fewer stutters where you've been before
-- **3DS GPU renderer:** lighting, texture coordinates and the GameCube's texture combiners run on the
-  3DS's PICA200
+- **Compiles each part of a game once:** the compiled code stays on the SD card for the next time
+- **3DS GPU renderer:** animated models, lighting, reflections and the GameCube's texture combiners run on
+  the 3DS's PICA200
 - **Uses three CPU cores:** the game on one, video on the next, sound and disc reads on the third
 - **[Boost](#boost):** finds out which of a game's functions only draw, and leaves them out in the frames
   that you don't see anyway
@@ -55,35 +48,18 @@ a new renderer that draws with the 3DS's GPU.
 - **Saves like on a PC:** memory cards and Wii saves have the same format as Dolphin's on a PC, so you can
   copy them over
 - **One CIA, nothing to unzip:** the SD card only gets your games, saves, settings and a cache
-- **The game's speed on the bottom screen,** and if you like, also what the time goes into
 
-## How fast is it?
+## Not supported yet
 
-Measured on a New 3DS, in percent of a real console:
-
-| Game | Scene | Speed |
-| --- | --- | --- |
-| Sonic Adventure 2 Battle, with [Boost](#boost) | Title screen and menus | 92 to 100% |
-| | Cutscene of the Hero Story | about 65% |
-| | City Escape | 54% on average, 20 to 75% |
-| Super Mario Galaxy 2, an older build without Boost | File select | 33% |
-| | Title screen | 25% |
-
-These are the only two games that have been tried a lot. When Dolphin3DS can't keep up, it doesn't draw
-every frame, so a game can look less smooth than its speed says.
-
-## What doesn't work yet
-
-- **Full speed.** See above.
 - **Some effects:** fog, indirect textures (heat haze, water), and materials with more than three textures
-  at once are left out or only come out roughly.
-- **Extras:** there are no save states, cheats, texture packs or other mods.
+  at once
+- **Extras:** save states, cheats, texture packs and other mods
 - **Playing online** or together with other emulators
-- **More than one player:** the 3DS is GameCube controller 1 or Wii Remote 1.
+- **More than one player:** the 3DS is GameCube controller 1 or Wii Remote 1
 
 ## What you need
 
-- A **New** 3DS, New 3DS XL or New 2DS XL. The old models don't have enough memory or speed.
+- A **New** 3DS, New 3DS XL or New 2DS XL. The old models don't have enough memory.
 - Custom firmware with a current [Luma3DS](https://github.com/LumaTeam/Luma3DS)
   ([how to install it](https://3ds.hacks.guide))
 - Your own GameCube and Wii games as files (`.iso` `.gcm` `.ciso` `.gcz` `.rvz` `.wia` `.wbfs` `.tgc`
@@ -123,13 +99,11 @@ there until you make it.
 
 ## Boost
 
-When a game is too slow, Dolphin3DS doesn't show all of its frames. The game doesn't know that, and still
-prepares every one of them down to the last polygon, which can be a large part of its work. Boost saves
-that. To switch it on, **tap SELECT** while a game runs:
+A game prepares every frame down to the last polygon, also those that Dolphin3DS doesn't show. Boost saves
+that work. To switch it on, **tap SELECT** while a game runs:
 
 1. The game stands still for some seconds, while Dolphin3DS watches what each of its functions does.
-2. After that, the functions that only draw are left out in every frame that isn't shown. The bottom screen
-   says how much less work these frames are.
+2. After that, the functions that only draw are left out in every frame that isn't shown.
 
 Each part of a game has drawing code of its own, so Boost watches again when it notices something new. That's
 why the game stands still a few more times at first. Boost remembers what it has learned about each game, and
@@ -160,7 +134,7 @@ If something goes wrong with it, tap SELECT again to switch it off.
 Hold SELECT before you turn the console off: that's when the game's compiled code goes to the SD card, which
 can take a few seconds.
 
-You can change them in `Config/GCPadNew.ini` and `Config/WiimoteNew.ini`.
+You can change the controls in `Config/GCPadNew.ini` and `Config/WiimoteNew.ini`.
 
 In the game list:
 
@@ -182,28 +156,28 @@ Press **X** in the game list. Dolphin3DS remembers your choices.
 
 | Setting | Choices |
 | --- | --- |
-| Game code | `JIT` is the fastest. `JIT, compatible` does without the JIT's riskier tricks. The two interpreters are very slow, and only good for finding out what's wrong |
-| Graphics | `3DS GPU` is the fastest. `3DS GPU, compatible` leaves the vertices to the CPU. `Software` doesn't use the 3DS GPU at all, and is very slow |
+| Game code | `JIT` is the usual choice. `JIT, compatible` does without the JIT's riskier tricks. The two interpreters are only good for finding out what's wrong |
+| Graphics | `3DS GPU` is the usual choice. `3DS GPU, compatible` leaves the vertices to the CPU. `Software` doesn't use the 3DS GPU at all, and is only good for finding out what's wrong |
 | Two cores | `Always` runs every game and its graphics at the same time. `Always, in step` lets the game wait for the graphics more often. `If stable` only uses two cores for the games that Dolphin knows to work with them |
-| Details in games | The bottom screen also shows what takes the time while you play, and Dolphin's messages |
+| Details in games | While you play, the bottom screen also shows what the CPU cores are doing, the free memory, and Dolphin's messages. [How It Works](docs/How-It-Works.md#the-bottom-screen) explains them |
 | Default settings | Resets all settings and the controls |
+| About Dolphin3DS | Shows which build it is, and where to find it on GitHub and Discord |
 
 ## Troubleshooting
 
 | Problem | What to try |
 | --- | --- |
-| A game is too slow | Tap **SELECT** to switch [Boost](#boost) on. |
 | Something goes wrong with Boost | Tap **SELECT** again to switch it off. If the game doesn't get that far any more, delete the folder `sdmc:/3ds/Dolphin/Cache/Boost/`. |
-| A game crashes, freezes or behaves strangely | Set **Game code** to `JIT, compatible` in the [settings](#settings). It's slower. |
+| A game crashes, freezes or behaves strangely | Set **Game code** to `JIT, compatible` in the [settings](#settings). |
 | A game goes wrong every time, but it didn't before | Delete the folder `sdmc:/3ds/Dolphin/Cache/JIT/`. Dolphin3DS compiles the game's code again. |
-| Something looks wrong | Set **Graphics** to `3DS GPU, compatible`. If it's still wrong, `Software` shows whether the 3DS GPU is to blame, very slowly. |
+| Something looks wrong | Set **Graphics** to `3DS GPU, compatible`. If it's still wrong, `Software` shows whether the 3DS GPU is to blame. |
 | A game hangs, or its picture flickers | Set **Two cores** to `Always, in step`. |
 | There's no sound | `sdmc:/3ds/dspfirm.cdc` is missing. Run DSP1. |
-| A button press gets lost | Hold it a little longer. At low speed, a quick tap can fall between two of the game's looks at the controller. |
+| A button press gets lost | Hold it a little longer. A quick tap can fall between two of the game's looks at the controller. |
 | It says that there isn't enough memory | It only runs on a **New** 3DS, New 3DS XL or New 2DS XL. |
 
 **Reporting a problem:** hold SELECT while you can see it. That stops the game and writes a report
-into `sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log`: what the game drew, what the time went into, what Boost
+into `sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log`: what the game and the 3DS were doing, what Boost
 found, and, after a crash or a freeze, in which piece of the game's code it happened. Copy that file
 before you open Dolphin3DS again, because each start deletes the old one. Then open an
 [issue](https://github.com/adh64/Dolphin3DS/issues) with it, the name of the game, and a photo
@@ -213,15 +187,6 @@ if something looks wrong. If the console is stuck, hold the POWER button, and ge
 
 Please don't report problems with this port to the Dolphin team, and don't send them its code. They have
 nothing to do with it, and they [don't accept code written by an AI](AGENTS.md).
-
-## The bottom screen
-
-While a game runs, the bottom screen shows its speed over the last minute, how many frames you see per
-second, what Boost does, and the buttons. If something goes wrong, it says so there.
-
-With `Details in games` in the [settings](#settings), it shows what the two main cores spend their time on
-instead, the free memory, and Dolphin's messages.
-[How It Works](docs/How-It-Works.md#the-bottom-screen) explains each number.
 
 ## Building from source
 
@@ -258,13 +223,13 @@ how to use them.
 ## How it works
 
 [docs/How-It-Works.md](docs/How-It-Works.md) describes it all in detail: the JIT, the GPU renderer, where
-the memory goes, how the cores share the work, and what could still make it faster. The parts that are
-new or very different from Dolphin's:
+the memory goes, and how the cores share the work. The parts that are new or very different from Dolphin's:
 
 | Where | What |
 | --- | --- |
 | [`Source/Core/Dolphin3DS`](Source/Core/Dolphin3DS) | The app: its screens, the settings, memory and threads |
 | [`Source/Core/Core/PowerPC/JitArm11`](Source/Core/Core/PowerPC/JitArm11) | The JIT from PowerPC to ARM11 |
+| [`Source/Core/Core/PowerPC/DrawCode`](Source/Core/Core/PowerPC/DrawCode) | [Boost](#boost) |
 | [`Source/Core/VideoBackends/Software`](Source/Core/VideoBackends/Software) | The 3DS GPU renderer (`CTR*` files), next to Dolphin's software renderer |
 | [`Source/Core/Common/CTR`](Source/Core/Common/CTR) | Memory for code, CPU cores, profiler, and what the 3DS's system lacks |
 | [`Source/Core/AudioCommon/NDSPStream.cpp`](Source/Core/AudioCommon/NDSPStream.cpp) | Sound output |
