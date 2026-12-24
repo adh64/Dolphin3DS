@@ -12,6 +12,8 @@
 //   gpu compare CASES [SEED] [SHOW]   pictures with vertices from the GPU = with Dolphin's vertices
 //   gpu numbers CASES [SEED]          infinite and huge numbers from the game never reach the GPU
 //   gpu textures CASES [SEED]         converted textures = Dolphin's texture decoder
+//   gpu changes CASES [SEED]          the same when parts of a texture change
+//   gpu atlas CASES [SEED]            copies of the EFB that are parts of a larger texture
 //   gpu pixels CASES [SEED] [SHOW]    colours of flat quads = Dolphin's TEV and blending
 //   gpu depth CASES [SEED] [SHOW]     the same for depth from textures
 //   gpu materials SAMPLES < LOG       the colours of a real game's materials
@@ -418,10 +420,11 @@ static bool Start(bool gpu_vertices)
 
 static int TestSelf()
 {
-  const bool ok = Start(true);
-  printf("self test %s: %u lists, %u command words, %u draws, %u errors\n",
+  // If the test of a shader fails, the renderer goes on without it, and says so in the log.
+  const bool ok = Start(true) && g_logged_errors == 0;
+  printf("self test %s: %u lists, %u command words, %u draws, %u errors (%u in the log)\n",
          ok ? "passed" : "FAILED", pica::g_lists, pica::g_command_words, pica::g_draws,
-         pica::g_errors);
+         pica::g_errors, g_logged_errors);
   return !ok;
 }
 
@@ -633,7 +636,7 @@ struct RunResult
   std::vector<pica::PixelState> states;
   std::vector<u32> draws_at;  // triangles before each of the game's draws
   std::vector<u32> color, depth, screen;
-  u32 pica_draws, lists, words;
+  u32 pica_draws, bending_draws, lists, words;
 };
 
 // The registers that must be the same, with the differences that don't matter taken out.
@@ -719,7 +722,11 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
   if (!Start(true))
     return false;
   if (!fresh)
+  {
     pica::LimitLinearMemory(s_texture_room);
+    // Runs over soon. Then there's more, except with a limit.
+    SW::CTRGPU::g_draw_memory.vertex_size = 0x8000;
+  }
   pica::g_draw = pictures;
   pica::ResetStats();
   if (pictures || getenv("VRAM"))
@@ -738,7 +745,7 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
   other.Save();
   MakeState(unused);
   MakePixelState();
-  DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+  DirectDraw::MarkAllDirty();
   for (auto* cache : {&VertexLoaderManager::normal_cache, &VertexLoaderManager::tangent_cache,
                       &VertexLoaderManager::binormal_cache})
     cache->fill(0.5f);
@@ -814,6 +821,7 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result)
   SW::CTRGPU::SyncGpu();
   result->triangles = std::move(pica::g_triangles);
   result->pica_draws = pica::g_draws;
+  result->bending_draws = pica::g_bending_draws;
   result->lists = pica::g_lists;
   result->words = pica::g_command_words;
   result->states = std::move(pica::g_states);
@@ -832,7 +840,7 @@ static int TestState(u32 cases, u32 seed)
 {
   const char* const only = getenv("ONLY");
   u32 failed = 0;
-  u64 triangles = 0, draws[2] = {}, words[2] = {}, lists[2] = {};
+  u64 triangles = 0, bending = 0, draws[2] = {}, words[2] = {}, lists[2] = {};
   for (u32 id = only ? atoi(only) : 0; id < cases; ++id)
   {
     RunResult r[2];
@@ -846,6 +854,7 @@ static int TestState(u32 cases, u32 seed)
       continue;
     }
     triangles += r[0].triangles.size();
+    bending += r[1].bending_draws;
     for (int k = 0; k < 2; ++k)
       draws[k] += r[k].pica_draws, words[k] += r[k].words, lists[k] += r[k].lists;
     std::string what;
@@ -899,9 +908,10 @@ static int TestState(u32 cases, u32 seed)
                r[1].triangles.size());
     }
   }
-  printf("state: %u cases, %llu triangles, %u failed. Draws %llu -> %llu, command words %llu -> "
-         "%llu, command lists %llu -> %llu\n",
-         cases, triangles, failed, draws[0], draws[1], words[0], words[1], lists[0], lists[1]);
+  printf("state: %u cases, %llu triangles, %u failed. Draws %llu -> %llu (%llu of models that bend)"
+         ", command words %llu -> %llu, command lists %llu -> %llu\n",
+         cases, triangles, failed, draws[0], draws[1], bending, words[0], words[1], lists[0],
+         lists[1]);
   return failed != 0;
 }
 
@@ -909,7 +919,7 @@ static int TestState(u32 cases, u32 seed)
 static int TestNumbers(u32 cases, u32 seed)
 {
   u32 failed = 0;
-  u64 triangles = 0, draws = 0;
+  u64 triangles = 0, draws = 0, bending = 0;
   s_bad_numbers = 60;
   const char* const only = getenv("ONLY");
   for (u32 id = only ? atoi(only) : 0; id < cases; ++id)
@@ -922,9 +932,10 @@ static int TestNumbers(u32 cases, u32 seed)
     }
     triangles += r.triangles.size();
     draws += r.pica_draws;
+    bending += r.bending_draws;
   }
-  printf("numbers: %u cases, %llu draws, %llu triangles, %u failed\n", cases, draws, triangles,
-         failed);
+  printf("numbers: %u cases, %llu draws (%llu of models that bend), %llu triangles, %u failed\n",
+         cases, draws, bending, triangles, failed);
   return failed != 0;
 }
 
@@ -1086,7 +1097,7 @@ static int TestCompare(u32 cases, u32 seed, u32 show)
       VertexLoaderManager::normal_cache = VertexLoaderManager::tangent_cache =
           VertexLoaderManager::binormal_cache = start;
       SW::CTRGPU::ReleaseDraws();
-      DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+      DirectDraw::MarkAllDirty();
       ClearAll();
       if (k == 0)
         DrawWithDolphin(c);
@@ -1128,7 +1139,7 @@ static int TestCompare(u32 cases, u32 seed, u32 show)
       const auto viewport = xfmem.viewport;
       xfmem.viewport.xOrig += 0.05f;
       xfmem.viewport.yOrig += 0.05f;
-      DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+      DirectDraw::MarkAllDirty();
       ClearAll();
       DrawWithDolphin(c);
       moved = TakePicture();
@@ -1332,6 +1343,7 @@ static int TestTextures(u32 cases, u32 seed)
 
 #include "depth.inc"
 #include "materials.inc"
+#include "textures.inc"
 
 int main(int argc, char** argv)
 {
@@ -1372,6 +1384,10 @@ int main(int argc, char** argv)
     return TestCompare(cases, seed, argc > 4 ? atoi(argv[4]) : 10);
   if (what == "textures")
     return TestTextures(cases, seed);
+  if (what == "changes")
+    return TestChangedTextures(cases, seed);
+  if (what == "atlas")
+    return TestAtlas(cases, seed);
   if (what == "materials")
     return TestMaterials(cases, seed, argc > 4 ? atoi(argv[4]) : 0);
   if (what == "depth")

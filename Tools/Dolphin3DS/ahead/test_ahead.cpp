@@ -11,6 +11,8 @@
 //  - it doesn't have to wait where it only waits for the next field, but time doesn't pass for it
 //    where it waits for the GPU,
 //  - the token register, copies to RAM and the FIFO's status are right when the game looks at them,
+//  - the interrupt for a breakpoint in the FIFO comes once, and after those for all tokens before
+//    it. A game that only uses it to go on doesn't wait for the GPU when it looks at the FIFO,
 //  - nothing hangs.
 //
 //   ahead SEED RUNS FRAMES
@@ -217,11 +219,12 @@ enum class Kind : u32
   LateWait,      // sends much more between GXSetDrawDone and GXWaitDrawDone
   LateToken,     // waits for a token in the middle of a frame
   MidRewriting,  // changes a display list after it has waited for the next field
+  Breakpoint,    // has the GPU stop in the middle of each frame, right after a token
   COUNT,
 };
 const char* const KIND_NAMES[] = {
-    "DrawDone", "SetDrawDone", "NoRetrace",  "Token",    "Poll",      "TwoFifos",    "Copies",
-    "Skipping", "Rewriting",   "MidRetrace", "LateWait", "LateToken", "MidRewriting"};
+    "DrawDone", "SetDrawDone", "NoRetrace",  "Token",    "Poll",      "TwoFifos",     "Copies",
+    "Skipping", "Rewriting",   "MidRetrace", "LateWait", "LateToken", "MidRewriting", "Breakpoint"};
 
 // A game that changes what the GPU is reading may send it nonsense, and then wait forever for an
 // answer to a command that was lost.
@@ -237,7 +240,17 @@ struct Stats
   // fields passed while the game waited for that itself.
   u64 mid_busy = 0, mid_ahead = 0, mid_waits = 0, fields_lost = 0;
   bool needs_no_mid_waits = false;  // It only ever waits for fields there.
+  // How often it had the GPU stop, and how often it heard of that before the video thread was
+  // there.
+  u64 breakpoints = 0, early_breakpoints = 0, breakpoint_waits = 0, register_waits = 0;
+  bool has_plain_breakpoints = false;  // There are no other tokens before them.
+  u64 late_tokens = 0;                 // heard of after a later one
 };
+
+u32 CountWaits(FrameSkip::CpuWait reason)
+{
+  return FrameSkip::s_cpu_waits[static_cast<u32>(reason)].count;
+}
 
 class Game
 {
@@ -271,9 +284,15 @@ public:
     m_draws_per_frame = 1 + m_random(m_random.Chance(30) ? 200 : 40);
     m_vertices = 3 + m_random(m_random.Chance(30) ? 250 : 40);
     // Many games don't use tokens.
-    m_tokens_in_draws =
-        (m_kind != Kind::MidRetrace && m_kind != Kind::MidRewriting) || m_random.Chance(30);
+    m_tokens_in_draws = (m_kind != Kind::MidRetrace && m_kind != Kind::MidRewriting &&
+                         m_kind != Kind::Breakpoint) ||
+                        m_random.Chance(30);
     m_stats.needs_no_mid_waits = m_kind == Kind::MidRetrace && !m_tokens_in_draws;
+    m_waits_in_frame = m_random.Chance(30);
+    m_handles_breakpoint_late = m_random.Chance(30);
+    m_has_surprises = m_kind == Kind::Breakpoint && !m_tokens_in_draws && m_random.Chance(20);
+    m_stats.has_plain_breakpoints =
+        m_kind == Kind::Breakpoint && !m_tokens_in_draws && !m_waits_in_frame && !m_has_surprises;
     if (m_kind != Kind::TwoFifos)
       SetFormat();
   }
@@ -337,13 +356,59 @@ private:
     Interrupts();
   }
 
+  // The GPU has stopped where the game wanted it to, after everything before that.
+  void OnBreakpoint()
+  {
+    ++m_breakpoint_interrupts;
+    if (m_breakpoint_interrupts != m_stats.breakpoints)
+      Error("breakpoint interrupts", m_breakpoint_interrupts, u32(m_stats.breakpoints));
+    m_is_breakpoint_early = m_system.GetCommandProcessor().IsBreakpointEarly();
+    // Unless the token has come while the game was here for another reason.
+    const bool has_token = R32(PI) & CAUSE_TOKEN;
+    if (!has_token && !(m_has_surprises && m_is_breakpoint_early) &&
+        static_cast<s16>(m_token_seen - m_breakpoint_token) < 0)
+    {
+      Error("breakpoint before a token", m_token_seen, m_breakpoint_token);
+    }
+    if (m_is_breakpoint_early)
+      ++m_stats.early_breakpoints;
+    else if (g_seen.load(std::memory_order_acquire) < m_breakpoint_draws)
+      Error("draws left at the breakpoint", g_seen, m_breakpoint_draws);
+    const u32 read_pointer = ReadPair(0x38);
+    if (read_pointer != m_breakpoint)
+      Error("read pointer at the breakpoint", read_pointer, m_breakpoint);
+    if (R16(CP) & 4)
+    {
+      if (ReadPair(0x30) != 0)
+        Error("the GPU is idle at the breakpoint, but has something to read");
+    }
+    m_known_position = m_breakpoint_position;
+    LookAtFifo();
+    m_control &= ~0x20u;
+    W16(CP + 2, m_control);
+    if (m_handles_breakpoint_late)
+      m_is_at_breakpoint = true;
+    else
+      LeaveBreakpoint();
+  }
+
+  void LeaveBreakpoint()
+  {
+    m_is_at_breakpoint = false;
+    m_control &= ~2u;
+    W16(CP + 2, m_control);
+  }
+
   // The OS has nothing to run: its idle loop, which Dolphin notices.
   void Idle()
   {
+    if (m_is_at_breakpoint && m_random.Chance(50))
+      LeaveBreakpoint();
     if (g_alerts != 0 && m_kind == Kind::MidRewriting)
       throw GaveUp{};
     ++m_stats.idles;
     m_timing.Idle();
+    m_wait_position = m_system.GetCommandProcessor().GetWritePosition();
     m_timing.Advance();
     Interrupts();
   }
@@ -363,21 +428,34 @@ private:
       {
         const u16 token = R16(PE + 0x0E);
         W16(PE + 0x0A, 3 | 4);
-        if (static_cast<s16>(token - m_token_seen) < 0)
+        if (static_cast<s16>(token - m_token_seen) >= 0)
+          m_token_seen = token;
+        else if (m_has_surprises)
+          ++m_stats.late_tokens;
+        else
           Error("token goes back", token, m_token_seen);
-        m_token_seen = token;
       }
       if (cause & CAUSE_FINISH)
       {
         W16(PE + 0x0A, 3 | 8);
         ++m_finish_interrupts;
+        m_known_position = m_finish_position;
+        if (m_breakpoint_interrupts != m_stats.breakpoints)
+          Error("finish before the breakpoint");
+        if (m_is_breakpoint_early && !m_has_surprises &&
+            static_cast<s16>(m_token_seen - m_interrupt_token) < 0)
+        {
+          Error("finish before a token", m_token_seen, m_interrupt_token);
+        }
         if (m_finish_interrupts != m_finishes)
           Error("finish interrupt without a finish", m_finish_interrupts, m_finishes);
       }
       if (cause & CAUSE_CP)
       {
         const u16 status = R16(CP);
-        if ((m_control & 4) && (status & 1))
+        if ((m_control & 0x20) && (status & 0x10))
+          OnBreakpoint();
+        else if ((m_control & 4) && (status & 1))
         {
           // Overflow: the thread that draws is suspended until the FIFO is nearly empty.
           m_suspended = true;
@@ -407,6 +485,57 @@ private:
   {
     W16(CP + a, v & 0xFFFF);
     W16(CP + a + 2, v >> 16);
+  }
+
+  // Again if it has changed in the meantime.
+  u32 ReadPair(u32 a)
+  {
+    u32 high = R16(CP + a + 2);
+    while (true)
+    {
+      const u32 last_high = high;
+      const u32 low = R16(CP + a);
+      high = R16(CP + a + 2);
+      if (high == last_high)
+        return high << 16 | low;
+    }
+  }
+
+  // What the FIFO's registers show has to fit what the game knows of already. The game only has to
+  // wait for that if it may have been waiting for the GPU before.
+  void LookAtFifo()
+  {
+    const u32 waits = CountWaits(FrameSkip::CpuWait::Register);
+    const u32 write_pointer = ReadPair(0x34);
+    const u32 position = m_system.GetCommandProcessor().GetWritePosition();
+    const u32 distance = ReadPair(0x30);
+    const u32 read_pointer = ReadPair(0x38);
+    if (distance > position - m_known_position)
+      Error("FIFO distance", distance, position - m_known_position);
+    // The GPU goes on in the meantime.
+    const u32 bytes_left =
+        write_pointer - read_pointer + (write_pointer < read_pointer ? m_fifo_size : 0);
+    if (bytes_left > distance)
+      Error("FIFO read pointer goes back", bytes_left, distance);
+    if (position != m_wait_position && CountWaits(FrameSkip::CpuWait::Register) != waits)
+      Error("waited at a register");
+  }
+
+  // The GPU stops after everything that the game has sent so far (GXEnableBreakPt).
+  void SetBreakpoint()
+  {
+    Flush();
+    LookAtFifo();
+    m_breakpoint = ReadPair(0x34);
+    m_breakpoint_position = m_system.GetCommandProcessor().GetWritePosition();
+    m_breakpoint_token = m_interrupt_token;
+    m_breakpoint_draws = g_issued.load();
+    ++m_stats.breakpoints;
+    W16(CP + 2, m_control & ~1u);
+    Split(0x3C, m_breakpoint);
+    m_control |= 0x22;
+    W16(CP + 2, m_control & ~1u);
+    W16(CP + 2, m_control);
   }
 
   u32 FifoBase(u32 i) const { return FIFO_BASE + i * 0x80000; }
@@ -608,7 +737,10 @@ private:
     ++m_token;
     std::vector<u8> c;
     if (interrupt)
+    {
+      m_interrupt_token = m_token;
       AddBP(&c, BPMEM_PE_TOKEN_INT_ID, m_token);
+    }
     AddBP(&c, BPMEM_PE_TOKEN_ID, m_token);
     m_token_draws = g_issued.load();
     Send(c);
@@ -625,6 +757,8 @@ private:
     m_finish_draws.push_back(g_issued.load());
     m_finish_token = m_token;
     Send(c);
+    // The command may still be in the gather pipe, or in its last burst.
+    m_finish_position = m_system.GetCommandProcessor().GetWritePosition();
     Flush();
   }
 
@@ -697,7 +831,10 @@ private:
     u32 tries = 0;
     while ((R16(CP) & 0x0C) != 0x0C)
     {
+      m_wait_position = m_system.GetCommandProcessor().GetWritePosition();
       Work(200);
+      if (m_is_at_breakpoint)
+        LeaveBreakpoint();
       if (++tries == 50000000)
       {
         Error("the FIFO never gets empty");
@@ -830,6 +967,44 @@ private:
       WaitForRetrace();
       break;
 
+    case Kind::Breakpoint:
+      Logic();
+      WriteLists();
+      if (m_random(4) == 0)
+        LookAtFifo();
+      // If there is only one now and then, the game gets to know of it too late.
+      if (m_tokens_in_draws || (m_has_surprises && m_random(20) == 0))
+        SetToken(true);
+      Draws();
+      if (m_waits_in_frame && m_random(10) == 0)
+        WaitForRetraceInFrame();
+      if (m_random.Chance(80))
+        SetToken(true);
+      SetBreakpoint();
+      if (m_random.Chance(80))
+        SetToken(true);
+      if (m_waits_in_frame && m_random(10) == 0)
+        WaitForRetraceInFrame();
+      if (m_random.Chance(80))
+        Draws();
+      if (m_random(3) == 0)
+        SetToken(true);
+      ShowPicture();
+      Logic();
+      if (m_random(4) == 0)
+        LookAtFifo();
+      SetDrawDone();
+      WaitDrawDone();
+      if (m_random(4) == 0)
+        LookAtFifo();
+      if (m_random(30) == 0)
+        CheckStatus();
+      if (m_random(40) == 0)
+        ResetFifo();
+      if (m_random.Chance(70))
+        WaitForRetrace();
+      break;
+
     case Kind::Token:
     {
       Logic();
@@ -879,6 +1054,7 @@ private:
     Flush();
     AttachCpu(0);
     AttachGpu(0, FifoBase(0), true);
+    m_known_position = m_system.GetCommandProcessor().GetWritePosition();
   }
 
   void FrameWithTwoFifos()
@@ -1001,6 +1177,15 @@ private:
   u32 m_finishes = 0, m_finish_interrupts = 0;
   std::deque<u32> m_finish_draws;
 
+  // Places in the FIFO, by the number of bytes that the game had sent: the GPU has got to the first
+  // one for all that the game knows.
+  u32 m_known_position = 0, m_finish_position = 0, m_breakpoint_position = 0;
+  u32 m_wait_position = 0;  // where the game last waited for something
+  u32 m_breakpoint = 0, m_breakpoint_interrupts = 0, m_breakpoint_draws = 0;
+  u16 m_breakpoint_token = 0, m_interrupt_token = 0;
+  bool m_is_at_breakpoint = false, m_handles_breakpoint_late = false;
+  bool m_is_breakpoint_early = false, m_waits_in_frame = false, m_has_surprises = false;
+
   u32 m_frame = 0;
   u32 m_next_serial = 1;
   u32 m_last_serial = 0;
@@ -1100,9 +1285,9 @@ int main(int argc, char** argv)
     std::thread video([&fifo] { fifo.RunGpuLoop(); });
     fifo.EmulatorState(true);
 
-    const auto& mid_waits =
-        FrameSkip::s_cpu_waits[static_cast<u32>(FrameSkip::CpuWait::MidFrame)].count;
-    const u32 mid_waits_before = mid_waits;
+    const u32 mid_waits_before = CountWaits(FrameSkip::CpuWait::MidFrame);
+    const u32 register_waits_before = CountWaits(FrameSkip::CpuWait::Register);
+    const u32 breakpoint_waits_before = CountWaits(FrameSkip::CpuWait::Breakpoint);
     const auto start = Clock::now();
     Stats stats;
     {
@@ -1123,13 +1308,23 @@ int main(int argc, char** argv)
     fifo.Shutdown();
     system.GetCoreTiming().Shutdown();
 
-    stats.mid_waits = mid_waits - mid_waits_before;
+    stats.mid_waits = CountWaits(FrameSkip::CpuWait::MidFrame) - mid_waits_before;
+    stats.register_waits = CountWaits(FrameSkip::CpuWait::Register) - register_waits_before;
+    stats.breakpoint_waits = CountWaits(FrameSkip::CpuWait::Breakpoint) - breakpoint_waits_before;
     if (show)
     {
       printf(
           "%s: %llu frames, waited for the GPU in the middle %llu times, %llu fields passed while "
           "it waited, %llu overflows\n",
           g_what.c_str(), stats.frames, stats.mid_waits, stats.fields_lost, stats.suspends);
+      if (stats.breakpoints != 0)
+      {
+        printf("  %llu breakpoints%s, %llu of them early, waits: %llu for the breakpoint, %llu at "
+               "a register, %llu tokens too late\n",
+               stats.breakpoints, stats.has_plain_breakpoints ? "" : " after other tokens",
+               stats.early_breakpoints, stats.breakpoint_waits, stats.register_waits,
+               stats.late_tokens);
+      }
     }
     // Where games go on too often or not often enough. The computer that runs this can be busy,
     // too, so these limits are far from what is usual.
@@ -1146,10 +1341,10 @@ int main(int argc, char** argv)
       printf("%s: %u wrong draws of %u, %llu frames, ahead of %llu, noticed %u times, pause %u, "
              "lists broken %d, %u alerts\n",
              g_what.c_str(), g_mismatches.load(), g_issued.load(), stats.frames, stats.ahead,
-             fifo.m_changed_frames + fifo.m_changed_mid_frames, fifo.m_pause,
+             fifo.m_changed_frames + fifo.m_mid_frame_mistakes, fifo.m_pause,
              fifo.m_stay_in_step + fifo.m_wait_in_mid_frame, g_alerts.load());
       rewritten += g_mismatches;
-      in_step += fifo.m_changed_frames + fifo.m_changed_mid_frames;
+      in_step += fifo.m_changed_frames + fifo.m_mid_frame_mistakes;
     }
     else if (g_errors != 0 || g_mismatches != 0 || g_alerts != 0)
     {
@@ -1168,6 +1363,11 @@ int main(int argc, char** argv)
     total.mid_ahead += stats.mid_ahead;
     total.mid_waits += stats.mid_waits;
     total.fields_lost += stats.fields_lost;
+    total.breakpoints += stats.breakpoints;
+    total.early_breakpoints += stats.early_breakpoints;
+    total.breakpoint_waits += stats.breakpoint_waits;
+    total.register_waits += stats.register_waits;
+    total.late_tokens += stats.late_tokens;
     times[KIND_NAMES[u32(kind)]] += seconds;
     ++g_progress;
   }
@@ -1189,6 +1389,14 @@ int main(int argc, char** argv)
     }
     if (s.fields_lost != 0)
       printf("             %llu fields passed while it waited for the GPU\n", s.fields_lost);
+    if (s.register_waits != 0)
+      printf("             waited for the GPU at a register %llu times\n", s.register_waits);
+    if (s.breakpoints != 0)
+    {
+      printf("             %llu breakpoints, %llu of them early, waited for %llu, %llu tokens too "
+             "late\n",
+             s.breakpoints, s.early_breakpoints, s.breakpoint_waits, s.late_tokens);
+    }
   }
   printf("games that change data too early: %u wrong draws, noticed %u times\n", rewritten,
          in_step);

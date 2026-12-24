@@ -14,7 +14,7 @@ BINARY=$(mktemp)
 trap 'rm -f "$BINARY"' EXIT
 
 # The order is that of ProgramIndex in CTRGPU.cpp.
-"$PICASSO" -o "$BINARY" CTRGPU.v.pica CTRGPUDraw.v.pica CTRGPUShade.v.pica
+"$PICASSO" -o "$BINARY" CTRGPU.v.pica CTRGPUDraw.v.pica CTRGPUShade.v.pica CTRGPUSkin.v.pica
 python3 - "$BINARY" > CTRGPUShader.inc <<'PYTHON'
 import sys
 

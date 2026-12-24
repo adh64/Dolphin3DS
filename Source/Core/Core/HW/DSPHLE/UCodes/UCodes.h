@@ -32,6 +32,8 @@ public:
   virtual void Initialize() = 0;
   virtual void HandleMail(u32 mail) = 0;
   virtual void Update() = 0;
+  // Whether Update() may have something to do before the next SwapUCode().
+  virtual bool NeedsUpdates() const { return true; }
 
   virtual void DoState(PointerWrap& p) = 0;
   static u32 GetCRC(UCodeInterface* ucode) { return ucode ? ucode->m_crc : UCODE_NULL; }
@@ -43,6 +45,7 @@ protected:
   // sent if they are be started via PrepareBootUCode.
   // The HLE can use this to
   bool NeedsResumeMail();
+  bool HasToSendResumeMail() const { return m_needs_resume_mail; }
 
   void DoStateShared(PointerWrap& p);
 

@@ -78,6 +78,7 @@ public:
 
   // These make the next update of the video interface or the audio DMA happen at another time.
   void RescheduleVI(u64 ticks);
+  void RescheduleDSP(u64 ticks);
   void RescheduleAudioDMA(u64 ticks);
 
   void TimeBaseSet();

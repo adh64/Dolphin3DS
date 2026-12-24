@@ -8,5 +8,5 @@ export PATH=${DEVKITPRO:-/opt/devkitpro}/tools/bin:$PATH
 
 binary=$(mktemp)
 trap 'rm -f "$binary"' EXIT
-picasso -o "$binary" CTRGPU.v.pica CTRGPUDraw.v.pica CTRGPUShade.v.pica
+picasso -o "$binary" CTRGPU.v.pica CTRGPUDraw.v.pica CTRGPUShade.v.pica CTRGPUSkin.v.pica
 od -An -v -tx1 -w16 "$binary" | sed 's/ \(..\)/0x\1, /g; s/ $//' > CTRGPUShader.inc

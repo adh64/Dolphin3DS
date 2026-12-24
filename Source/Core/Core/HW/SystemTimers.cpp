@@ -144,6 +144,11 @@ void SystemTimersManager::RescheduleVI(u64 ticks)
   Reschedule(m_event_type_vi, ticks);
 }
 
+void SystemTimersManager::RescheduleDSP(u64 ticks)
+{
+  Reschedule(m_event_type_dsp, ticks);
+}
+
 void SystemTimersManager::RescheduleAudioDMA(u64 ticks)
 {
   Reschedule(m_event_type_audio_dma, ticks);
@@ -302,7 +307,10 @@ void SystemTimersManager::Init()
   m_event_type_gpu_sleeper = core_timing.RegisterEvent("GPUSleeper", GPUSleepCallback);
   m_event_type_patch_engine = core_timing.RegisterEvent("PatchEngine", PatchEngineCallback);
 
+#ifndef __3DS__
+  // (On the 3DS, the video thread looks at the time itself: see FifoManager::TraceIdle().)
   core_timing.ScheduleEvent(0, m_event_type_gpu_sleeper);
+#endif
   core_timing.ScheduleEvent(vi.GetTicksPerHalfLine(), m_event_type_vi);
   core_timing.ScheduleEvent(0, m_event_type_dsp);
 
@@ -321,6 +329,7 @@ void SystemTimersManager::Shutdown()
   Common::Timer::RestoreResolution();
   m_localtime_rtc_offset = 0;
   m_event_type_vi = nullptr;
+  m_event_type_dsp = nullptr;
   m_event_type_audio_dma = nullptr;
 }
 

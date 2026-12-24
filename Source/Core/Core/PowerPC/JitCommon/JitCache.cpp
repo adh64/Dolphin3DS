@@ -476,7 +476,7 @@ void JitBaseBlockCache::SetAllAside()
     block.is_kept = KeepBlock(block);
     DestroyBlock(block);
     if (block.is_kept)
-      m_kept_blocks.insert(m_kept_blocks.end(), std::move(node));
+      m_kept_blocks.insert(std::move(node));
   }
   OnCodeChange(0, 0xFFFFFFFF);
 }
@@ -496,16 +496,12 @@ JitBlock* JitBaseBlockCache::FindKeptBlock(u32 em_address, CPUEmuFeatureFlags fe
   }
 
   const auto [begin, end] = m_kept_blocks.equal_range(physical_address);
-  for (auto it = end; it != begin;)
-  {
-    JitBlock& block = (--it)->second;
-    if (block.effectiveAddress == em_address && block.feature_flags == feature_flags &&
-        is_usable(block))
-    {
-      return &block;
-    }
-  }
-  return nullptr;
+  const auto it = std::find_if(begin, end, [&](auto& entry) {
+    const JitBlock& block = entry.second;
+    return block.effectiveAddress == em_address && block.feature_flags == feature_flags &&
+           is_usable(block);
+  });
+  return it != end ? &it->second : nullptr;
 }
 
 void JitBaseBlockCache::ReviveBlock(JitBlock& block, bool block_link)

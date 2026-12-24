@@ -109,6 +109,7 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
     SW::CTRGPU::PresentEfb(MathUtil::Rectangle<int>(left, top, right, bottom));
   };
   DirectDraw::s_copy_efb = SW::CTRGPU::CopyEfb;
+  DirectDraw::s_on_copied_to_ram = SW::CTRGPU::OnCopiedToRam;
 #endif
 
   return InitializeShared(std::make_unique<SWGfx>(std::move(window)),
@@ -122,6 +123,7 @@ void VideoSoftware::Shutdown()
 #ifdef __3DS__
   FrameSkip::s_present_efb = nullptr;
   DirectDraw::s_copy_efb = nullptr;
+  DirectDraw::s_on_copied_to_ram = nullptr;
   SW::CTRGPU::Shutdown();
 #endif
   ShutdownShared();

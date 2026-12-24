@@ -56,6 +56,13 @@ void BPInit()
   bpmem.bpMask = 0xFFFFFF;
 }
 
+// Where the command that is running is in the game's FIFO, if that's known.
+static u32 GetCommandAddress(Core::System& system)
+{
+  return DirectDraw::s_bp_command ? system.GetFifo().GetFifoAddress(DirectDraw::s_bp_command) :
+                                    PixelEngine::PixelEngineManager::NO_ADDRESS;
+}
+
 static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& xf_state_manager,
                       GeometryShaderManager& geometry_shader_manager, const BPCmd& bp,
                       int cycles_into_future)
@@ -196,10 +203,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
       if (!system.GetFifo().UseDeterministicGPUThread())
       {
         // may generate interrupt
-        system.GetPixelEngine().SetFinish(
-            cycles_into_future, DirectDraw::s_bp_command ?
-                                    system.GetFifo().GetFifoAddress(DirectDraw::s_bp_command) :
-                                    PixelEngine::PixelEngineManager::NO_ADDRESS);
+        system.GetPixelEngine().SetFinish(cycles_into_future, GetCommandAddress(system));
       }
       DEBUG_LOG_FMT(VIDEO, "GXSetDrawDone SetPEFinish (value: {:#04X})", bp.newvalue & 0xFFFF);
       return;
@@ -221,7 +225,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     if (!system.GetFifo().UseDeterministicGPUThread())
     {
       system.GetPixelEngine().SetToken(static_cast<u16>(bp.newvalue & 0xFFFF), false,
-                                       cycles_into_future);
+                                       cycles_into_future, GetCommandAddress(system));
     }
     DEBUG_LOG_FMT(VIDEO, "SetPEToken {:#06X}", bp.newvalue & 0xFFFF);
     return;
@@ -237,7 +241,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     if (!system.GetFifo().UseDeterministicGPUThread())
     {
       system.GetPixelEngine().SetToken(static_cast<u16>(bp.newvalue & 0xFFFF), true,
-                                       cycles_into_future);
+                                       cycles_into_future, GetCommandAddress(system));
     }
     DEBUG_LOG_FMT(VIDEO, "SetPEToken + INT {:#06X}", bp.newvalue & 0xFFFF);
     return;
@@ -341,7 +345,10 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         if (to_ram)
         {
           g_texture_cache->CopyRenderTargetToTexture(std::ref(resolved_data));
-          Core::System::GetInstance().GetFifo().OnRamWrite();
+          if (DirectDraw::s_on_copied_to_ram)
+            DirectDraw::s_on_copied_to_ram(resolved_data);
+          else
+            Core::System::GetInstance().GetFifo().OnRamWrite();
         }
       }
       else
@@ -1422,7 +1429,7 @@ void BPReload()
   // restore anything that goes straight to the renderer.
   // let's not risk actually replaying any writes.
   // note that PixelShaderManager is already covered since it has its own DoState.
-  DirectDraw::s_dirty = DirectDraw::DIRTY_ALL;
+  DirectDraw::MarkAllDirty();
   SetGenerationMode();
   BPFunctions::SetScissorAndViewport(g_framebuffer_manager.get(), bpmem.scissorTL, bpmem.scissorBR,
                                      bpmem.scissorOffset, xfmem.viewport);

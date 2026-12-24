@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 
 #include "Common/CommonTypes.h"
 #include "Common/Flag.h"
@@ -182,6 +183,28 @@ public:
 
   bool IsInterruptWaiting() const;
 
+  // Places in the game's FIFO, for the CPU thread: the number of bytes that it had sent by then.
+  // Unlike an address, that doesn't come again after a while.
+  u32 GetWritePosition() const { return m_bytes_sent; }
+  // How many bytes the FIFO has from this address on, and the address before so many bytes.
+  u32 GetBytesAfter(u32 address) const;
+  u32 GetAddressBefore(u32 num_bytes) const;
+  // How many of the last bytes can have commands that the video thread isn't done with.
+  u32 GetBytesLeft() const;
+
+  // For the CPU thread: the game gets to know that the GPU is done with everything before a place,
+  // though the video thread may not be. Until it is, the registers show the game this place.
+  void SetKnownPosition(u32 position);
+  // For the CPU thread: the game gets to know that the GPU has stopped at the breakpoint, before
+  // the video thread gets there. Returns false if that is about to raise the interrupt itself.
+  bool SetBreakpointEarly();
+  // Whether the game knows of a breakpoint early, and hasn't let the GPU go on yet.
+  bool IsBreakpointEarly() const { return m_is_breakpoint_early.load(); }
+
+  // For the CPU thread: if the game has switched off that the GPU reads the FIFO, the video thread
+  // may not know yet. This makes it stop, and waits for that.
+  void StopReads();
+
   void SetCpClearRegister();
   void SetCpControlRegister();
   void SetCpStatusRegister();
@@ -197,6 +220,11 @@ public:
   bool IsLinkedToGatherPipe() const { return m_cp_ctrl_reg.GPLinkEnable; }
 
 private:
+  bool IsStoppedAtBreakpoint() const;
+  void SetFifoFlags();
+  u32 GetShownDistance();
+  u32 GetShownReadPointer();
+
   SCPFifoStruct m_fifo;
 
   CoreTiming::EventType* m_event_type_update_interrupts = nullptr;
@@ -210,6 +238,14 @@ private:
 
   Common::Flag m_interrupt_set;
   Common::Flag m_interrupt_waiting;
+
+  // Only for the CPU thread:
+  u32 m_bytes_sent = 0;
+  std::optional<u32> m_known_position;
+  // The game has switched off that the GPU reads the FIFO, but the video thread doesn't know yet.
+  bool m_is_stop_pending = false;
+
+  std::atomic<bool> m_is_breakpoint_early = false;
 
   bool m_is_fifo_error_seen = false;
 

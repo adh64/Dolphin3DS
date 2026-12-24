@@ -109,6 +109,7 @@ std::string GetDetailName(CpuProfile::Activity activity, u32 detail)
            detail == JitArm11::INTERPRETING ? "first runs" :
            detail == JitArm11::REPORTING    ? "this report" :
            detail == JitArm11::REVIVING     ? "using blocks again" :
+           detail == JitArm11::LEARNING     ? "Boost" :
                                               "between blocks";
   case CpuProfile::Activity::Wait:
     if (detail == CpuProfile::FOR_DISC)
@@ -173,7 +174,7 @@ std::string JitArm11::DescribeActivities()
   return text;
 }
 
-void JitArm11::CountSliceEnd()
+void JitArm11::CountSlice()
 {
   ++m_slices;
   if (++m_slices_since_halved == SLICES_UNTIL_HALVED)
@@ -182,6 +183,11 @@ void JitArm11::CountSliceEnd()
     for (HotCandidate& candidate : m_hot_candidates)
       candidate.slices /= 2;
   }
+}
+
+void JitArm11::CountSliceEnd()
+{
+  CountSlice();
   // It isn't set if something else ended the slice: skipping an idle loop, for example.
   const u8* const slice_end = std::exchange(m_context.slice_end, nullptr);
   const bool is_sample = m_system.GetCoreTiming().GetSampleClock().EndsAtSample();
@@ -374,7 +380,7 @@ void JitArm11::LogProfile()
   }
 
   LogReport(fmt::format(
-      "since the last report, ran {} time slices with {} short breaks, compiled {} "
+      "since the last report, ran {} time slices, {} of them after a short break, compiled {} "
       "blocks, ran {} in the interpreter and looked up {}; compiled {} hot ones, now {} "
       "in {} KiB; changed the format of FPRs {} times, and compiled {} blocks again for "
       "that; used {} blocks again, now {} are in use and {} aren't, with {} KiB of code",
@@ -382,13 +388,34 @@ void JitArm11::LogProfile()
       std::exchange(m_compiled_blocks, 0), std::exchange(m_first_runs, 0),
       std::exchange(m_slow_dispatches, 0), std::exchange(m_compiled_hot_blocks, 0),
       m_hot_blocks.size(), (m_hot_code.GetSize() - m_hot_code.GetFreeSpace()) / 1024,
-      std::exchange(m_format_repairs, 0), std::exchange(m_format_changes, 0),
+      std::exchange(m_num_format_repairs, 0), std::exchange(m_num_format_changes, 0),
       std::exchange(m_revived_blocks, 0), m_block_cache.GetBlockCount(),
       m_block_cache.GetKeptBlockCount(),
       (m_usual_code.GetSize() - m_usual_code.GetFreeSpace()) / 1024));
+  LogReport(m_system.GetCoreTiming().DescribeEventCounts());
+  LogFormatRepairs();
   LogBusyBlocks();
   LogPaths();
   LogCalls();
+}
+
+// The blocks that found FPRs in the wrong format most often.
+void JitArm11::LogFormatRepairs()
+{
+  std::vector<std::pair<u32, u32>> blocks;
+  for (FormatRepairs& repairs : m_format_repairs)
+  {
+    if (repairs.total != 0)
+      blocks.emplace_back(std::exchange(repairs.total, 0), repairs.address);
+  }
+  if (blocks.empty())
+    return;
+  std::ranges::sort(blocks, std::ranges::greater{});
+  blocks.resize(std::min(blocks.size(), MAX_LOGGED_DETAILS));
+  std::string text = "changed the format of FPRs most often for";
+  for (const auto& [count, address] : blocks)
+    fmt::format_to(std::back_inserter(text), " {:08x} ({})", address, count);
+  LogReport(std::move(text));
 }
 
 // The blocks that took the most time since the last report. Their shares of the emulated time come

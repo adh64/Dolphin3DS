@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,15 +33,20 @@ namespace
 // RAM.
 struct EfbCopy
 {
-  u32 address = 0;  // in emulated RAM
-  u32 size = 0;     // in bytes; 0 = unused entry
-  u32 stride = 0;   // bytes per row of blocks
-  u32 rows = 0;     // rows of blocks
-  u32 width = 0;    // in the game's texels
+  u32 address = 0;   // in emulated RAM
+  u32 size = 0;      // in bytes; 0 = unused entry
+  u32 stride = 0;    // from one row of blocks to the next one, in bytes
+  u32 row_size = 0;  // bytes per row of blocks: more can be between two rows
+  u32 rows = 0;      // rows of blocks
+  u32 width = 0;     // in the game's texels
   u32 height = 0;
   TextureFormat format = TextureFormat::I4;
   // The game uses it in a way that needs the pixels in RAM.
   bool to_ram = false;
+  // For these: what the last copy has written, and whether that was still there when the next one
+  // came. Then, the game itself isn't interested in this memory.
+  std::optional<u32> ram_hash;
+  bool is_ram_untouched = false;
   // The game has put something else in its place.
   bool overwritten = false;
 
@@ -111,6 +118,31 @@ bool HasStamp(const EfbCopy& copy)
       return false;
   }
   return true;
+}
+
+// What is in RAM at the place of a copy.
+u32 HashRam(const EfbCopy& copy)
+{
+  const u8* const ram =
+      Core::System::GetInstance().GetMemory().GetPointerForRange(copy.address, copy.size);
+  u32 hash = 0;
+  for (u32 row = 0; ram && row < copy.rows; ++row)
+    hash = std::rotl(hash, 5) ^ HashMemory(ram + row * copy.stride, copy.row_size);
+  return hash;
+}
+
+// Whether two copies have bytes in common.
+bool Overlap(const EfbCopy& a, const EfbCopy& b)
+{
+  if (a.address >= b.address + b.size || b.address >= a.address + a.size)
+    return false;
+  if (a.stride != b.stride)
+    return true;
+  // They can also be next to each other in a larger texture.
+  const EfbCopy& first = a.address <= b.address ? a : b;
+  const EfbCopy& second = a.address <= b.address ? b : a;
+  const u32 distance = (second.address - first.address) % a.stride;
+  return distance < first.row_size || a.stride - distance < second.row_size;
 }
 
 // Which part of an EFB pixel goes to the colour or the alpha of a copy's texels.
@@ -284,19 +316,19 @@ PicaTevConfig MakeCopyCombiners(const CopyTexel& texel)
   return config;
 }
 
-// An entry for a copy of `size` bytes to `address`. Copies that this one overwrites are dropped.
-EfbCopy& PrepareCopyEntry(u32 address, u32 size)
+// An entry for a copy of the EFB. Others that this one overwrites are dropped.
+EfbCopy& PrepareCopyEntry(const EfbCopy& wanted)
 {
   EfbCopy* result = nullptr;
   EfbCopy* oldest = nullptr;
   for (EfbCopy& copy : s_copies)
   {
-    if (copy.size != 0 && copy.address == address)
+    if (copy.size != 0 && copy.address == wanted.address)
     {
       result = &copy;
       continue;
     }
-    if (copy.size != 0 && address < copy.address + copy.size && copy.address < address + size)
+    if (copy.size != 0 && Overlap(copy, wanted))
     {
       ReleaseTexture(copy);
       copy.size = 0;
@@ -445,35 +477,54 @@ bool CopyEfb(const FramebufferCopyResolvedData& copy)
   if (!ram || copy.covered_range == 0)
     return false;
 
-  EfbCopy& entry = PrepareCopyEntry(raw.dest_address, copy.covered_range);
-  const bool known = !entry.overwritten && entry.size == copy.covered_range &&
-                     entry.stride == raw.dest_stride && entry.format == copy.memory_format &&
-                     entry.width == copy.memory_width && entry.height == copy.memory_height;
+  const EfbCopy wanted{.address = raw.dest_address,
+                       .size = copy.covered_range,
+                       .stride = raw.dest_stride,
+                       .row_size = std::min(copy.bytes_per_row, raw.dest_stride),
+                       .rows = copy.num_blocks_y,
+                       .width = copy.memory_width,
+                       .height = copy.memory_height,
+                       .format = copy.memory_format};
+  EfbCopy& entry = PrepareCopyEntry(wanted);
+  const bool known = !entry.overwritten && entry.size == wanted.size &&
+                     entry.stride == wanted.stride && entry.row_size == wanted.row_size &&
+                     entry.format == wanted.format && entry.width == wanted.width &&
+                     entry.height == wanted.height;
   // In a skipped frame, the EFB only has the last drawn picture. If the last drawn frame made this
   // copy too, that one is right.
   if (FrameSkip::IsSkipping() && known && entry.copied_frame + 1 >= GetPictureCount())
     return true;
 
   // Whether this place still has what the last copy left there.
-  const bool used_before = entry.stamp != 0 && !entry.to_ram;
-  const bool has_stamp = used_before && !entry.overwritten && HasStamp(entry);
+  const bool used_before = entry.to_ram ? entry.ram_hash.has_value() : entry.stamp != 0;
+  const bool is_untouched = used_before && (entry.to_ram ? HashRam(entry) == *entry.ram_hash :
+                                                           !entry.overwritten && HasStamp(entry));
   Fifo::FifoManager& fifo = Core::System::GetInstance().GetFifo();
-  if (used_before && !has_stamp && fifo.IsGameAhead())
+  if (used_before && !is_untouched && fifo.IsGameAhead())
   {
     // The game has put something else there. It is ahead of this copy, so that has probably come
     // after the last use of the copy.
-    ReleaseTexture(entry);
-    entry = EfbCopy();
+    if (entry.to_ram)
+    {
+      entry.ram_hash.reset();
+      OnTextureMemoryWritten(entry.address, entry.row_size, entry.stride, entry.rows);
+    }
+    else
+    {
+      ReleaseTexture(entry);
+      entry = EfbCopy();
+    }
     return true;
   }
 
-  entry.address = raw.dest_address;
-  entry.size = copy.covered_range;
-  entry.stride = raw.dest_stride;
-  entry.rows = copy.num_blocks_y;
-  entry.width = copy.memory_width;
-  entry.height = copy.memory_height;
-  entry.format = copy.memory_format;
+  entry.address = wanted.address;
+  entry.size = wanted.size;
+  entry.stride = wanted.stride;
+  entry.row_size = wanted.row_size;
+  entry.rows = wanted.rows;
+  entry.width = wanted.width;
+  entry.height = wanted.height;
+  entry.format = wanted.format;
   entry.overwritten = false;
   entry.copied_frame = GetPictureCount();
   if (!g_ActiveConfig.bSkipEFBCopyToRam || raw.dest_stride < copy.bytes_per_row)
@@ -484,6 +535,7 @@ bool CopyEfb(const FramebufferCopyResolvedData& copy)
   if (entry.to_ram)
   {
     ReleaseTexture(entry);
+    entry.is_ram_untouched = is_untouched;
     return false;
   }
 
@@ -494,6 +546,7 @@ bool CopyEfb(const FramebufferCopyResolvedData& copy)
   {
     WARN_LOG_FMT(VIDEO, "No VRAM for a {}x{} EFB copy: copying it to RAM", width, height);
     entry.to_ram = true;
+    entry.is_ram_untouched = false;
     return false;
   }
   const float texel_size = raw.half_scale ? 1.0f : EFB_TO_TARGET;
@@ -504,15 +557,37 @@ bool CopyEfb(const FramebufferCopyResolvedData& copy)
                GetCopyTexel(raw.efbcopy_format, raw.is_intensity_format, raw.is_depth_format)),
            raw.is_depth_format, float(raw.src_rect.left) * EFB_TO_TARGET,
            float(raw.src_rect.top) * EFB_TO_TARGET, width, height);
-  if (!has_stamp || !known)
+  if (!is_untouched || !known)
     WriteStamp(entry, ram);
-  if (!has_stamp)
+  if (!is_untouched)
   {
     if (used_before)
       LogCopyToRam(entry, "the game has put something else there since the last one");
     fifo.OnRamWrite();
   }
   return true;
+}
+
+void OnCopiedToRam(const FramebufferCopyResolvedData& copy)
+{
+  const FramebufferCopyRawData& raw = copy.source_data;
+  OnTextureMemoryWritten(raw.dest_address, copy.bytes_per_row, raw.dest_stride, copy.num_blocks_y);
+  auto& system = Core::System::GetInstance();
+  Fifo::FifoManager& fifo = system.GetFifo();
+  if (const u8* const ram =
+          system.GetMemory().GetPointerForRange(raw.dest_address, copy.covered_range))
+  {
+    fifo.OnOwnWrite(ram, copy.covered_range);
+  }
+  const auto entry = std::ranges::find_if(s_copies, [&raw](const EfbCopy& other) {
+    return other.size != 0 && other.address == raw.dest_address && other.to_ram;
+  });
+  // The first copy to a place can be for something that the game does with it on the CPU. When
+  // there are more of them, and the game hasn't touched the last one, it only draws with them.
+  if (entry == s_copies.end() || !entry->is_ram_untouched)
+    fifo.OnRamWrite();
+  if (entry != s_copies.end())
+    entry->ram_hash = HashRam(*entry);
 }
 
 void ReleaseCopies()

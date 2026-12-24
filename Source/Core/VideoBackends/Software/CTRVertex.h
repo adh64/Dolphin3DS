@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Turns GameCube vertices (straight from the FIFO and the vertex arrays) into vertices for the 3DS
-// GPU. Its vertex shader does the matrices, the lights and most generated texture coordinates, so
-// most attributes only need their bytes swapped here. What the shader can't do (matrices that each
-// vertex has of its own, two colour channels at once, and a few others) is worked out on the CPU, a
-// small block of vertices at a time.
+// GPU. Its vertex shaders do the matrices, the lights and most generated texture coordinates, so
+// most attributes only need their bytes swapped here. What the shaders can't do (lights on vertices
+// that have matrices of their own, two colour channels at once, and a few others) is worked out on
+// the CPU, a small block of vertices at a time.
 //
 // Plain C++ with no 3DS dependency, so it can be checked on a PC against Dolphin's own code.
 
@@ -44,30 +44,35 @@ enum class CoordType : u8
 {
   None,
   Short,  // s16 u, v
+  Bytes,  // u16 u, v, each as two bytes, the upper one first: the GPU has no such numbers
   Float,  // float u, v
 };
 
-// The 3DS vertex: position, colour (r, g, b, a bytes), normal, then the used texture units.
+// The 3DS vertex: position, matrix indices, colour (r, g, b, a bytes), normal, then the used
+// texture units.
 struct VertexLayout
 {
   PositionType position = PositionType::Short;
+  // Four bytes: which of the game's matrices it takes. Its shader is CTRGPUSkin.v.pica.
+  bool matrix_indices = false;
   bool color = false;
   NormalType normal = NormalType::None;
   CoordType coords[NUM_UNITS] = {CoordType::None, CoordType::None, CoordType::None};
 
   u32 Stride() const;
+  u32 MatrixIndicesOffset() const;
   u32 ColorOffset() const;
   u32 NormalOffset() const;
   u32 CoordOffset(int unit) const;
   bool operator==(const VertexLayout&) const = default;
 };
-constexpr u32 MAX_VERTEX_STRIDE = 12 + 4 + 12 + NUM_UNITS * 8;
+constexpr u32 MAX_VERTEX_STRIDE = 12 + 4 + 4 + 12 + NUM_UNITS * 8;
 
 // The most lights that the vertex shader takes. (One that is different for colour and alpha counts
 // twice.)
 constexpr int MAX_SHADER_LIGHTS = 8;
 
-// The vertex shader's uniforms, in its order. See CTRGPUShade.v.pica for what they do.
+// The vertex shaders' uniforms, in their order. See CTRGPUShade.v.pica for what they do.
 struct VertexUniforms
 {
   struct Light
@@ -81,16 +86,22 @@ struct VertexUniforms
 
   float transform[4][4];
   float coords[NUM_UNITS][2][4];  // rows for u and v of each unit
+  // From here on, not for CTRGPUDraw.v.pica.
   float divisors[NUM_UNITS][4];
-  // From here on, only for CTRGPUShade.v.pica.
+  float offsets[NUM_UNITS][4];
   float material[2][4];
+  // Only for CTRGPUShade.v.pica.
   float ambient[2][4];
   float view[3][4];
   float normals[3][4];
   Light lights[MAX_SHADER_LIGHTS];
+  float vectors[NUM_UNITS][3][4];
+  // Only for CTRGPUSkin.v.pica, which has the game's matrices (xfmem.posMatrices) in front of them.
+  float selectors[NUM_UNITS][4];
+  float scales[4];
 };
 
-// The vertex shader's switches, in its order.
+// The vertex shaders' switches, in their order.
 enum VertexSwitch : u32
 {
   IS_LIT = 1u << 0,
@@ -99,6 +110,7 @@ enum VertexSwitch : u32
   USES_POSITION = 1u << 3,  // and 1 << 4, 1 << 5 for the other units
   USES_NORMAL = 1u << 6,    // up to 1 << 8
   DIVIDES = 1u << 9,        // up to 1 << 11
+  NORMALIZES = 1u << 12,    // up to 1 << 14
 };
 
 struct VertexShading
@@ -205,6 +217,10 @@ public:
   // Everything has to be updated after this.
   void SetShaderCanShade(bool can_shade) { m_shader_can_shade = can_shade; }
 
+  // Whether there's CTRGPUSkin.v.pica, too, for vertices that have matrices of their own. Needs
+  // the other one, and everything has to be updated after this.
+  void SetShaderCanSkin(bool can_skin) { m_shader_can_skin = can_skin; }
+
   // The vertex format of the next draw.
   void SetFormat(const TVtxDesc& desc, const VAT& vat);
 
@@ -244,8 +260,10 @@ public:
   // emulated RAM. Null if neither is.
   const u8* FindArrayData(const u8* src) const;
 
-  // Works out the colours that `count` vertices at `src` have in the end, for the report.
+  // Works out the colours that `count` vertices at `src` have in the end, and where they are in the
+  // 3DS' clip space, for the report.
   void GetColors(const u8* src, u32 count, u32* colors);
+  void GetClipPositions(const u8* src, u32 count, float (*positions)[4]);
 
   // Draws without normals use the last one of an earlier draw ("LIT" has lit text like that). This
   // writes it to where VertexLoaderManager keeps it.
@@ -354,12 +372,17 @@ private:
     float coords[8][BLOCK][3];
   };
 
-  bool IsSkinned() const { return m_position_index_offset >= 0; }
+  bool HasOwnMatrices() const { return m_position_index_offset >= 0; }
+  // They have matrices of their own, and are moved to view space here.
+  bool IsSkinned() const { return HasOwnMatrices() && !m_shader_skins; }
 
+  bool CanShaderSkin() const;
   void PlanPosition(const VertexTarget& target);
   void PlanChannel(int channel);
   void PlanCoords(const VertexNeeds& needs);
   bool PlanShaderCoord(int unit, const VertexNeeds& needs);
+  void PlanMatrixIndices(const VertexNeeds& needs);
+  bool PlanSelector(int unit, int coord);
   void PlanColors();
   bool PlanShaderLights(const ChannelPlan& plan);
   void PlanNormals();
@@ -384,6 +407,7 @@ private:
 
   // Returns false if one isn't for the GPU (IsGpuFloat).
   bool WritePositions(u8* out, u32 stride);
+  void WriteMatrixIndices(u8* out, u32 stride);
   void WriteColors(u8* out, u32 stride);
   void WriteComputedColors(u8* out, u32 stride);
   void WriteNormals(u8* out, u32 stride);
@@ -412,6 +436,7 @@ private:
   Attribute m_last_normal_format;
 
   bool m_shader_can_shade = false;
+  bool m_shader_can_skin = false;
 
   // Results of Update().
   VertexNeeds m_needs;
@@ -420,6 +445,10 @@ private:
   VertexShading m_shading;
   bool m_is_visible = false;
   bool m_expand = false;  // lines and points become triangles here
+  bool m_shader_skins = false;
+  // The vertices' fourth matrix index is a 1 instead: what units with the same matrix for all
+  // vertices multiply by.
+  bool m_has_index_one = false;
   float m_expand_position_matrix[4][4] = {};
   float m_view_to_clip[4][4] = {};
   float m_line_radius = 0, m_point_radius = 0;  // in 3DS clip space

@@ -3,6 +3,7 @@
 
 #include "VideoCommon/PixelEngine.h"
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 
@@ -56,7 +57,10 @@ void PixelEngineManager::DoState(PointerWrap& p)
   p.Do(m_signal_finish_interrupt);
 
   if (p.IsReadMode())
-    m_early_finish = m_passed_finish = NO_ADDRESS;
+  {
+    m_early_finish = m_passed = NO_ADDRESS;
+    m_num_early_tokens = 0;
+  }
 }
 
 void PixelEngineManager::Init()
@@ -75,7 +79,10 @@ void PixelEngineManager::Init()
   m_event_raised = false;
 
   m_early_finish = NO_ADDRESS;
-  m_passed_finish = NO_ADDRESS;
+  m_num_early_tokens = 0;
+  m_passed = NO_ADDRESS;
+  m_last_token = NO_ADDRESS;
+  m_tokens_in_frame = 0;
 
   m_signal_token_interrupt = false;
   m_signal_finish_interrupt = false;
@@ -158,7 +165,8 @@ void PixelEngineManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
   // Token register, readonly.
   mmio->Register(base | PE_TOKEN_REG, MMIO::ComplexRead<u16>([](Core::System& system, u32) {
                    auto& pe = system.GetPixelEngine();
-                   if (system.GetFifo().IsGameAhead())
+                   // The handler of an interrupt wants to know which token that is for.
+                   if (system.GetFifo().IsGameAhead() && !pe.m_signal_token_interrupt)
                    {
                      // The game expects the last token before the finish that it knows of.
                      system.GetFifo().CatchUp();
@@ -205,7 +213,7 @@ void PixelEngineManager::SetTokenFinish_OnMainThread(u64 userdata, s64 cycles_la
 {
   std::unique_lock lk(m_token_finish_mutex);
   m_event_raised = false;
-  m_system.GetFifo().OnTokenOrFinish(m_finish_interrupt_pending);
+  m_system.GetFifo().OnTokenOrFinish(m_finish_interrupt_pending, m_passed);
 
   if (m_token.load(std::memory_order_relaxed) != m_token_pending || m_token_interrupt_pending)
     FrameTrace::Add(FrameTrace::Event::Token, m_token_pending, m_token_interrupt_pending);
@@ -256,12 +264,36 @@ void PixelEngineManager::RaiseEvent(int cycles_into_future)
 
 // SetToken
 // THIS IS EXECUTED FROM VIDEO THREAD
-void PixelEngineManager::SetToken(const u16 token, const bool interrupt, int cycles_into_future)
+void PixelEngineManager::SetToken(const u16 token, const bool interrupt, int cycles_into_future,
+                                  u32 fifo_address)
 {
   DEBUG_LOG_FMT(PIXELENGINE, "VIDEO Backend raises INT_CAUSE_PE_TOKEN (btw, token: {:04x})", token);
   FrameTrace::Add(FrameTrace::Event::GpuToken, token, interrupt);
 
+  if (interrupt)
+  {
+    m_last_token = fifo_address;
+    ++m_tokens_in_frame;
+  }
+
   std::lock_guard lk(m_token_finish_mutex);
+
+  if (interrupt)
+    m_passed = fifo_address;
+  else if (token == m_token_pending)
+    return;  // Games send each token twice, for the interrupt and for the register.
+  if (m_num_early_tokens != 0)
+  {
+    if (!interrupt)
+      return;  // The register already has a later one.
+    if (fifo_address == m_early_tokens[0])
+    {
+      --m_num_early_tokens;
+      std::copy_n(m_early_tokens.begin() + 1, m_num_early_tokens, m_early_tokens.begin());
+      return;
+    }
+    m_system.GetFifo().OnTokenOutOfOrder(token);
+  }
 
   m_token_pending = token;
   m_token_interrupt_pending |= interrupt;
@@ -277,11 +309,12 @@ void PixelEngineManager::SetFinish(int cycles_into_future, u32 fifo_address)
   FrameTrace::Add(FrameTrace::Event::GpuFinish, fifo_address);
 
   m_system.GetFifo().OnFrameDone();
+  m_tokens_in_frame = 0;
 
   std::lock_guard lk(m_token_finish_mutex);
 
   m_finish_count.fetch_add(1, std::memory_order_release);
-  m_passed_finish = fifo_address;
+  m_passed = fifo_address;
   if (fifo_address != NO_ADDRESS && fifo_address == m_early_finish.load(std::memory_order_relaxed))
   {
     // The game knows. From now on, the token register shows it the tokens from before the finish
@@ -297,19 +330,53 @@ void PixelEngineManager::SetFinish(int cycles_into_future, u32 fifo_address)
   RaiseEvent(cycles_into_future);
 }
 
+// Whether the video thread has come to the command that is this many bytes before the FIFO's end,
+// and whether it's done with it: it can have read only the start of the command so far. Only for
+// the CPU thread, with m_token_finish_mutex locked.
+bool PixelEngineManager::HasPassed(u32 bytes_before_end) const
+{
+  return HasDone(bytes_before_end) ||
+         m_system.GetCommandProcessor().GetFifo().CPReadWriteDistance.load(
+             std::memory_order_acquire) < bytes_before_end;
+}
+
+bool PixelEngineManager::HasDone(u32 bytes_before_end) const
+{
+  // In this order: OnCommandsRead comes after a change of the distance.
+  const auto& command_processor = m_system.GetCommandProcessor();
+  return (m_passed != NO_ADDRESS &&
+          command_processor.GetBytesAfter(m_passed) <= bytes_before_end) ||
+         command_processor.GetBytesLeft() < bytes_before_end;
+}
+
+EarlyToken PixelEngineManager::SetTokenEarly(u16 token, u32 fifo_address, u32 bytes_before_end)
+{
+  {
+    std::lock_guard lk(m_token_finish_mutex);
+    if (HasDone(bytes_before_end))
+      return EarlyToken::Passed;
+    if (HasPassed(bytes_before_end) || m_event_raised || m_signal_token_interrupt ||
+        m_num_early_tokens == m_early_tokens.size())
+    {
+      return EarlyToken::NotYet;
+    }
+    m_early_tokens[m_num_early_tokens++] = fifo_address;
+    m_token_pending = token;
+    m_token_interrupt_pending = true;
+    m_event_raised = true;
+  }
+  m_system.GetCoreTiming().ScheduleEvent(0, m_event_type_set_token_finish, 0,
+                                         CoreTiming::FromThread::CPU);
+  return EarlyToken::Raised;
+}
+
 bool PixelEngineManager::SetFinishEarly(u32 fifo_address, u32 bytes_before_end)
 {
-  const auto& fifo = m_system.GetCommandProcessor().GetFifo();
   bool raise_event;
   {
     std::lock_guard lk(m_token_finish_mutex);
-
-    // In this order: OnCommandsRead comes after a change of the distance.
-    if (m_passed_finish == fifo_address ||
-        fifo.CPReadWriteDistance.load(std::memory_order_acquire) < bytes_before_end)
-    {
+    if (HasPassed(bytes_before_end))
       return false;
-    }
 
     m_early_finish.store(fifo_address, std::memory_order_release);
     m_finish_interrupt_pending = true;
@@ -334,20 +401,19 @@ bool PixelEngineManager::WaitForEarlyFinish(std::chrono::milliseconds time)
 
 void PixelEngineManager::ForgetEarlyFinish()
 {
-  if (GetEarlyFinish() == NO_ADDRESS)
-    return;
   std::lock_guard lk(m_token_finish_mutex);
   m_early_finish.store(NO_ADDRESS, std::memory_order_release);
+  m_num_early_tokens = 0;
 }
 
 // THIS IS EXECUTED FROM VIDEO THREAD
 void PixelEngineManager::OnCommandsRead()
 {
   // Only this thread changes it.
-  if (m_passed_finish == NO_ADDRESS)
+  if (m_passed == NO_ADDRESS)
     return;
   std::lock_guard lk(m_token_finish_mutex);
-  m_passed_finish = NO_ADDRESS;
+  m_passed = NO_ADDRESS;
 }
 
 }  // namespace PixelEngine

@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <elf.h>
 #include <functional>
 #include <malloc.h>
@@ -36,6 +37,7 @@
 #include <tuple>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>

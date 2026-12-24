@@ -85,6 +85,8 @@ struct Gen
   u32 reserved = 0;  // registers that only the group of instructions being made changes
   // For what was added later, so that each seed still gives the same program otherwise.
   Rng more{Rng(r).g() ^ 0x5EED};
+  // Compilers put into r0 what's needed only once: half of the programs use it a lot.
+  bool likes_r0 = more.P(50);
 
   Gen(Rng& rng) : r(rng) {}
   void E(u32 x) { code.push_back(x); }
@@ -96,7 +98,7 @@ struct Gen
     {
       g = r.P(60) ? r.R(3, 8) : r.Pick(FREE);
     } while ((reserved >> g & 1) != 0);
-    return g;
+    return likes_r0 && (reserved & 1) == 0 && more.P(25) ? 0 : g;
   }
   u32 Src() { return r.P(75) ? Free() : r.U(32); }
   u32 F() { return r.P(60) ? r.U(8) : r.U(32); }

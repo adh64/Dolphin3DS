@@ -125,27 +125,8 @@ void DescribePlace(const ReportedDraw& draw, std::string* text)
   low.fill(1e6f);
   high.fill(-1e6f);
   u32 behind = 0;
-  const u32 stride = draw.layout.Stride();
-  for (u32 i = 0; i < draw.num_vertices; ++i)
+  for (const auto& clip : draw.positions)
   {
-    const u8* const vertex = draw.vertices + i * stride;
-    std::array<float, 4> position{0, 0, 0, 1};
-    if (draw.layout.position == PositionType::Float)
-    {
-      std::memcpy(position.data(), vertex, 3 * sizeof(float));
-    }
-    else
-    {
-      std::array<s16, 3> numbers;
-      std::memcpy(numbers.data(), vertex, sizeof(numbers));
-      std::ranges::copy(numbers, position.begin());
-    }
-    std::array<float, 4> clip{};
-    for (int row = 0; row < 4; ++row)
-    {
-      for (int column = 0; column < 4; ++column)
-        clip[row] += draw.transform[row][column] * position[column];
-    }
     if (!(clip[3] > 0))
     {
       ++behind;
@@ -181,7 +162,8 @@ std::string DescribeValues(const ReportedDraw& draw)
     fmt::format_to(out, " {:x}.{:x}.{:x}.{:x}", color[0], color[1], color[2], color[3]);
   fmt::format_to(out, " amb {:08x} {:08x} mat {:08x} {:08x}", xfmem.ambColor[0], xfmem.ambColor[1],
                  xfmem.matColor[0], xfmem.matColor[1]);
-  fmt::format_to(out, " shader {:x}.{}.{}", draw.shading.switches, draw.shading.num_spot_lights,
+  fmt::format_to(out, " shader {}{:x}.{}.{}", draw.layout.matrix_indices ? "skin " : "",
+                 draw.shading.switches, draw.shading.num_spot_lights,
                  draw.shading.num_specular_lights);
 
   u32 lights = 0;

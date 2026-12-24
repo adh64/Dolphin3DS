@@ -352,6 +352,9 @@ void TestPlaying()
     // Closed in the HOME Menu while the game is running.
     Close();
   });
+  const std::string log = Read(ROOT + "Cache/Logs/dolphin.log");
+  Check(log.contains("% speed for"), "The log has to say how fast the games were");
+  Check(!log.contains("Profile: -"), "The time of the last game mustn't count for the next one");
   Run("Playing with details", [] {
     Wait(2);
     Press(KEY_X);

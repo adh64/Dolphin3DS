@@ -406,7 +406,7 @@ u32 NormalSize(NormalType type)
 
 u32 CoordSize(CoordType type)
 {
-  return type == CoordType::None ? 0 : type == CoordType::Short ? 4 : 8;
+  return type == CoordType::None ? 0 : type == CoordType::Float ? 8 : 4;
 }
 
 // The type of the 3DS vertex' normal for a GameCube format.
@@ -477,9 +477,14 @@ u32 MixChannels(const VertexNeeds& needs, u32 color0, u32 color1)
   return mix(needs.rgb, 0) | mix(needs.rgb, 8) | mix(needs.rgb, 16) | mix(needs.alpha, 24);
 }
 
-u32 VertexLayout::ColorOffset() const
+u32 VertexLayout::MatrixIndicesOffset() const
 {
   return PositionSize(position);
+}
+
+u32 VertexLayout::ColorOffset() const
+{
+  return MatrixIndicesOffset() + (matrix_indices ? 4 : 0);
 }
 
 u32 VertexLayout::NormalOffset() const
@@ -633,12 +638,6 @@ void VertexConverter::Update(u32 dirty, const VertexNeeds& needs, const VertexTa
     dirty = DIRTY_ALL;
   }
 
-  if (dirty & (DIRTY_FORMAT | DIRTY_POSITION_MATRICES | DIRTY_MATRIX_INDEX | DIRTY_VIEWPORT |
-               DIRTY_SCISSOR | DIRTY_LINE_WIDTH))
-  {
-    PlanPosition(target);
-  }
-
   if (dirty & (DIRTY_FORMAT | DIRTY_CHANNELS | DIRTY_LIGHTS))
   {
     m_channels[0].valid = false;
@@ -652,6 +651,18 @@ void VertexConverter::Update(u32 dirty, const VertexNeeds& needs, const VertexTa
 
   const bool needs_changed = !(needs == m_needs);
   m_needs = needs;
+
+  const bool shader_skins = CanShaderSkin();
+  if (shader_skins != m_shader_skins)
+  {
+    m_shader_skins = m_layout.matrix_indices = shader_skins;
+    dirty = DIRTY_ALL;
+  }
+  if (dirty & (DIRTY_FORMAT | DIRTY_POSITION_MATRICES | DIRTY_MATRIX_INDEX | DIRTY_VIEWPORT |
+               DIRTY_SCISSOR | DIRTY_LINE_WIDTH))
+  {
+    PlanPosition(target);
+  }
   if (needs_changed || (dirty & (DIRTY_FORMAT | DIRTY_POSITION_MATRICES | DIRTY_POST_MATRICES |
                                  DIRTY_MATRIX_INDEX | DIRTY_TEXGENS | DIRTY_COORD_SCALE)))
   {
@@ -708,10 +719,13 @@ void VertexConverter::PlanPosition(const VertexTarget& target)
   }
 
   float combined[4][4];
-  if (IsSkinned())
+  if (HasOwnMatrices())
   {
-    // Vertices with their own matrices are moved to view space here.
+    // Vertices with their own matrices are moved to view space first: here, or by
+    // CTRGPUSkin.v.pica.
     std::memcpy(combined, m, sizeof(combined));
+    m_uniforms.scales[0] = m_position.scale;
+    m_uniforms.scales[1] = m_normals[0].scale;
   }
   else
   {
@@ -908,23 +922,70 @@ void VertexConverter::PlanChannel(int channel)
   }
 }
 
+// Whether CTRGPUSkin.v.pica can take the vertices' own matrices.
+bool VertexConverter::CanShaderSkin() const
+{
+  if (!m_shader_can_skin || !HasOwnMatrices() || m_expand)
+    return false;
+  // It has no lights.
+  for (int channel = 0; channel < 2; ++channel)
+  {
+    if (m_needs.UsesChannel(channel) && m_channels[channel].lit)
+      return false;
+  }
+  return true;
+}
+
+// Which of the vertices' first bytes CTRGPUSkin.v.pica gets. The first one is the position's
+// matrix, and those of the texture coordinates that have one come after it.
+void VertexConverter::PlanMatrixIndices(const VertexNeeds& needs)
+{
+  bool needs_fourth = false, needs_one = false;
+  for (int unit = 0; unit < needs.num_units; ++unit)
+  {
+    const int coord = needs.coord[unit];
+    if (xfmem.texMtxInfo[coord].sourcerow != SourceRow::Normal)
+      continue;
+    needs_fourth |= m_coord_index_offset[coord] == 3;
+    needs_one |= m_coord_index_offset[coord] < 0;
+  }
+  m_has_index_one = needs_one || !needs_fourth;
+}
+
+// Tells CTRGPUSkin.v.pica which matrix a unit takes. Returns false if the vertices don't have it.
+bool VertexConverter::PlanSelector(int unit, int coord)
+{
+  float(&selector)[4] = m_uniforms.selectors[unit];
+  const int offset = m_coord_index_offset[coord];
+  if (offset < 0)
+  {
+    selector[3] = static_cast<float>(CoordMatrixIndex(coord));
+    return m_has_index_one;
+  }
+  if (offset > (m_has_index_one ? 2 : 3))
+    return false;
+  selector[offset] = 1.0f;
+  return true;
+}
+
 // Works out how the vertex shader gets a unit's texture coordinates. Returns false if it can't.
 bool VertexConverter::PlanShaderCoord(int unit, const VertexNeeds& needs)
 {
   const int coord = needs.coord[unit];
   const TexMtxInfo& info = xfmem.texMtxInfo[coord];
-  if (m_expand || info.texgentype != TexGenType::Regular || m_coord_index_offset[coord] >= 0)
+  if (m_expand || info.texgentype != TexGenType::Regular)
     return false;
 
   // What they are made from. The shader has no raw position or normal if the vertices are moved to
-  // view space here.
+  // view space here, and CTRGPUSkin.v.pica only takes the normal.
   const SourceRow source = info.sourcerow;
+  const bool is_coord = source >= SourceRow::Tex0 && source <= SourceRow::Tex7;
   const Attribute* attribute;
-  if (source >= SourceRow::Tex0 && source <= SourceRow::Tex7)
+  if (is_coord)
     attribute = &m_coords[static_cast<int>(source) - static_cast<int>(SourceRow::Tex0)];
   else if (!m_shader_can_shade || IsSkinned())
     return false;
-  else if (source == SourceRow::Geom)
+  else if (source == SourceRow::Geom && !m_shader_skins)
     attribute = &m_position;
   else if (source == SourceRow::Normal)
     attribute = &m_normals[0];
@@ -933,12 +994,29 @@ bool VertexConverter::PlanShaderCoord(int unit, const VertexNeeds& needs)
   if (attribute->mode == VertexComponentFormat::NotPresent)
     return false;
 
+  const bool has_z = !is_coord && info.inputform == TexInputForm::ABC1;
+  const bool has_q = info.projection == TexSize::STQ;
+  const PostMtxInfo& post_info = xfmem.postMtxInfo[coord];
+  const bool normalizes = xfmem.dualTexTrans.enabled && post_info.normalize;
+  // CTRGPUSkin.v.pica multiplies normals by one of the game's matrices, and only normalizes those.
+  const bool takes_matrix = m_shader_skins && !is_coord;
+  if (normalizes && (!m_shader_can_shade || (m_shader_skins && is_coord)))
+    return false;
+  if (takes_matrix)
+  {
+    if (!has_z || (normalizes && !has_q) || !PlanSelector(unit, coord))
+      return false;
+  }
+  else if (m_coord_index_offset[coord] >= 0)
+  {
+    return false;
+  }
+
   // Factors of x, y, z and 1 for s, t and q. Texture coordinates have a z of 1, and so has
   // everything else if only two components are to be used.
-  const bool has_z = source < SourceRow::Tex0 && info.inputform == TexInputForm::ABC1;
-  const float* const m = PositionMatrix(CoordMatrixIndex(coord));
   float rows[3][4] = {{}, {}, {0, 0, 0, 1}};
-  for (int r = 0; r < (info.projection == TexSize::STQ ? 3 : 2); ++r)
+  const float* const m = PositionMatrix(CoordMatrixIndex(coord));
+  for (int r = 0; r < (has_q ? 3 : 2); ++r)
   {
     const float* const row = &m[r * 4];
     rows[r][0] = row[0];
@@ -946,11 +1024,29 @@ bool VertexConverter::PlanShaderCoord(int unit, const VertexNeeds& needs)
     rows[r][2] = has_z ? row[2] : 0.0f;
     rows[r][3] = has_z ? row[3] : row[2] + row[3];
   }
+  float source_scale = attribute->scale;
+  float vectors[3][4] = {};
+  if (takes_matrix || normalizes)
+  {
+    // The shader makes s, t and q first. The rest is for these.
+    if (!takes_matrix)
+    {
+      for (int r = 0; r < 3; ++r)
+      {
+        for (int c = 0; c < 4; ++c)
+          vectors[r][c] = rows[r][c] * (c < 3 ? source_scale : 1.0f);
+      }
+    }
+    source_scale = 1.0f;
+    SetIdentity(rows);
+    if (takes_matrix && !has_q)
+    {
+      rows[2][2] = 0.0f;
+      rows[2][3] = 1.0f;
+    }
+  }
   if (xfmem.dualTexTrans.enabled)
   {
-    const PostMtxInfo& post_info = xfmem.postMtxInfo[coord];
-    if (post_info.normalize)
-      return false;
     const float* const post = &xfmem.postMatrices[post_info.index * 4];
     float result[3][4];
     for (int r = 0; r < 3; ++r)
@@ -991,7 +1087,7 @@ bool VertexConverter::PlanShaderCoord(int unit, const VertexNeeds& needs)
     const float row_scale = scale * size[r] * needs.scale[unit][r];
     float(&out)[4] = matrix[r];
     for (int c = 0; c < 3; ++c)
-      out[c] = rows[r][c] * row_scale * attribute->scale;
+      out[c] = rows[r][c] * row_scale * source_scale;
     out[3] = rows[r][3] * row_scale;
     // Keep the numbers small: the shader's have only 16 bits of mantissa.
     if (needs.repeats[unit][r] && !divides && std::fabs(out[3]) > 4.0f)
@@ -999,14 +1095,37 @@ bool VertexConverter::PlanShaderCoord(int unit, const VertexNeeds& needs)
   }
   float(&divisor)[4] = matrix[2];
   for (int c = 0; c < 3; ++c)
-    divisor[c] = divides ? q[c] * attribute->scale : 0.0f;
+    divisor[c] = divides ? q[c] * source_scale : 0.0f;
   divisor[3] = divides ? q[3] : 0.0f;
-  if (!AreGpuFloats(matrix))
+
+  CoordType type = FitsShort(attribute->format) ? CoordType::Short : CoordType::Float;
+  float(&offsets)[4] = m_uniforms.offsets[unit];
+  if (is_coord && m_shader_can_shade &&
+      attribute->format == static_cast<u8>(ComponentFormat::UShort))
+  {
+    // The bytes of u and v take all four components.
+    if (normalizes)
+      return false;
+    type = CoordType::Bytes;
+    for (int r = 0; r < 3; ++r)
+    {
+      const float u = matrix[r][0], v = attribute->elements == 2 ? matrix[r][1] : 0.0f;
+      offsets[r] = matrix[r][3];
+      matrix[r][0] = u * 256;
+      matrix[r][1] = u;
+      matrix[r][2] = v * 256;
+      matrix[r][3] = v;
+    }
+  }
+  if (!AreGpuFloats(matrix) || !AreGpuFloats(vectors) || !AreBelow(MAX_GPU_FLOAT, offsets))
     return false;
   std::memcpy(m_uniforms.coords[unit], matrix, sizeof(m_uniforms.coords[unit]));
   std::memcpy(m_uniforms.divisors[unit], divisor, sizeof(divisor));
+  std::memcpy(m_uniforms.vectors[unit], vectors, sizeof(vectors));
   if (divides)
     m_shading.switches |= DIVIDES << unit;
+  if (normalizes)
+    m_shading.switches |= NORMALIZES << unit;
 
   if (source == SourceRow::Geom)
   {
@@ -1020,7 +1139,7 @@ bool VertexConverter::PlanShaderCoord(int unit, const VertexNeeds& needs)
   }
   m_coord_origin[unit] = Origin::Raw;
   m_raw_coord[unit] = static_cast<u8>(attribute - m_coords.data());
-  m_layout.coords[unit] = FitsShort(attribute->format) ? CoordType::Short : CoordType::Float;
+  m_layout.coords[unit] = type;
   return true;
 }
 
@@ -1028,7 +1147,12 @@ void VertexConverter::PlanCoords(const VertexNeeds& needs)
 {
   std::memset(m_uniforms.coords, 0, sizeof(m_uniforms.coords));
   std::memset(m_uniforms.divisors, 0, sizeof(m_uniforms.divisors));
-  m_shading.switches &= ~(7 * (USES_POSITION | USES_NORMAL | DIVIDES));
+  std::memset(m_uniforms.offsets, 0, sizeof(m_uniforms.offsets));
+  std::memset(m_uniforms.vectors, 0, sizeof(m_uniforms.vectors));
+  std::memset(m_uniforms.selectors, 0, sizeof(m_uniforms.selectors));
+  m_shading.switches &= ~(7 * (USES_POSITION | USES_NORMAL | DIVIDES | NORMALIZES));
+  if (m_shader_skins)
+    PlanMatrixIndices(needs);
   for (int unit = 0; unit < NUM_UNITS; ++unit)
   {
     m_coord_origin[unit] = Origin::None;
@@ -1040,6 +1164,7 @@ void VertexConverter::PlanCoords(const VertexNeeds& needs)
     }
     m_coord_origin[unit] = Origin::Computed;
     m_layout.coords[unit] = CoordType::Float;
+    std::ranges::fill(m_uniforms.offsets[unit], 0.0f);
     m_uniforms.coords[unit][0][0] = 1.0f;
     m_uniforms.coords[unit][1][1] = 1.0f;
   }
@@ -1276,6 +1401,13 @@ bool VertexConverter::DescribeCopy(VertexCopyFormat* format)
   if (!add_numbers(m_position, 3, 0))
     return false;
 
+  if (m_layout.matrix_indices)
+  {
+    add({.mode = VertexComponentFormat::Direct},
+        m_has_index_one ? CopyType::WordWithOne : CopyType::Word, 0,
+        m_layout.MatrixIndicesOffset());
+  }
+
   if (m_color_origin == Origin::Computed)
     return false;
   if (m_color_origin == Origin::Raw)
@@ -1310,11 +1442,13 @@ bool VertexConverter::DescribeCopy(VertexCopyFormat* format)
   {
     if (m_coord_origin[unit] == Origin::Computed)
       return false;
-    if (m_coord_origin[unit] == Origin::Raw &&
-        !add_numbers(m_coords[m_raw_coord[unit]], 2, m_layout.CoordOffset(unit)))
-    {
+    if (m_coord_origin[unit] == Origin::None)
+      continue;
+    const Attribute& coord = m_coords[m_raw_coord[unit]];
+    if (m_layout.coords[unit] == CoordType::Bytes && coord.elements == 2)
+      add(coord, CopyType::Word, 0, m_layout.CoordOffset(unit));
+    else if (!add_numbers(coord, 2, m_layout.CoordOffset(unit)))
       return false;
-    }
   }
 
   format->stride = static_cast<u8>(m_src_stride);
@@ -1398,7 +1532,7 @@ void VertexConverter::StartBlock(const u8* src, u32 count)
   m_block.src = src;
   m_block.count = count;
   m_block.valid = 0;
-  if (IsSkinned())
+  if (HasOwnMatrices())
   {
     const u8* p = src + m_position_index_offset;
     for (u32 i = 0; i < count; ++i, p += m_src_stride)
@@ -1439,7 +1573,7 @@ void VertexConverter::NeedViewPositions()
     return;
   m_block.valid |= VALID_VIEW;
   NeedObjectPositions();
-  if (!IsSkinned())
+  if (!HasOwnMatrices())
   {
     TransformPoints(PositionMatrix(xfmem.MatrixIndexA.PosNormalMtxIdx), m_block.object,
                     m_block.view, m_block.count);
@@ -1493,7 +1627,7 @@ void VertexConverter::NeedViewNormals()
     return;
   m_block.valid |= VALID_VIEW_NORMALS;
   NeedNormals(false);
-  if (!IsSkinned())
+  if (!HasOwnMatrices())
   {
     TransformVectors(NormalMatrix(xfmem.MatrixIndexA.PosNormalMtxIdx), m_block.normals[0],
                      m_block.view_normals[0], m_block.count);
@@ -1526,7 +1660,7 @@ void VertexConverter::NeedViewTangents()
     for (u32 i = 0; i < m_block.count; ++i)
     {
       const u32 index =
-          IsSkinned() ? m_block.position_index[i] : u32(xfmem.MatrixIndexA.PosNormalMtxIdx);
+          HasOwnMatrices() ? m_block.position_index[i] : u32(xfmem.MatrixIndexA.PosNormalMtxIdx);
       TransformVectors(NormalMatrix(index), &m_block.normals[v][i], &m_block.view_normals[v][i], 1);
     }
   }
@@ -2044,6 +2178,16 @@ bool VertexConverter::WritePositions(u8* out, u32 stride)
   return largest.IsGpuFloat();
 }
 
+void VertexConverter::WriteMatrixIndices(u8* out, u32 stride)
+{
+  const u8* src = m_block.src;
+  for (u32 i = 0; i < m_block.count; ++i, src += m_src_stride, out += stride)
+  {
+    const u32 indices = Load32(src);
+    Store32(out, m_has_index_one ? (indices & 0x00FFFFFF) | 1 << 24 : indices);
+  }
+}
+
 void VertexConverter::WriteColors(u8* out, u32 stride)
 {
   if (m_color_origin == Origin::Computed)
@@ -2204,6 +2348,15 @@ void VertexConverter::WriteCoords(int unit, u8* out, u32 stride)
       }
       else if constexpr (std::is_same_v<T, u16>)
       {
+        if (m_layout.coords[unit] == CoordType::Bytes)
+        {
+          for (u32 i = 0; i < count; ++i, out += stride)
+          {
+            const u8* const p = fetch.Next();
+            Store32(out, two ? Load32(p) : Load16(p));
+          }
+          return;
+        }
         for (u32 i = 0; i < count; ++i, out += stride)
         {
           const u8* const p = fetch.Next();
@@ -2289,6 +2442,28 @@ void VertexConverter::GetColors(const u8* src, u32 count, u32* colors)
   }
 }
 
+void VertexConverter::GetClipPositions(const u8* src, u32 count, float (*positions)[4])
+{
+  while (count != 0)
+  {
+    const u32 n = std::min(count, BLOCK);
+    StartBlock(src, n);
+    NeedViewPositions();
+    for (u32 i = 0; i < n; ++i)
+    {
+      const float* const view = m_block.view[i];
+      for (int row = 0; row < 4; ++row)
+      {
+        const float* const m = m_view_to_clip[row];
+        positions[i][row] = m[0] * view[0] + m[1] * view[1] + m[2] * view[2] + m[3];
+      }
+    }
+    src += n * m_src_stride;
+    positions += n;
+    count -= n;
+  }
+}
+
 VertexConverter::Counts VertexConverter::Convert(Primitive primitive, u32 count, const u8* src,
                                                  u8* vertices, u16* indices, u32 first_index)
 {
@@ -2316,6 +2491,8 @@ VertexConverter::Counts VertexConverter::Convert(Primitive primitive, u32 count,
     StartBlock(src, n);
     if (!WritePositions(out, stride)) [[unlikely]]
       return {0, 0};
+    if (m_layout.matrix_indices)
+      WriteMatrixIndices(out + m_layout.MatrixIndicesOffset(), stride);
     if (m_layout.color)
       WriteColors(out + m_layout.ColorOffset(), stride);
     if (m_layout.normal != NormalType::None)

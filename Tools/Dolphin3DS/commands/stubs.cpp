@@ -104,7 +104,7 @@ void PixelEngine::PixelEngineManager::OnCommandsRead()
 void PixelEngine::PixelEngineManager::ForgetEarlyFinish()
 {
 }
-void PixelEngine::PixelEngineManager::SetToken(u16 token, bool interrupt, int cycles)
+void PixelEngine::PixelEngineManager::SetToken(u16 token, bool interrupt, int cycles, u32)
 {
   Record({EVENT_TOKEN, token, interrupt, EventTime(cycles)});
 }

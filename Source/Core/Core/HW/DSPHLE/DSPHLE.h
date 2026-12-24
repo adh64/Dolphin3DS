@@ -58,6 +58,7 @@ public:
   CMailHandler& AccessMailHandler() { return m_mail_handler; }
   void SetUCode(u32 crc);
   void SwapUCode(u32 crc);
+  void OnNewUCode();
 
   // For what takes long, such as mixing the game's sounds. A real DSP does that beside the CPU. If
   // this system has a core to spare, `work` runs on a thread of its own, too: it may only use the

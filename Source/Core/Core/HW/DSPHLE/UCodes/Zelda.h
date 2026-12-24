@@ -210,6 +210,7 @@ public:
   void Initialize() override;
   void HandleMail(u32 mail) override;
   void Update() override;
+  bool NeedsUpdates() const override { return HasToSendResumeMail(); }
 
   void DoState(PointerWrap& p) override;
 

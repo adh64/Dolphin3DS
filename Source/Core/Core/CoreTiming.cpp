@@ -4,9 +4,13 @@
 #include "Core/CoreTiming.h"
 
 #include <algorithm>
+#include <functional>
+#include <iterator>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -388,6 +392,7 @@ void CoreTimingManager::Advance()
     std::ranges::pop_heap(m_event_queue, std::ranges::greater{});
     m_event_queue.pop_back();
 #ifdef __3DS__
+    ++evt.type->count;
     const Common::CTR::CpuProfile::Scope scope(Common::CTR::CpuProfile::Activity::Events,
                                                reinterpret_cast<uintptr_t>(evt.type));
 #endif
@@ -668,6 +673,23 @@ void CoreTimingManager::TraceIdle()
                     static_cast<u32>(std::min<s64>(work, 0xFFFFFFFF)) / ticks_per_us);
   }
 }
+
+#ifdef __3DS__
+std::string CoreTimingManager::DescribeEventCounts()
+{
+  std::vector<std::pair<u32, std::string_view>> counts;
+  for (auto& [name, type] : m_event_types)
+  {
+    if (type.count != 0)
+      counts.emplace_back(std::exchange(type.count, 0), name);
+  }
+  std::ranges::sort(counts, std::ranges::greater{});
+  std::string text = "events:";
+  for (const auto& [count, name] : counts)
+    fmt::format_to(std::back_inserter(text), " {} {}", name, count);
+  return text;
+}
+#endif
 
 std::string CoreTimingManager::GetScheduledEventsSummary() const
 {

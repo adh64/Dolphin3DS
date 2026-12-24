@@ -1,0 +1,175 @@
+; Dolphin3DS GPU renderer: vertex shader for models that bend, where each vertex says which of the
+; game's matrices are for it. Its first uniforms are those of CTRGPUShade.v.pica. The game's matrices
+; take the place of the others, so there is no room for lights.
+
+.fvec transform[4]		; view space -> clip space
+.fvec coords[6]			; u and v of each texture unit
+.fvec divisors[3]		; what these are divided by
+.fvec offsets[3]		; x, y, z: added to u, v and the divisor
+.fvec material[2]		; factor of the vertex colour, and what is added to that
+
+; The game's matrices, as they are in xfmem.posMatrices: 64 rows. (CTRGPUDraw.cpp knows where they
+; are, and where the next two are.)
+.alias palette c24
+; For each unit that takes a matrix: factors of the vertex' four numbers that give the matrix' first
+; row.
+.alias selectors c88
+; x: of the position, y: of the normal
+.alias scales c91
+
+; Texture units that take their coordinates from the normal, with one of the game's matrices. If they
+; are normalized, that makes a vector with a length of one.
+.bool uses_normal0
+.bool uses_normal1
+.bool uses_normal2
+.bool divides0
+.bool divides1
+.bool divides2
+.bool normalizes0
+.bool normalizes1
+.bool normalizes2
+
+; z: a limit for numbers that others are multiplied with later, so that they stay finite.
+.constf consts(0.0, 1.0, 1073741824.0, 0.0)
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+
+.alias inpos v0
+.alias inclr v1
+.alias intc0 v2
+.alias intc1 v3
+.alias intc2 v4
+.alias innrm v5
+.alias inidx v6			; the position's matrix, then what `selectors` is for
+
+.alias result r0
+.alias index r1
+.alias vpos r2
+.alias pos r9
+.alias source r10
+.alias coord r11
+
+; (There must never be two `mova` in a row: that makes the GPU hang.)
+.entry skin
+.proc skin
+	mul pos.xyz, scales.xxx, inpos.xyz
+	mov pos.w, consts.y
+	mova a0.x, inidx.x
+	mov vpos.w, consts.y
+	dp4 vpos.x, palette[a0.x], pos
+	dp4 vpos.y, palette[a0.x+1], pos
+	dp4 vpos.z, palette[a0.x+2], pos
+	min vpos.xyz, consts.zzz, vpos.xyz
+	max vpos.xyz, -consts.zzz, vpos.xyz
+	dp4 outpos.x, transform[0], vpos
+	dp4 outpos.y, transform[1], vpos
+	dp4 outpos.z, transform[2], vpos
+	dp4 outpos.w, transform[3], vpos
+
+	mul result, material[0], inclr
+	add outclr, material[1], result
+
+	; (u, v, 0, 1), or four bytes of two numbers. All of it is (0, 0, 0, 1) if there is nothing.
+	mov source, intc0
+	ifu uses_normal0
+		dp4 index.x, selectors[0], inidx
+		mul source.xyz, scales.yyy, innrm.xyz
+		mova a0.x, index.x
+		mov coord.w, consts.y
+		dp4 coord.x, palette[a0.x], source
+		dp4 coord.y, palette[a0.x+1], source
+		dp4 coord.z, palette[a0.x+2], source
+		ifu normalizes0
+			dp3 coord.w, coord, coord
+			rsq coord.w, coord.w
+			min coord.w, consts.z, coord.w
+		.end
+		mul source.xyz, coord.xyz, coord.www
+		min source.xyz, consts.zzz, source.xyz
+		max source.xyz, -consts.zzz, source.xyz
+	.end
+	mov coord, consts.xxxx
+	dp4 coord.x, coords[0], source
+	dp4 coord.y, coords[1], source
+	add coord.xy, offsets[0].xy, coord.xy
+	ifu divides0
+		dp4 source.w, divisors[0], source
+		add source.w, offsets[0].z, source.w
+		rcp source.w, source.w
+		min source.w, consts.z, source.w
+		max source.w, -consts.z, source.w
+		mul coord.xy, coord.xy, source.ww
+	.end
+	mov outtc0, coord
+
+	; The same for unit 1.
+	mov source, intc1
+	ifu uses_normal1
+		dp4 index.x, selectors[1], inidx
+		mul source.xyz, scales.yyy, innrm.xyz
+		mova a0.x, index.x
+		mov coord.w, consts.y
+		dp4 coord.x, palette[a0.x], source
+		dp4 coord.y, palette[a0.x+1], source
+		dp4 coord.z, palette[a0.x+2], source
+		ifu normalizes1
+			dp3 coord.w, coord, coord
+			rsq coord.w, coord.w
+			min coord.w, consts.z, coord.w
+		.end
+		mul source.xyz, coord.xyz, coord.www
+		min source.xyz, consts.zzz, source.xyz
+		max source.xyz, -consts.zzz, source.xyz
+	.end
+	mov coord, consts.xxxx
+	dp4 coord.x, coords[2], source
+	dp4 coord.y, coords[3], source
+	add coord.xy, offsets[1].xy, coord.xy
+	ifu divides1
+		dp4 source.w, divisors[1], source
+		add source.w, offsets[1].z, source.w
+		rcp source.w, source.w
+		min source.w, consts.z, source.w
+		max source.w, -consts.z, source.w
+		mul coord.xy, coord.xy, source.ww
+	.end
+	mov outtc1, coord
+
+	; The same for unit 2.
+	mov source, intc2
+	ifu uses_normal2
+		dp4 index.x, selectors[2], inidx
+		mul source.xyz, scales.yyy, innrm.xyz
+		mova a0.x, index.x
+		mov coord.w, consts.y
+		dp4 coord.x, palette[a0.x], source
+		dp4 coord.y, palette[a0.x+1], source
+		dp4 coord.z, palette[a0.x+2], source
+		ifu normalizes2
+			dp3 coord.w, coord, coord
+			rsq coord.w, coord.w
+			min coord.w, consts.z, coord.w
+		.end
+		mul source.xyz, coord.xyz, coord.www
+		min source.xyz, consts.zzz, source.xyz
+		max source.xyz, -consts.zzz, source.xyz
+	.end
+	mov coord, consts.xxxx
+	dp4 coord.x, coords[4], source
+	dp4 coord.y, coords[5], source
+	add coord.xy, offsets[2].xy, coord.xy
+	ifu divides2
+		dp4 source.w, divisors[2], source
+		add source.w, offsets[2].z, source.w
+		rcp source.w, source.w
+		min source.w, consts.z, source.w
+		max source.w, -consts.z, source.w
+		mul coord.xy, coord.xy, source.ww
+	.end
+	mov outtc2, coord
+	end
+.end

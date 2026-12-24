@@ -194,7 +194,24 @@ u32 DSPHLE::DSP_UpdateRate()
 {
   // AX HLE uses 3ms (Wii) or 5ms (GC) timing period
   // But to be sure, just update the HLE every ms.
-  return m_system.GetSystemTimers().GetTicksPerSecond() / 1000;
+  const u32 ticks_per_ms = m_system.GetSystemTimers().GetTicksPerSecond() / 1000;
+#ifdef __3DS__
+  // The game's code has to stop for each update, and nearly all of them have nothing to do.
+  constexpr u32 QUIET_PERIOD_MS = 100;
+  if (!m_ucode || !m_ucode->NeedsUpdates())
+    return ticks_per_ms * QUIET_PERIOD_MS;
+#endif
+  return ticks_per_ms;
+}
+
+// The new one may need updates, in contrast to the last one.
+void DSPHLE::OnNewUCode()
+{
+#ifdef __3DS__
+  auto& system_timers = m_system.GetSystemTimers();
+  system_timers.RescheduleDSP(m_system.GetCoreTiming().GetTicks() +
+                              system_timers.GetTicksPerSecond() / 2000);
+#endif
 }
 
 void DSPHLE::SendMailToDSP(u32 mail)
@@ -216,6 +233,7 @@ void DSPHLE::SetUCode(u32 crc)
   m_mail_handler.ClearPending();
   m_ucode = UCodeFactory(crc, this, m_wii);
   m_ucode->Initialize();
+  OnNewUCode();
 }
 
 // TODO do it better?
@@ -237,6 +255,7 @@ void DSPHLE::SwapUCode(u32 crc)
     m_ucode = UCodeFactory(crc, this, m_wii);
     m_ucode->Initialize();
   }
+  OnNewUCode();
 }
 
 void DSPHLE::DoState(PointerWrap& p)

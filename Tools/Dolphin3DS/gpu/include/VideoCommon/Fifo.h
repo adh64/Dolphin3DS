@@ -9,8 +9,12 @@ namespace Fifo
 {
 struct FifoManager
 {
-  void OnRamWrite() {}
+  void OnRamWrite() { ++s_num_ram_writes; }
+  void OnOwnWrite(const u8*, u32) {}
   void OnRamRead(const u8*, u32, LateReadCheck::Kind) {}
-  bool IsGameAhead() const { return false; }
+  bool IsGameAhead() const { return s_is_game_ahead; }
+
+  static inline bool s_is_game_ahead = false;
+  static inline u32 s_num_ram_writes = 0;
 };
 }  // namespace Fifo

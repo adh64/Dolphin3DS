@@ -274,8 +274,9 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     such as one that returns how many pictures the TV has had so far.
   * **Singles and doubles:** a PowerPC register holds a double, but a game's 3D maths is made of singles,
     which take the ARM11 less time. The JIT keeps them as singles, and each block checks at its start
-    that they are. After something unusual, a block may have to compute with doubles for a while. The
-    JIT tries singles again after about a second, and then less and less often.
+    that they are. If they aren't, a short routine changes them right there, unless they would lose
+    something. After something unusual, a block may have to compute with doubles for a while. The JIT
+    tries singles again after about a second, and then less and less often.
   * **Tables:** a loop that goes through a table or an array asks the CPU's cache for the data of a later
     round, about 48 of the game's instructions ahead. The memory can fetch it while the loop goes on.
   * **Order of the instructions:** the ARM11 runs one instruction after the other, and waits up to eight
@@ -324,8 +325,13 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     looks again at some of what the video core has read late. If the game has changed that, both stay
     in step for a while, and `dolphin.log` says so. Large textures don't count, as a game that plays a
     movie changes those all the time.
-  * Both also stay in step while the video core writes something to the emulated RAM, such as a screen
-    copy that the game reads.
+  * Both also stay in step while the video core writes something to the emulated RAM that the game may
+    read, such as a screen copy. If the game hasn't touched the last few copies to the same place, it only
+    draws with them, and doesn't have to wait.
+  * A game that looks at the graphics chip's registers would see that it's far behind. Some do that in each
+    frame: the Galaxy games only want to know how far the chip is before they tell it where to stop for the
+    next frame. So the game sees the chip where it would be if it were done, and a stop that it sets takes
+    effect when the video core gets there.
   * If the game has nothing to do but wait for the video core, it goes on as soon as that sends it an
     interrupt.
   * Many games also have nothing to do for a while in the middle of a frame, mostly because they wait
@@ -346,9 +352,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   own shaders and pipelines up to date with each of them, which nothing here needs.
 * **Timed events:** Dolphin's emulated TV output and sound transfer wake up about 36,000 times a
   second, mostly to count. Here they wake up when something happens that the game can see, and
-  catch up on the counting when it looks. Dolphin also stops the game's code after 50,000 cycles at
-  the latest, and the JIT needs a few more stops to find busy code. If no event is due then, the code
-  goes on right away instead of leaving for Dolphin's main loop.
+  catch up on the counting when it looks. The sound chip's program would be asked a thousand times a
+  second whether it has something to say. Now that's only done while it may have. Dolphin also stops
+  the game's code after 50,000 cycles at the latest, and the JIT needs a few more stops to find busy
+  code. The game's code doesn't leave for Dolphin's main loop then: it calls what there is to do like
+  a function, and goes on right behind that. After 16 stops, it's the main loop's turn once.
 * **Sound mixing:** a real console's DSP mixes the game's sounds beside its CPU. Here, core 3 does. The
   game gets the DSP's answer about as late as on a real console, or once the mixing is done. It only
   has to wait if that isn't the case until shortly before the next piece of sound. 240 made-up games
@@ -417,7 +425,8 @@ frame. So Dolphin3DS finds the functions that do this and nothing else, and skip
    again in all frames.
 5. **Watching again.** Boost measures how much less work the hidden frames are. If that gets worse, or if a lot
    of new code has run in the meantime, it has another look, 15 seconds after the last one at the earliest.
-   Each time that this doesn't help, it waits twice as long before the next one.
+   Each time that this doesn't help, it waits twice as long before the next one. In some games, there's little
+   to find. If the hidden frames still take more than 85% of the time of others, it waits at least 4 minutes.
 
 At least every fourth frame is drawn completely, and if there's time to spare, all of them are. What Boost knows
 about a game, and whether it's on, is kept in `Cache/Boost/`.
@@ -447,6 +456,13 @@ How it draws:
 * **Vertices:** the game's vertices are converted straight into a compact format for the GPU, whose
   vertex shader applies the game's position and texture matrices and the projection. Each vertex of
   a strip or fan is converted once.
+* **Models that bend:** each of their vertices says which of the game's matrices is for it. Another
+  vertex shader has all 64 rows of them, and gets those that have changed before each draw. That
+  leaves no room for lights, so the CPU still works on such models if the game lights them.
+* **Shiny surfaces:** they take their texture coordinates from the normals, often as directions with a
+  length of one. The vertex shaders do that too. In a 3D scene of New Super Mario Bros. Wii, two
+  thirds of the 90,000 vertices per picture were like that, and nearly all others were part of models that
+  bend, so the CPU needed 140 ms for them.
 * **Copying them:** most draws only need their vertices collected from the game's lists and put in
   the order that the GPU reads. For each vertex format that a game uses, the renderer writes a piece
   of ARM code that does just that and nothing else, and hands it all draws that follow each other at
@@ -460,10 +476,11 @@ How it draws:
   colours and textures are only worked out again when the game has really changed them, and only what
   differs is sent to the GPU.
 * **Self test:** before the first game, the GPU draws a few test shapes and the result is read back.
-  There are two tests. The first is for positions, colours and textures: if those come out wrong,
-  `3DS GPU, compatible` is used instead. The second is for lights: if only that one fails, the CPU does the
-  lighting. `dolphin.log` says so in both cases. If the console hangs in a test, the next start skips
-  it and draws without what it was for, until you choose `3DS GPU` again.
+  There are three tests, one for each vertex shader. The first is for positions, colours and textures: if
+  those come out wrong, `3DS GPU, compatible` is used instead. The second is for lights, the third for models
+  that bend: if one of these fails, the CPU does what it was for. `dolphin.log` says so. If the console
+  hangs in a test, the next start skips it and draws without what it was for, until you choose `3DS GPU`
+  again.
 * **Numbers that the GPU can't handle:** games sometimes have matrices or vertices with something in
   them that isn't a number. The GameCube doesn't mind, but the 3DS GPU can hang. So they are left out,
   as well as numbers that are so large that a calculation in the vertex shader could overflow.
@@ -498,8 +515,12 @@ How it draws:
   differs is what the 3DS GPU can't do: two alpha tests at once, computed numbers beyond 0-255
   between the combiner stages, and some logic operations.
 * **Textures:** decoded with Dolphin's texture decoder, resized to a power of two (largest 512),
-  and stored as LA8, RGB565, RGBA5551, RGBA4, RGB8 or RGBA8 depending on the format and alpha. A
-  9.5 MB cache keeps them; each one is hashed at most once per frame.
+  and stored as LA8, RGB565, RGBA5551, RGBA4, RGB8 or RGBA8 depending on the format and alpha. That
+  happens a few rows at a time, so it doesn't need memory for the whole texture. A 9.5 MB cache keeps
+  them; each one is hashed at most once per frame.
+* **Textures that change:** games change small parts of large textures. New Super Mario Bros. Wii has all
+  tiles of a level in one with 1024x1024 pixels, and copies the moving ones (coins, question blocks) into it
+  in each frame. The renderer knows which part has changed, and only converts that again.
 * **EFB copies** (the game copies the screen or its depth to use as a texture) stay on the GPU: the
   copied area is drawn into a texture of its own in VRAM, with the colours changed to the copy's
   format by the combiners. RAM only gets a small stamp at three places in the copy, which shows
@@ -507,12 +528,14 @@ How it draws:
   than as the texture it was made for (another format, or as a part of a larger one), or its
   settings turn "EFB copies to texture" off, later copies to that address go the old way: the GPU
   finishes, the area is read back from VRAM, and Dolphin's encoder writes the texture to RAM.
-  Skipped frames don't repeat the copies of the last drawn one.
+  Skipped frames don't repeat the copies of the last drawn one. Several copies can be next to each other
+  in the same large texture.
 * **EFB peeks** (`AccessEFB`) read the software EFB, which the GPU doesn't draw to, so effects that
   read pixels back with the CPU can be wrong.
 * **XFB copies:** the EFB goes straight to the top screen, scaled to 320×240.
-* **Memory:** the linear heap (GPU-visible memory) is 15.75 MB: command list, a 2 MB ring for vertices
-  and indices, and the texture cache. That size puts the emulated RAM at an address that the JIT can
+* **Memory:** the linear heap (GPU-visible memory) is 15.75 MB: two command lists of 512 KB, 2 MB for
+  vertices and indices, and the texture cache. If a picture has more vertices, the renderer waits for the
+  GPU once and then makes more room for them. That size puts the emulated RAM at an address that the JIT can
   work with best. Before the GPU starts, only the parts of it that are new are written from the CPU's
   cache to the memory. (citro3d does that with the whole heap. Going by the CPU speed test, that takes
   up to 9 ms.)

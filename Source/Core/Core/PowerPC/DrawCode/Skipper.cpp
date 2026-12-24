@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -57,7 +58,8 @@ u32 CountFrames()
 // It comes before what the knowledge saves.
 struct FileHeader
 {
-  u32 is_on;
+  u16 is_on;
+  u16 distance_s;  // 0 in older files
   float ratio;
 };
 
@@ -195,9 +197,15 @@ void Skipper::MeasureFrames()
   if (std::exchange(m_has_measured, true) || m_num_learned == 0)
     return;
 
+  // Another look has to bring more than the seconds that it takes. In some games, there's little to
+  // find.
   constexpr float MIN_IMPROVEMENT = 0.05f;
+  constexpr float USELESS_RATIO = 0.85f;
+  constexpr u64 USELESS_DISTANCE_MS = 240'000;
   m_ratio_after = m_ratio;
-  if (m_ratio < m_ratio_before - MIN_IMPROVEMENT)
+  if (m_ratio > USELESS_RATIO)
+    m_distance_ms = std::max(m_distance_ms, USELESS_DISTANCE_MS);
+  else if (m_ratio < m_ratio_before - MIN_IMPROVEMENT)
     m_distance_ms = MIN_DISTANCE_MS;
   Save();
   WriteLog(
@@ -225,12 +233,13 @@ std::string Skipper::FindReasonToLearn() const
   constexpr float GOOD_RATIO = 0.4f;
   if (!m_has_measured || m_ratio < GOOD_RATIO)
     return {};
-  // It could be another part of the game.
+  // It could be another part of the game. New code alone doesn't mean much.
   constexpr float NEW_PART = 0.25f;
   constexpr float WORSE = 0.1f;
   constexpr u32 NEW_BLOCKS = 500;
   if (m_ratio > m_ratio_after + NEW_PART ||
-      (time_ms >= m_distance_ms && (m_ratio > m_ratio_after + WORSE || m_new_blocks >= NEW_BLOCKS)))
+      (time_ms >= m_distance_ms && m_ratio > m_ratio_after + WORSE) ||
+      (time_ms >= 4 * m_distance_ms && m_new_blocks >= NEW_BLOCKS))
   {
     return fmt::format("hidden frames take {:.0f}% of the time of others, and there are {} new "
                        "blocks",
@@ -423,7 +432,10 @@ bool Skipper::Load()
   m_is_on = header.is_on != 0;
   // If the file comes from an older version, it learns everything again.
   if (m_knowledge.Load(data))
+  {
     m_ratio_after = header.ratio;
+    m_distance_ms = std::max(header.distance_s * u64(1000), MIN_DISTANCE_MS);
+  }
   s_state = m_is_on ? State::On : State::Off;
   StartToMeasure();
   WriteLog(fmt::format("Boost: {}, {} functions and {} calls are known", m_is_on ? "on" : "off",
@@ -437,7 +449,9 @@ void Skipper::Save() const
     return;
   File::CreateFullPath(s_file);
   File::IOFile file(s_file, "wb");
-  const FileHeader header{.is_on = m_is_on, .ratio = m_ratio_after};
+  const u64 distance_s = std::min<u64>(m_distance_ms / 1000, std::numeric_limits<u16>::max());
+  const FileHeader header{
+      .is_on = m_is_on, .distance_s = static_cast<u16>(distance_s), .ratio = m_ratio_after};
   const std::vector<u8> data = m_knowledge.Save();
   if (!file || !file.WriteArray(&header, 1) || !file.WriteBytes(data.data(), data.size()))
     WriteLog(fmt::format("Boost: can't write {}", s_file));

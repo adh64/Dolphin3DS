@@ -53,6 +53,17 @@ public:
     m_reads[m_count++] = {data, size, kind, word, *word};
   }
 
+  // It wasn't the game that has changed what is there.
+  void Update(const u8* data, u32 size)
+  {
+    const auto begin = reinterpret_cast<uintptr_t>(data);
+    for (u32 i = 0; i < m_count; ++i)
+    {
+      if (reinterpret_cast<uintptr_t>(m_reads[i].word) - begin < size)
+        m_reads[i].value = *m_reads[i].word;
+    }
+  }
+
   // Something that is different now, or nullptr.
   const Read* FindChanged() const
   {

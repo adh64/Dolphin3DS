@@ -45,6 +45,23 @@ static bool OnFirstWrite(const void* address)
 
 using Pages = std::map<u32, std::array<u8, PAGE>>;
 
+static Pages CopyChangedPages()
+{
+  Pages pages;
+  for (const Undo& undo : s_undo)
+    memcpy(pages[undo.page].data(), g_ram + undo.page * PAGE, PAGE);
+  return pages;
+}
+
+static void WritePages(const Pages& pages)
+{
+  for (const auto& [page, data] : pages)
+  {
+    OnFirstWrite(g_ram + page * PAGE);
+    memcpy(g_ram + page * PAGE, data.data(), PAGE);
+  }
+}
+
 // What the pages have become. Then they're as they were before.
 static Pages TakeChangedPages()
 {
@@ -290,6 +307,9 @@ struct State
     memcpy((void*)g_ppc, cpu.data(), cpu.size());
     memcpy(g_system->GetMemory().GetL1Cache(), l1.data(), l1.size());
     g_gather.clear();
+    // The time slice that this was in is over. (Otherwise, emulated time could run backwards.)
+    g_ppc->downcount = 0;
+    g_system->GetCoreTiming().GetGlobals().slice_length = 0;
   }
 };
 
@@ -503,18 +523,46 @@ static void LoadFPRs(u32 context)
   }
 }
 
-static bool s_trace = false;
+#include "repairs.inc"
 
-// By the interpreter. Returns false if the program goes somewhere else, or on and on.
-static Result RunReference(const Program& program)
+static bool s_trace = false;
+static u64 s_bad_accesses = 0;
+
+static void ForgetWrongAddresses()
+{
+  g_has_wrong_address = false;
+  s_bad_accesses = g_system->GetMMU().GetNumBadAccesses();
+}
+
+static bool HasUsedWrongAddress()
+{
+  return g_has_wrong_address || g_system->GetMMU().GetNumBadAccesses() != s_bad_accesses;
+}
+
+// Functions may switch the FPU off. With FPUOFF=1, interrupts do so too, and the last one may have
+// come after the last instruction that needs the FPU.
+static void GetFPRsBack()
+{
+  g_ppc->msr.FP = 1;
+  if (ReadGuest32(FPU_CONTEXT) == INTERRUPT_CONTEXT)
+    LoadFPRs(PROGRAM_CONTEXT);
+}
+
+// By the interpreter.
+static Result RunReference(const Program& program, Tracker* tracker)
 {
   constexpr u32 MAX_INSTRUCTIONS = 20000;
   auto& timing = g_system->GetCoreTiming();
   timing.RemoveAllEvents(g_ev_poll);
   timing.RemoveAllEvents(g_ev_irq);
   g_phase = "interpreter";
+  tracker->Start();
+  ForgetWrongAddresses();
   for (u32 i = 0; i < MAX_INSTRUCTIONS; ++i)
   {
+    // (On the PC, an address that's wrong for the game may be a right one for this program.)
+    if (HasUsedWrongAddress())
+      return Result::WrongAddress;
     const u32 pc = g_ppc->pc;
     if (pc == END_PC)
       return Result::Same;
@@ -526,13 +574,19 @@ static Result RunReference(const Program& program)
     if (s_trace)
       printf("  %08x: %s\n", pc,
              Common::GekkoDisassembler::Disassemble(ReadGuest32(pc), pc).c_str());
+    if (!tracker->Note(pc, ReadGuest32(pc)))
+      return Result::WrongAddress;
     g_system->GetInterpreter().SingleStep();
   }
   return Result::Endless;
 }
 
+static u32 s_repairs = 0;
+
 static Result RunCase(const Program& program, Rng& r, u32 entry, std::string* diff)
 {
+  constexpr u32 MAX_REPAIRS = 200, MAX_REPAIRS_OF_LOOPS = 20;
+  static Tracker tracker(program);
   s_undo.clear();
   s_tracks_writes = true;
   g_system->GetPowerPC().Reset();
@@ -547,13 +601,8 @@ static Result RunCase(const Program& program, Rng& r, u32 entry, std::string* di
   g_ppc->msr.Hex = 0x0000A032;
   g_system->GetPowerPC().MSRUpdated();
   RandomRegisters(program, r, entry);
-  // (The arguments on the stack are there in both runs.)
-  const Pages arguments = [] {
-    Pages pages;
-    for (const Undo& undo : s_undo)
-      memcpy(pages[undo.page].data(), g_ram + undo.page * PAGE, PAGE);
-    return pages;
-  }();
+  // (What's there now, such as the arguments on the stack, is there in both runs.)
+  Pages arguments = CopyChangedPages();
   u8* const l1 = g_system->GetMemory().GetL1Cache();
   for (u32 i = 0; i < 0x4000; i += 4)
   {
@@ -563,24 +612,48 @@ static Result RunCase(const Program& program, Rng& r, u32 entry, std::string* di
   g_gather.clear();
   State init, ref, jit;
   init.Take();
-  g_saw_subnormal = false;
-  g_has_wrong_address = false;
-  const Result result = RunReference(program);
-  const bool saw_subnormal = g_saw_subnormal;
+  Rng repairs{Rng(r).g()};
+  Result result;
+  for (u32 count = 0, loops = 0;; ++count)
+  {
+    g_saw_subnormal = false;
+    result = RunReference(program, &tracker);
+    if (result == Result::Endless)
+      ++loops;
+    if (result == Result::Same || count == MAX_REPAIRS || loops == MAX_REPAIRS_OF_LOOPS)
+      break;
+    const std::optional<Repair> repair = tracker.FindRepair(result, repairs);
+    if (!repair)
+      break;
+    ++s_repairs;
+    TakeChangedPages();
+    init.Restore();
+    WritePages(arguments);
+    const bool is_register = repair->origin.kind == Origin::Kind::Register;
+    const u32 where = repair->origin.where;
+    const u32 old_value = is_register ? u32(g_ppc->gpr[where]) : ReadGuest32(where);
+    const u32 value = repair->keeps_difference ? old_value + repair->difference : repair->value;
+    if (s_trace)
+      printf("  ==== again, with %s%08x = %08x\n", is_register ? "register " : "", where, value);
+    if (is_register)
+      g_ppc->gpr[where] = value;
+    else
+      WriteGuest32(where, value);
+    arguments = CopyChangedPages();
+    init.Take();
+  }
+  GetFPRsBack();
   ref.Take();
   const Pages ref_pages = TakeChangedPages();
   if (result != Result::Same)
     return result;
-  // (On the PC, an address that's wrong for the game may be a right one for this program.)
-  if (g_has_wrong_address)
-    return Result::WrongAddress;
+  // The JIT takes subnormal singles for zeros, which can lead it anywhere in this program.
+  if (g_saw_subnormal)
+    return Result::Ignored;
 
   init.Restore();
-  for (const auto& [page, data] : arguments)
-  {
-    OnFirstWrite(g_ram + page * PAGE);
-    memcpy(g_ram + page * PAGE, data.data(), PAGE);
-  }
+  WritePages(arguments);
+  ForgetWrongAddresses();
   g_max_ticks = g_system->GetCoreTiming().GetTicks() + 2000000;
   g_poll_period = r.P(50) ? 1 + r.U(r.P(50) ? 30 : 400) : 5000;
   if (s_trace)
@@ -599,10 +672,7 @@ static Result RunCase(const Program& program, Rng& r, u32 entry, std::string* di
                                                 if (b.effectiveAddress - entry < 0x40)
                                                   DumpBlock(b, stdout);
                                               });
-  // (The last interrupt may have come after the last instruction that needs the FPU.)
-  g_ppc->msr.FP = 1;
-  if (ReadGuest32(FPU_CONTEXT) == INTERRUPT_CONTEXT)
-    LoadFPRs(PROGRAM_CONTEXT);
+  GetFPRsBack();
   jit.Take();
   const Pages jit_pages = TakeChangedPages();
 
@@ -619,18 +689,17 @@ static Result RunCase(const Program& program, Rng& r, u32 entry, std::string* di
     *diff += Fuzz::CompareWindow(ref.l1, jit.l1, 0xE0000000, true);
   if (g_timeout)
     *diff += "  only the JIT timed out\n";
-  if (g_has_wrong_address)
+  if (HasUsedWrongAddress())
     *diff += "  only the JIT has used a wrong address\n";
-  if (diff->empty())
-    return Result::Same;
-  return saw_subnormal ? Result::Ignored : Result::Different;
+  return diff->empty() ? Result::Same : Result::Different;
 }
 }  // namespace GameCode
 
 // SEED COUNT LOG...: COUNT made-up memories, in each of which CASES=n calls are tried. ONLY=address
-// tries only that function, and CASE=n shows what one of the calls does. With FPUOFF=1, each
-// interrupt switches the FPU off. CONTEXT=address of the game's OSLoadContext lets the game's own
-// code save and load the registers.
+// tries only that function, and CASE=n shows what one of the calls does. UNTESTED=1 lists the
+// functions that never got to their end, in spite of all repairs (see repairs.inc). With FPUOFF=1,
+// each interrupt switches the FPU off. CONTEXT=address of the game's OSLoadContext lets the game's
+// own code save and load the registers.
 static int GameMain(int argc, char** argv)
 {
   using namespace GameCode;
@@ -666,6 +735,7 @@ static int GameMain(int argc, char** argv)
          program.stubs.size());
 
   std::array<u32, 6> results{};
+  std::map<u32, std::array<u32, 6>> results_of_entries;
   int failures = 0;
   std::map<u32, u32> failed;
   for (u32 seed = first; seed < first + count && failures < max_failures; ++seed)
@@ -690,6 +760,7 @@ static int GameMain(int argc, char** argv)
         s_trace = shown_case == int(i * 10 + n);
         const Result result = RunCase(program, r, entry, &diff);
         ++results[int(result)];
+        ++results_of_entries[entry][int(result)];
         if (result == Result::LeftCode || result == Result::Endless)
           break;
         if (result != Result::Different)
@@ -704,10 +775,18 @@ static int GameMain(int argc, char** argv)
   }
   s_tracks_writes = false;
   mprotect(g_ram, RAM_SIZE, PROT_READ | PROT_WRITE);
+  if (getenv("UNTESTED"))
+  {
+    for (const auto& [entry, n] : results_of_entries)
+      if (n[0] == 0)
+        printf("untested: %08x (left the code %u, wrong addresses %u, endless %u)\n", entry, n[2],
+               n[3], n[4]);
+  }
   printf(
       "%u the same, %u different, %u left the code, %u used wrong addresses, %u endless, %u with "
-      "subnormal singles ignored, %u interrupts\n",
-      results[0], results[1], results[2], results[3], results[4], results[5], u32(g_irqs));
+      "subnormal singles ignored, %u interrupts, %u repairs\n",
+      results[0], results[1], results[2], results[3], results[4], results[5], u32(g_irqs),
+      s_repairs);
   return failures != 0;
 }
 
