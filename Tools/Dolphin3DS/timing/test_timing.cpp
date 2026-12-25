@@ -6,6 +6,7 @@
 // once with the original files and once with the current ones; both have to print the same.
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <string>
@@ -28,6 +29,8 @@
 static std::vector<std::string> s_trace;
 static std::vector<u32> s_blocks;
 static u32 s_advances = 0;
+static constexpr u64 NEVER = std::numeric_limits<u64>::max();
+static u64 s_exception_time = NEVER;
 
 void Trace(const char* what, u32 a, u32 b)
 {
@@ -150,6 +153,11 @@ static void Run(Core::System& system, MMIO::Mapping* mmio, const Op& op)
     send_to_drive(0xE2000000 | (op.a & 3) << 16, 0, 0);
     Trace("music status", op.a & 3, mmio->Read<u32>(system, DI | 0x20));
     break;
+  case 24:  // an exception that the game has to hear of soon
+    system.GetPPCState().Exceptions |= EXCEPTION_DECREMENTER;
+    system.GetCoreTiming().ForceExceptionCheck(op.a);
+    s_exception_time = std::min(s_exception_time, system.GetCoreTiming().GetTicks() + op.a);
+    break;
   }
 }
 
@@ -171,7 +179,7 @@ static std::vector<Op> MakeOps(Random& r, u32 count)
     time += Range(r, 1, scale == 0 ? 50 : scale == 1 ? 20000 : scale == 2 ? 200000 : 3000000);
     if (music && r() % 30 == 0)
       time += Range(r, 1, 200000000);
-    Op op{time, r() % 24, r(), r()};
+    Op op{time, r() % 25, r(), r()};
     if (music && r() % 3 == 0)
       op.kind = r() % 5 == 0 ? 14 : Range(r, 20, 23);
     switch (op.kind)
@@ -220,6 +228,9 @@ static std::vector<Op> MakeOps(Random& r, u32 count)
       op.a = Range(r, 1, 0x100000) * 8;
       op.b = Range(r, 1, r() % 2 ? 60 : 10000) * 32;
       break;
+    case 24:
+      op.a = r() % 4 ? Range(r, 0, 3000) : 0;
+      break;
     }
     if (!modes && ((op.kind >= 4 && op.kind <= 9) || op.kind == 16))
       op.kind = r() % 2 ? 19 : 0;
@@ -244,6 +255,12 @@ int main(int argc, char** argv)
   core_timing.Shutdown();
   for (u32 c = first; c < cases; ++c)
   {
+#ifdef NEW_CODE
+    // Slices are divided for the samples of the JIT's profile. In some cases, that's most of them.
+    SampleClock::MIN_DISTANCE = c % 2 ? 800000 : 1500;
+    SampleClock::MAX_DISTANCE = c % 2 ? 2800000 : 30000;
+#endif
+    s_exception_time = NEVER;
     s_trace.clear();
     s_blocks.clear();
     Random r(seed * 100000 + c);
@@ -280,19 +297,28 @@ int main(int argc, char** argv)
         Trace("interrupts", cause, 0);
       last_cause = cause;
     };
-    core_timing.Advance();
+    // (The last case has stopped in the middle of a slice.)
+#ifdef NEW_CODE
+    if (!core_timing.ContinueSlice())
+#endif
+      core_timing.Advance();
     check_interrupts();
     // Every case ends some frames after the last access.
     const u64 end = ops.back().time + 20000000;
     size_t i = 0;
+    u64 cycles = 0;
     while (true)
     {
       const u64 now = core_timing.GetTicks();
+      if (now != cycles)
+        Trace("wrong time", static_cast<u32>(cycles), 0);
+      cycles = now;
       const u64 next = i < ops.size() ? ops[i].time : end;
       const s64 until_next = static_cast<s64>(next - now);
       if (until_next < ppc.downcount)
       {
         ppc.downcount -= static_cast<int>(until_next);
+        cycles += until_next;
         if (i >= ops.size())
           break;
         if (show_ops)
@@ -309,9 +335,19 @@ int main(int argc, char** argv)
       }
       else
       {
+        cycles += ppc.downcount;
         ppc.downcount = 0;
-        core_timing.Advance();
         ++s_advances;
+        if (core_timing.GetTicks() > s_exception_time)
+          Trace("exception too late", 0, 0);
+#ifdef NEW_CODE
+        // The JIT doesn't always look at everything between two slices.
+        if (core_timing.TryStartNextSlice())
+          continue;
+#endif
+        core_timing.Advance();
+        ppc.Exceptions &= ~EXCEPTION_DECREMENTER;
+        s_exception_time = NEVER;
       }
       check_interrupts();
     }

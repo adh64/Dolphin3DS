@@ -147,6 +147,13 @@ public:
   // For JITs, at the end of a timing slice: starts the next one if no event is due, and nothing
   // else has to be looked at. That takes far less time than Advance().
   bool TryStartNextSlice();
+#ifdef __3DS__
+  // The JIT's profile divides timing slices. If the last one only ended for that, this goes on with
+  // the rest of it, without a look at anything. Otherwise, the game would hear of what other
+  // threads have to say just before a sample, and the profile would mostly show what it does about
+  // that.
+  bool ContinueSlice();
+#endif
 
   // Pretend that the main CPU has executed enough cycles to reach the next event.
   void Idle();

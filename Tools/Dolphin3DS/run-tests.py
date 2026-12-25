@@ -27,7 +27,7 @@ TIME_LIMIT = 900
 # it's all as on a 3DS: code only gets compiled after the interpreter has run it a few times.
 JIT_SETTINGS = {
     "usual": {"ABI": "1"},
-    "interrupts": {"IRQ": "997"},
+    "interrupts": {"IRQ": "997", "SAMPLES": "1200"},
     "hot-blocks": {"TIERS": "1", "HISTORY": "100", "IRQ": "1501"},
     "compatible": {"COMPAT": "1", "TIERS": "1"},
     "sessions": {"SESSIONS": "1", "TIERS": "1", "HISTORY": "100", "ABI": "1"},
@@ -220,6 +220,11 @@ def tests(programs, guests, elf, scale, seed):
     yield "output", [program("output", str(seed + 10 * i), count(10), "1000") for i in range(4)]
     yield "voices", [program("voices", count(20000), seeds[0])]
     yield "voices-arm11", [program("voices-arm11", count(20000), seeds[0])]
+
+    yield "disc", [
+        *[program("disc", "cases", str(seed + 30 * i), count(30)) for i in range(4)],
+        *[program("disc", "threads", str(seed + 20 * i), count(20)) for i in range(2)],
+    ]
 
     yield "app", [program("app", programs.parent / "sd-card")]
     yield "folders", [

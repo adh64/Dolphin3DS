@@ -63,11 +63,12 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `commands`, `commands-ahead` | The fast reader for the game's graphics commands does the same as Dolphin's, in the same order |
 | `commands-lists` | The same with display lists that stay for many frames, as the reader remembers where their draws are. The game changes them, calls parts of them, and loads others in their place. Also whether the notes about changed memory say the right thing for any range of pages, and what happens when a change isn't noted |
 | `ahead` | Made-up games and the video core on two real threads, with the games running ahead of the video, also past the places where they make the GPU stop. Some of them don't like that |
-| `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port |
+| `fifo`, `timing` | Writing graphics commands, and the console's timed events. Both print the same as with the code from before the port, also when the JIT's profile divides the time between the events |
 | `ios` | A made-up game that finds Wii Remotes through the emulated IOS, reads their input and sends them reports, with pauses and mistakes. IOS leaves out the updates in which nothing would happen, but has to give the same answers at the same times as with the code from before the port |
 | `mixer` | A made-up game with sound: mixing on another core has to give the same memory, mails and interrupts as mixing right away |
 | `output` | What goes to the 3DS's speakers. Made-up sounds of all sources come and go, at times too slowly. The mixer has to make the same of them as Dolphin's, but silent sources may not take any time |
 | `voices`, `voices-arm11` | The code for one voice against Dolphin's, once in plain C++ and once with the ARM11's instructions for two samples at a time |
+| `disc` | Reading ahead from the disc image: made-up games read made-up discs, each of them several times in nearly the same order. They have to get what's on the disc at any time, also with damaged notes about that order, unreadable discs and too little memory, and only one thread may use the disc |
 | `app` | The whole app with buttons, touch and made-up games: the first start, the list of games, the settings, playing, games that don't start, stop by themselves or freeze, and SD cards of earlier builds, whose settings and saves have to stay |
 | `buttons` | The 3DS build itself: each button arrives at the GameCube controller, the Wii Remote and the Nunchuk |
 | `folders` | The layer that remembers what's in Dolphin's folders on the SD card (`CardFolders.cpp`): random requests, also from several threads and with failures, have to get the same answers as without it |
@@ -86,7 +87,7 @@ with finding the reason (all of them are environment variables, unless they are 
 
 | Program | For a closer look |
 | --- | --- |
-| `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it. With `MIN=1`, it's reduced to the instructions that matter first. The settings have to be those of the test that failed: `ABI=1`, `IRQ=997`, `ARRAYS=50` and so on. With `MAXSLICE=n`, the JIT stops after at most n cycles, even if there's no event. Unlike the 3DS's CPU, the simulated one doesn't round between the two steps of a multiply-add here, as that would hide other mistakes: `FUSED=0` turns that off |
+| `jit fuzz SEED 1` | Shows the random program with this seed, and what's different after it. With `MIN=1`, it's reduced to the instructions that matter first. The settings have to be those of the test that failed: `ABI=1`, `IRQ=997`, `ARRAYS=50` and so on. With `MAXSLICE=n`, the JIT stops after at most n cycles, even if there's no event, and with `SAMPLES=n`, its profile looks where the program is every n to 3n cycles. Unlike the 3DS's CPU, the simulated one doesn't round between the two steps of a multiply-add here, as that would hide other mistakes: `FUSED=0` turns that off |
 | `jit ELF` | `WATCH=80001234` lists what writes to this address, `TRACEPC=1` every jump. `SHOW=1` prints what the program says |
 | `jit frames ELF` | `SHOW=1` prints which functions were called from where and why they can or can't be skipped, `LOG=file` writes Dolphin's log, `LEARN=n` switches Boost on after n percent of the frames |
 | `jit waits ELF` | `KIND=n` runs only one of the loops, `SHOW=1` prints how much of the time was skipped in each, `PATHS=1` the way through each hot block |
@@ -98,6 +99,7 @@ with finding the reason (all of them are environment variables, unless they are 
 | `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |
 | `app FOLDER PICTURES` | Saves pictures of all screens in the folder `PICTURES`. `FOLDER` is the SD card. It gets deleted first |
 | `timing`, `fifo`, `ios` | `CASE=n` with `OPS=1` (`timing`) or `SHOW=1` (`ios`), `DUMP=n` with `OPS=1` (`fifo`) |
+| `disc cases SEED COUNT`, `disc threads SEED COUNT` | `SHOW=1` prints how much was ready when the game asked for it, each time that it was played |
 | `start ELF CIA SD_CARD` | When the time is up, it prints what each thread is waiting for, and the functions on its stack. The SD card stays in the folder `dolphin3ds-tests` for temporary files, with the app's `dolphin.log` |
 
 One more test needs the log of a real game: `jit game SEED COUNT dolphin.log` calls each function that the
@@ -138,6 +140,8 @@ REPORT=report.txt TIERS=1 JITONLY=1 MAX=60000000 bin/jit guest-programs/game/gam
 time bin/jit compile 5 dolphin.log
 # Reading the controls
 bin/control-cost
+# How long made-up games wait for a model of an SD card, compared to reading only what they ask for
+bin/disc time 1 12
 # Converting the vertices of a picture that a dolphin.log describes, one line for each of its materials
 env $(../Tools/Dolphin3DS/elf/vertex-offsets.sh) bin/vertex-cost Binaries/Dolphin3DS.elf dolphin.log
 ```
@@ -184,6 +188,7 @@ Three differences are known and allowed for:
 | `vertices`, `copies`, `commands`, `ahead`, `frameskip` | Video |
 | `mixer`, `output`, `voices` | Sound |
 | `app` | The app's own screens, with stand-ins for libctru and for the parts of Dolphin that run a game |
+| `disc` | Reading ahead from the disc image |
 | `timing`, `fifo`, `ios`, `original.patch` | Tests against the code from before the port. The patch makes that compile in here |
 | `elf` | Runs functions of the finished 3DS build, or the app until it shows the list of games, one ARM instruction at a time. `kernel.h` stands in for the 3DS's system |
 | `libraries` | Stand-ins for the few things that the tests need from other libraries |

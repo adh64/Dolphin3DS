@@ -35,6 +35,7 @@
 #include "Core/ConfigLoaders/BaseConfigLoader.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/HW/DVD/ReadAhead.h"
 #include "Core/HW/GCPad.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/HW/Wiimote.h"
@@ -339,6 +340,13 @@ std::atomic<bool> Skipper::s_is_frozen = false;
 std::atomic<State> Skipper::s_state = State::Off;
 std::atomic<float> Skipper::s_percent = 0;
 }  // namespace DrawCode
+
+// ---- The disc ----
+
+bool DVD::ReadAhead::FreeMemory()
+{
+  return false;
+}
 
 // ---- Video ----
 

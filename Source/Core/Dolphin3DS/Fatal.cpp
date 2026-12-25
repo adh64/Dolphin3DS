@@ -20,6 +20,8 @@
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 
+#include "Core/HW/DVD/ReadAhead.h"
+
 #include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Messages.h"
 #include "Dolphin3DS/Storage.h"
@@ -159,6 +161,9 @@ void OnTerminate()
 
 void OnOutOfMemory()
 {
+  // `new` tries again when this returns.
+  if (DVD::ReadAhead::FreeMemory())
+    return;
   ShowAndExit("Out of memory: a C++ allocation failed.");
 }
 

@@ -38,6 +38,7 @@
 #include "Core/ConfigLoaders/BaseConfigLoader.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/HW/DVD/ReadAhead.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/DrawCode/Skipper.h"
@@ -223,7 +224,7 @@ public:
         "{:.1f}%\n  Each frame: {:.0f} draws ({:.0f} kept) in {:.0f} batches and {:.1f} parts, "
         "{:.1f}k triangles, {:.1f} textures ({:.0f} tiles)\n"
         "  {:.0f}k commands/s, FIFO {} KiB, {:.0f} KiB/s in {:.0f} pieces/s\n"
-        "  The CPU waited {:.1f}% of the time:{}\n  Sound:{}\n  Video core events {}",
+        "  The CPU waited {:.1f}% of the time:{}\n  Sound:{}\n  Disc:{}\n  Video core events {}",
         interval.Speed(), interval.Seconds(), interval.PerSecond(&Counters::frames_drawn),
         interval.PerSecond(&Counters::frames_drawn) + interval.PerSecond(&Counters::frames_skipped),
         SPEED_INTERVAL, m_speeds, interval.Share(&Counters::video_us),
@@ -239,7 +240,7 @@ public:
             10,
         interval.PerSecond(&Counters::fifo_bytes) / 1024.0,
         interval.PerSecond(&Counters::fifo_pieces), interval.Share(&Counters::cpu_wait_us),
-        interval.DescribeWaits(), interval.DescribeSound(),
+        interval.DescribeWaits(), interval.DescribeSound(), interval.DescribeDisc(),
         CpuProfile::DescribeEvents(CpuProfile::Core::Video));
     Common::CTR::BackgroundLog::Write(Common::Log::LogType::VIDEO, std::move(text));
     m_last_logged = interval.now;
@@ -293,6 +294,13 @@ private:
     u32 sound_time;
     u32 sound_delay;
 
+    u32 disc_reads;
+    u32 disc_missing_reads;
+    u32 disc_kib_ahead;
+    u32 disc_unused_kib;
+    u32 disc_source_reads;
+    u32 disc_source_us;
+
     // How often the two threads were found doing what.
     std::array<u32, CpuProfile::NUM_ACTIVITIES> cpu_samples;
     std::array<u32, CpuProfile::MAX_VIDEO_PHASES> video_samples;
@@ -332,6 +340,12 @@ private:
             .sound_voices = get(CpuProfile::s_sound_work.voices),
             .sound_time = get(CpuProfile::s_sound_work.time),
             .sound_delay = get(CpuProfile::s_sound_work.delay),
+            .disc_reads = get(DVD::ReadAhead::s_reads),
+            .disc_missing_reads = get(DVD::ReadAhead::s_missing_reads),
+            .disc_kib_ahead = get(DVD::ReadAhead::s_kib_ahead),
+            .disc_unused_kib = get(DVD::ReadAhead::s_unused_kib),
+            .disc_source_reads = get(DVD::ReadAhead::s_source_reads),
+            .disc_source_us = get(DVD::ReadAhead::s_source_us),
             .cpu_samples = CpuProfile::GetSamples(),
             .video_samples = CpuProfile::GetVideoSamples()};
   }
@@ -398,6 +412,19 @@ private:
                          CpuProfile::s_sound_work.longest_time.exchange(0) / 1000.0,
                          average(now.sound_voices - before.sound_voices),
                          average(now.sound_delay - before.sound_delay) / 1000.0);
+    }
+    std::string DescribeDisc() const
+    {
+      const u32 reads = now.disc_reads - before.disc_reads;
+      const u32 missing = now.disc_missing_reads - before.disc_missing_reads;
+      const u32 source_reads = now.disc_source_reads - before.disc_source_reads;
+      return fmt::format(
+          " {} reads, {:.1f}% of them ready, {} KiB read ahead, {} of them for "
+          "nothing, {:.2f} ms for each of {} reads from the image",
+          reads, (reads - missing) * 100.0 / std::max(reads, 1u),
+          now.disc_kib_ahead - before.disc_kib_ahead, now.disc_unused_kib - before.disc_unused_kib,
+          (now.disc_source_us - before.disc_source_us) / 1000.0 / std::max(source_reads, 1u),
+          source_reads);
     }
     double CpuShare(CpuProfile::Activity activity) const
     {
@@ -685,6 +712,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   s_stop_requested = false;
   // Draw at least every fourth frame.
   FrameSkip::s_max_skip = 3;
+  DVD::ReadAhead::SetFile(GetCacheFile(entry, "Disc"));
   DrawCode::Skipper::SetFile(GetCacheFile(entry, "Boost"));
   JitArm11::SetCodeFile(GetCacheFile(entry, "JIT"), code_checksum);
 

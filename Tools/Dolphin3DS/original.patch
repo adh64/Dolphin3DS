@@ -10,6 +10,20 @@ diff -ru a/Core/CoreTiming.cpp b/Core/CoreTiming.cpp
    }
  
    auto& ppc_state = m_system.GetPPCState();
+diff -ru a/Core/HW/DVD/DVDInterface.cpp b/Core/HW/DVD/DVDInterface.cpp
+--- a/Core/HW/DVD/DVDInterface.cpp
++++ b/Core/HW/DVD/DVDInterface.cpp
+@@ -1513,8 +1513,8 @@
+ 
+     // Schedule this read to complete at the appropriate time
+     const ReplyType chunk_reply_type = chunk_length == length ? reply_type : ReplyType::NoReply;
+-    dvd_thread.StartReadToEmulatedRAM(output_address, offset, chunk_length, partition,
+-                                      chunk_reply_type, ticks_until_completion);
++    dvd_thread.StartReadToEmulatedRAM(output_address, offset, chunk_length, length - chunk_length,
++                                      partition, chunk_reply_type, ticks_until_completion);
+ 
+     // Advance the read window
+     output_address += chunk_length;
 diff -ru a/Core/HW/GPFifo.cpp b/Core/HW/GPFifo.cpp
 --- a/Core/HW/GPFifo.cpp
 +++ b/Core/HW/GPFifo.cpp

@@ -117,6 +117,9 @@ void CoreTimingManager::Init()
   // that slice.
   m_is_global_timer_sane = true;
   m_current_event_time = 0;
+#ifdef __3DS__
+  m_sample_clock = {};
+#endif
 
   // Reset data used by the throttling system
   ResetThrottle(0);
@@ -207,6 +210,10 @@ void CoreTimingManager::DoState(PointerWrap& p)
   p.Do(m_event_fifo_id);
 
   p.DoMarker("CoreTimingData");
+#ifdef __3DS__
+  // (The time may have gone back.)
+  m_sample_clock = {};
+#endif
 
   MoveEvents();
   p.DoEachElement(m_event_queue, [this](PointerWrap& pw, Event& ev) {
@@ -368,15 +375,17 @@ void CoreTimingManager::ForceExceptionCheck(s64 cycles)
 {
   cycles = std::max<s64>(0, cycles);
   auto& ppc_state = m_system.GetPPCState();
+#ifdef __3DS__
+  // (Also if the slice ends sooner: that may only be for the profile.)
+  m_sample_clock.LimitSlice(m_globals.global_timer + m_globals.slice_length -
+                            DowncountToCycles(ppc_state.downcount) + cycles);
+#endif
   if (DowncountToCycles(ppc_state.downcount) > cycles)
   {
     // downcount is always (much) smaller than MAX_INT so we can safely cast cycles to an int here.
     // Account for cycles already executed by adjusting the m_globals.slice_length
     m_globals.slice_length -= DowncountToCycles(ppc_state.downcount) - static_cast<int>(cycles);
     ppc_state.downcount = CyclesToDowncount(static_cast<int>(cycles));
-#ifdef __3DS__
-    m_sample_clock.ShortenSlice();
-#endif
   }
 }
 
@@ -614,8 +623,28 @@ bool CoreTimingManager::UseSyncOnSkipIdle() const
   return m_config_sync_on_skip_idle;
 }
 
+#ifdef __3DS__
+bool CoreTimingManager::ContinueSlice()
+{
+  auto& ppc_state = m_system.GetPPCState();
+  const s64 now =
+      m_globals.global_timer + m_globals.slice_length - DowncountToCycles(ppc_state.downcount);
+  const s64 rest = m_sample_clock.GetRest(now);
+  if (rest <= 0)
+    return false;
+  m_globals.global_timer = now;
+  m_globals.slice_length = m_sample_clock.StartSlice(now, static_cast<int>(rest));
+  ppc_state.downcount = CyclesToDowncount(m_globals.slice_length);
+  return true;
+}
+#endif
+
 bool CoreTimingManager::TryStartNextSlice()
 {
+#ifdef __3DS__
+  if (ContinueSlice())
+    return true;
+#endif
   auto& ppc_state = m_system.GetPPCState();
   if (!m_ts_queue.Empty() || m_event_queue.empty() || ppc_state.Exceptions != 0)
     return false;

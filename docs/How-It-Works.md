@@ -160,10 +160,6 @@ What the port does to save memory:
   every frame. Its 2 MB buffer is allocated at start-up, so showing a frame never needs a new
   allocation later. If a texture buffer still can't be allocated, that texture or frame is
   skipped instead of crashing.
-* **Big disc reads go straight to emulated RAM.** Dolphin reads a disc request into a host buffer
-  as big as the request, then copies it. Games read whole files at once (New Super Mario Bros. Wii
-  reads a 16 MB sound archive), so on the 3DS reads of 64 KB or more go straight into emulated
-  RAM instead.
 * **No second texture cache.** Dolphin's own texture cache decoded every texture a game used into
   its own memory, although both 3DS renderers read textures from emulated RAM themselves. On the 3DS
   it is left out of drawing, along with the shader work that goes with it.
@@ -394,6 +390,13 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
 * **Disc reads:** Wii discs (.iso, .wbfs) are read up to eight 32 KB blocks per SD card request,
   and read-only files skip newlib's 1 KB stdio buffer. RVZ Wii images skip decryption entirely,
   so a zstd RVZ (`dolphin-tool convert -f rvz -c zstd -l 5`) is a good choice for Wii games.
+* **Reading ahead:** an SD card needs several milliseconds for each read, however small it is, and games
+  load hundreds of small files. Mario Galaxy 2 reads 443 of them in its first 42 seconds. So while the
+  disc thread on core 3 has nothing else to do, it goes on with the file that the game is reading, and
+  then with whatever came next the last time (`Core/HW/DVD/ReadAhead.cpp`). That order is kept in
+  `Cache/Disc/`. Up to 1 MB of data waits in memory until the game asks for it, and then it doesn't have
+  to wait for the disc thread at all. If Dolphin runs out of memory, it gets that part back first. The game
+  still gets its data after the time that its disc drive would take, so only the waiting gets shorter.
 * **Late disc reads:** when the SD card takes longer than the game expects its disc drive to, the game
   goes on with whatever else it has to do, and gets its data as soon as it's there.
 * **Dual core for every game** (`AlwaysDualCore = True` under `[Core]`): Dolphin turns dual core off

@@ -625,6 +625,7 @@ void JitArm11::Run()
   {
     m_short_breaks_left = MAX_SHORT_BREAKS;
     // Start a new timing slice. Exceptions may change the PC.
+    if (!core_timing.ContinueSlice())
     {
       const CpuProfile::Scope events(CpuProfile::Activity::Events);
       core_timing.Advance();

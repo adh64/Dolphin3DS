@@ -89,7 +89,8 @@ sdmc:/3ds/Dolphin/
   Saves/      GC/ (memory cards) and Wii/ (the Wii's memory with its saves)
   Config/     settings and controller mappings
   Cache/      made again when needed: GameList.bin, Boost/ (what Boost knows about your games),
-              JIT/ (their compiled code), Logs/dolphin.log
+              JIT/ (their compiled code), Disc/ (the order in which they read their files),
+              Logs/dolphin.log
 ```
 
 Settings for a single game can go into `Config/GameSettings/`, as with Dolphin on a PC. That folder isn't

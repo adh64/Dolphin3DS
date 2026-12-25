@@ -687,6 +687,8 @@ elseif(_M_ARM_64)
   )
 elseif(NINTENDO_3DS)
   target_sources(core PRIVATE
+    HW/DVD/ReadAhead.cpp
+    HW/DVD/ReadAhead.h
     PowerPC/DrawCode/CallRecord.cpp
     PowerPC/DrawCode/CallRecord.h
     PowerPC/DrawCode/CommandReader.cpp

@@ -16,6 +16,9 @@
 #include "Common/WorkQueueThread.h"
 #include "Core/HW/DVD/DVDInterface.h"
 #include "Core/HW/DVD/FileMonitor.h"
+#ifdef __3DS__
+#include "Core/HW/DVD/ReadAhead.h"
+#endif
 
 #include "DiscIO/Volume.h"
 
@@ -81,20 +84,21 @@ public:
 
   void StartRead(u64 dvd_offset, u32 length, const DiscIO::Partition& partition,
                  DVD::ReplyType reply_type, s64 ticks_until_completion);
-  void StartReadToEmulatedRAM(u32 output_address, u64 dvd_offset, u32 length,
+  // `rest` is how much the same command reads right after this, with the next calls.
+  void StartReadToEmulatedRAM(u32 output_address, u64 dvd_offset, u32 length, u32 rest,
                               const DiscIO::Partition& partition, DVD::ReplyType reply_type,
                               s64 ticks_until_completion);
 
 #ifdef __3DS__
-  // For the CPU thread, when the game has nothing to do until the next timed event: if a read should
-  // be finished by now, waits until it is.
+  // For the CPU thread, when the game has nothing to do until the next timed event: if a read
+  // should be finished by now, waits until it is.
   void WaitForLateRead();
 #endif
 
 private:
   void WaitUntilIdle();
 
-  void StartReadInternal(bool copy_to_ram, u32 output_address, u64 dvd_offset, u32 length,
+  void StartReadInternal(bool copy_to_ram, u32 output_address, u64 dvd_offset, u32 length, u32 rest,
                          const DiscIO::Partition& partition, DVD::ReplyType reply_type,
                          s64 ticks_until_completion);
 
@@ -132,10 +136,11 @@ private:
     u64 realtime_done_us = 0;
 
 #ifdef __3DS__
-    // Set by the DVD thread when it read straight into emulated RAM (big copy_to_ram reads), so
-    // the result carries no buffer. A 16 MB read would otherwise need a 16 MB host buffer.
-    bool read_direct = false;
-    bool read_ok = false;
+    // For reading ahead: how much the same command reads right after this, and whether this was
+    // already there. If so, the CPU thread has the result, and the DVD thread only takes note of
+    // it.
+    u32 rest = 0;
+    bool was_ready = false;
 #endif
   };
 
@@ -158,6 +163,9 @@ private:
   std::map<u64, ReadResult> m_result_map;
 
   std::unique_ptr<DiscIO::Volume> m_disc;
+#ifdef __3DS__
+  ReadAhead m_read_ahead;
+#endif
 
   FileMonitor::FileLogger m_file_logger;
 

@@ -22,6 +22,8 @@ class WorkQueueThreadBase final
 {
 public:
   using FunctionType = std::function<void(T)>;
+  // For the times without work. Returns false if there's nothing to do until the next item.
+  using IdleFunctionType = std::function<bool()>;
 
   WorkQueueThreadBase() = default;
   WorkQueueThreadBase(std::string name, FunctionType function)
@@ -32,12 +34,12 @@ public:
 
   // Shuts the current work thread down (if any) and starts a new thread with the given function
   // Note: Some consumers of this API push items to the queue before starting the thread.
-  void Reset(std::string name, FunctionType function)
+  void Reset(std::string name, FunctionType function, IdleFunctionType idle_function = {})
   {
     auto lg = GetLockGuard();
     Shutdown();
     m_thread = std::thread(std::bind_front(&WorkQueueThreadBase::ThreadLoop, this), std::move(name),
-                           std::move(function));
+                           std::move(function), std::move(idle_function));
   }
 
   // Adds an item to the work queue
@@ -144,7 +146,8 @@ private:
       return std::lock_guard{m_mutex};
   }
 
-  void ThreadLoop(const std::string& thread_name, const FunctionType& function)
+  void ThreadLoop(const std::string& thread_name, const FunctionType& function,
+                  const IdleFunctionType& idle_function)
   {
     Common::SetCurrentThreadName(thread_name.c_str());
 
@@ -163,7 +166,8 @@ private:
 
       if (m_items.Empty())
       {
-        m_event.Wait();
+        if (!idle_function || !idle_function())
+          m_event.Wait();
         continue;
       }
 

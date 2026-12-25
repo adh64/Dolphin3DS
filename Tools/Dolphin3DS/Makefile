@@ -45,6 +45,8 @@ LINK_32 := -m32 -no-pie
 # With this in its flags, a program gets the code that is only there on a 3DS.
 ON_3DS := -D__3DS__
 
+comma := ,
+
 PROGRAMS :=
 all:
 
@@ -92,8 +94,8 @@ CODE_EMITTER := $(addprefix Core/PowerPC/JitArm11/, Arm11Emitter Arm11Scheduler)
 # ---- The JIT ----
 
 JIT_PATCHED := $(OUT)/jit/patched
-JIT_HEADERS := $(addprefix $(JIT_PATCHED)/Core/, PowerPC/JitArm11/JitArm11.h HW/SystemTimers.h \
-  PowerPC/Interpreter/Interpreter_FPUtils.h)
+JIT_HEADERS := $(addprefix $(JIT_PATCHED)/Core/, PowerPC/JitArm11/JitArm11.h \
+  PowerPC/JitArm11/SampleClock.h HW/SystemTimers.h PowerPC/Interpreter/Interpreter_FPUtils.h)
 $(JIT_PATCHED)/%: $(CORE)/% $(HERE)/jit/patch.py
 	@mkdir -p $(@D)
 	python3 $(HERE)/jit/patch.py $< $@
@@ -206,8 +208,13 @@ TIMING := $(addprefix Core/, CoreTiming HW/AudioInterface HW/DSP HW/ProcessorInt
 TIMING_REST := $(addprefix Core/, CPUThreadConfigCallback Config/GraphicsSettings \
   Config/MainSettings HW/MMIO) $(addprefix ./timing/, active_config stubs sysconf test_timing)
 TIMING_DISC := Core/HW/DVD/DVDInterface
+TIMING_PATCHED := $(OUT)/timing/patched
+$(TIMING_PATCHED)/%: $(CORE)/% $(HERE)/jit/patch.py
+	@mkdir -p $(@D)
+	python3 $(HERE)/jit/patch.py $< $@
 $(eval $(call program,timing,$(TIMING) $(TIMING_DISC) Core/HW/StreamADPCM $(TIMING_REST), \
-  $(FLAGS_32) $(ON_3DS) -DNEW_CODE,$(LINK_32),$(COMMON_OBJECTS)))
+  -I$(TIMING_PATCHED) $(FLAGS_32) $(ON_3DS) -DNEW_CODE,$(LINK_32),$(COMMON_OBJECTS)))
+$(objects-timing): | $(TIMING_PATCHED)/Core/PowerPC/JitArm11/SampleClock.h
 $(eval $(call program,timing-original,$(addprefix original/,$(TIMING) $(TIMING_DISC)) \
   Core/HW/StreamADPCM $(TIMING_REST),-I$(ORIGINAL) $(FLAGS_32) $(ON_3DS),$(LINK_32), \
   $(COMMON_OBJECTS)))
@@ -301,6 +308,13 @@ $(OUT)/app/Dolphin3DS/UI/Canvas.o: $(UI_FONTS)
 
 $(eval $(call program,folders,Dolphin3DS/CardFolders ./folders/test_folders, \
   -I$(HERE)/libraries $(FLAGS_64),))
+
+# ---- Reading ahead from the disc image ----
+
+# (The linker sends its calls of malloc() to the test.)
+$(eval $(call program,disc,$(addprefix Core/HW/DVD/,DVDThread ReadAhead) DiscIO/Filesystem \
+  ./disc/console ./disc/test_disc ./libraries/zlib,$(FLAGS_32) $(ON_3DS) -fno-access-control, \
+  $(LINK_32) -Wl$(comma)--wrap=malloc -Wl$(comma)--wrap=free,$(COMMON_OBJECTS)))
 
 # ---- The emulated Wii's file system ----
 

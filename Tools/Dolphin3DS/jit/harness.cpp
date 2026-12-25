@@ -2054,6 +2054,12 @@ int main(int argc, char** argv)
   if (getenv("MAX"))
     g_max_ticks = strtoull(getenv("MAX"), nullptr, 0);
   CoreTiming::g_max_slice_length = getenv("MAXSLICE") ? atoi(getenv("MAXSLICE")) : MAX_SLICE_LENGTH;
+  if (getenv("SAMPLES"))
+  {
+    SampleClock::MIN_DISTANCE = std::max(atoi(getenv("SAMPLES")), 1);
+    SampleClock::MAX_DISTANCE = SampleClock::MIN_DISTANCE * 3;
+    SampleClock::TIMED_CYCLES = SampleClock::MIN_DISTANCE / 3;
+  }
   if (getenv("FPTOL"))
     g_fp_tolerance = atof(getenv("FPTOL"));
   ChooseMultiplyAdds();

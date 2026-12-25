@@ -1551,8 +1551,8 @@ void DVDInterface::ScheduleReads(u64 offset, u32 length, const DiscIO::Partition
 
     // Schedule this read to complete at the appropriate time
     const ReplyType chunk_reply_type = chunk_length == length ? reply_type : ReplyType::NoReply;
-    dvd_thread.StartReadToEmulatedRAM(output_address, offset, chunk_length, partition,
-                                      chunk_reply_type, ticks_until_completion);
+    dvd_thread.StartReadToEmulatedRAM(output_address, offset, chunk_length, length - chunk_length,
+                                      partition, chunk_reply_type, ticks_until_completion);
 
     // Advance the read window
     output_address += chunk_length;

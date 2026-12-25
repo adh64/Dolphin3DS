@@ -3,7 +3,7 @@
 # Copyright 2026 Dolphin Emulator Project
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Writes the changed copy of one of Dolphin's files that the JIT's test program is built with.
+"""Writes the changed copy of one of Dolphin's files that a test program is built with.
 
 Usage: patch.py FILE OUTPUT      (the name of FILE says which changes are made)
 
@@ -73,6 +73,16 @@ def patch_core_timing(source):
         "static constexpr int MAX_SLICE_LENGTH = 50000;",
         "int g_max_slice_length = 50000;\n#define MAX_SLICE_LENGTH g_max_slice_length",
     )
+
+
+def patch_sample_clock(source):
+    """Samples can come so often that most time slices are divided for them."""
+    source.text, count = re.subn(
+        r"static constexpr s64 ([A-Z_]+) = ", r"static inline s64 \1 = ", source.text
+    )
+    if count != 3:
+        sys.exit("patch.py: didn't find the distances of the samples")
+    source.replace("\nprivate:\n", "\npublic:\n")
 
 
 def patch_fp_utils(source):
@@ -172,6 +182,7 @@ PATCHES = {
     "JitArm11.h": patch_jit_header,
     "SystemTimers.h": patch_timers,
     "CoreTiming.cpp": patch_core_timing,
+    "SampleClock.h": patch_sample_clock,
     "Interpreter_FPUtils.h": patch_fp_utils,
     "Interpreter_FloatingPoint.cpp": patch_floating_point,
     "Memmap.cpp": patch_memmap,
