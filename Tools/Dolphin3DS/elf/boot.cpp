@@ -236,6 +236,18 @@ int main(int argc, char** argv)
               static_cast<unsigned long long>(machine.transfers),
               static_cast<unsigned long long>(machine.pictures[0]),
               static_cast<unsigned long long>(machine.pictures[1]));
+  // On a real 3DS, parts of the two pictures get mixed up if both are in main memory.
+  const auto is_in_video_memory = [&machine](u32 display) {
+    const u32 address =
+        machine.registers_10[(display +
+                              ((machine.registers_10[(display + 0x78) / 4] & 1) ? 0x6C : 0x68)) /
+                             4];
+    return address >= Machine::VRAM && address < Machine::VRAM + Machine::VRAM_SIZE;
+  };
+  std::printf("screens: in %s and %s memory, formats %08X and %08X\n",
+              is_in_video_memory(0x400400) ? "video" : "main",
+              is_in_video_memory(0x400500) ? "video" : "main", machine.registers_10[0x400470 / 4],
+              machine.registers_10[0x400570 / 4]);
   for (u32 i = 0; i < 32; ++i)
   {
     const u32* const channel = &machine.registers_10[(0x103400 + i * 0x20) / 4];

@@ -716,7 +716,9 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   FrameSkip::s_max_skip = 3;
   DVD::ReadAhead::SetFile(GetCacheFile(entry, "Disc"));
   DrawCode::Skipper::SetFile(GetCacheFile(entry, "Boost"));
-  JitArm11::SetCodeFile(GetCacheFile(entry, "JIT"), code_checksum);
+  // (The code from one of the two versions doesn't fit the memory of the other.)
+  JitArm11::SetCodeFile(GetCacheFile(entry, Common::CTR::Firm::IsBareMetal() ? "JIT-firm" : "JIT"),
+                        code_checksum);
 
   Common::CTR::BackgroundLog::Start();
   if (!PrepareForGames(wsi) || !BootManager::BootCore(system, std::move(boot), wsi))

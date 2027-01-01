@@ -53,6 +53,8 @@ FRAMES_SETTINGS = [
     {"IRQ": "1501"},
     {"IRQ": "7001", "LEARN": "5"},
     {"IRQ": "33000", "LEARN": "13", "COMPAT": "1"},
+    # As much room for compiled code as in the .firm version.
+    {"REGION": "0x1320000", "TIERS": "1"},
 ]
 
 # Also for the programs whose numbers are unusual at first.
@@ -92,7 +94,19 @@ def has_left(output):
 
 def has_drawn(output):
     pictures = re.search(r"^game: picture (\d+)", output, re.MULTILINE)
-    return pictures is not None and int(pictures[1]) >= 20 and "sound channel 1" in output
+    return (
+        pictures is not None
+        and int(pictures[1]) >= 20
+        and "sound channel 1" in output
+        and "screens: in video and video memory" in output
+    )
+
+
+def has_room_for_code(card):
+    log = next(card.rglob("DOLPHIN.LOG"), None)
+    size = log and re.search(rb"(\d+) KiB of code space", log.read_bytes())
+    # The program itself has room for 8 MiB.
+    return size is not None and int(size[1]) >= 16 * 1024
 
 
 def has_crashed(output):
@@ -268,7 +282,8 @@ def tests(programs, guests, elf, scale, seed):
             program(
                 "boot", firm, firm_build, out / f"game-{i}", "5", "2.5:A", screen,
                 settings={"SEED": str(seed + i)} if i else {},
-                check=has_drawn,
+                check=lambda output, card=out / f"game-{i}": has_drawn(output)
+                and has_room_for_code(card),
             )
             for i in range(4)
         ],

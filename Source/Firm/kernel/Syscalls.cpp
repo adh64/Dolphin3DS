@@ -473,6 +473,15 @@ static u32 RunSyscall(u32 number, Frame* frame)
     return RESULT_OK;
   case SYSCALL_GET_SOUND_POSITION:
     return GetSoundPosition();
+  case SYSCALL_ALLOCATE_CODE:
+    if (((r[0] | r[1]) & (PAGE_SIZE - 1)) != 0 || r[1] == 0 || r[0] < APP_START ||
+        r[0] >= APP_HEAP_START || r[1] > APP_HEAP_START - r[0])
+    {
+      return RESULT_INVALID_ADDRESS;
+    }
+    return AllocateHeap(r[0], r[1], PERMISSION_READ | PERMISSION_WRITE | PERMISSION_EXECUTE) ?
+               RESULT_OK :
+               RESULT_OUT_OF_MEMORY;
   default:
     return RESULT_NOT_IMPLEMENTED;
   }

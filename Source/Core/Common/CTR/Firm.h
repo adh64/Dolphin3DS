@@ -13,6 +13,10 @@ namespace Common::CTR::Firm
 {
 bool IsBareMetal();
 
+// Gets memory for code at this address, for example right behind the program. Both numbers have to
+// be multiples of 4096.
+bool AllocateCode(u8* address, size_t size);
+
 // The sound hardware plays two buffers again and again, one for each side, with 16-bit samples.
 // They have to be in linear memory. The size is in bytes, for one of them.
 bool StartSound(const s16* left, const s16* right, u32 size, u32 sample_rate);

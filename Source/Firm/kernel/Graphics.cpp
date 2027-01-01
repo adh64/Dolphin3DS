@@ -162,7 +162,10 @@ static void Show(u32 screen, const ScreenInfo& info)
     display.fb_b1 = right != 0 ? right : left;
   }
   display.fb_stride = info.stride;
-  display.fb_fmt = (display.fb_fmt & 0xFFFF0000) | (info.format & 0xFFFF);
+  // Programs for the 3DS's own system leave the upper half zero. That's what main memory needs, and
+  // video memory, which is read in the largest pieces, works with pauses between them.
+  const bool is_in_video_memory = left >= VRAM_START && left < VRAM_START + VRAM_SIZE;
+  display.fb_fmt = (info.format & 0xFFFF) | (is_in_video_memory ? PDC_FB_DMA_INT(8u) : 0);
   display.swap = info.select & PDC_SWAP_NEXT_MASK;
 }
 

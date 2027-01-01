@@ -21,8 +21,13 @@ Dolphin itself doesn't know much about it. It's a normal program for the 3DS's s
 the small kernel in [`kernel/`](kernel) answers the system calls and the requests to services that it uses.
 That's why one build is enough for both, and why an improvement of one is there for the other, too.
 
-Three places in Dolphin do ask, with `Common::CTR::Firm::IsBareMetal()`: which core the sound gets, which sound
-output there is, and what the log says.
+A few places in Dolphin do ask, with `Common::CTR::Firm::IsBareMetal()`:
+
+- Which core the sound gets, and which sound output there is.
+- How much memory there is for compiled code. Its file in `Cache/JIT-firm` is a separate one, as it only fits this.
+- Where the pictures for the screens are. Here it's video memory: while both displays read from main memory, they got
+  parts of each other's picture on a real 3DS.
+- What the log says.
 
 | File | What it does |
 | --- | --- |

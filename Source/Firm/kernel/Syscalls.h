@@ -16,4 +16,6 @@ constexpr u32 SYSCALL_START_SOUND = 0xD0;
 constexpr u32 SYSCALL_STOP_SOUND = 0xD1;
 constexpr u32 SYSCALL_SET_VOLUME = 0xD2;
 constexpr u32 SYSCALL_GET_SOUND_POSITION = 0xD3;
+// Memory at an address, which the program can also run code from.
+constexpr u32 SYSCALL_ALLOCATE_CODE = 0xD4;
 }  // namespace Firm

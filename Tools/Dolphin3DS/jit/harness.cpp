@@ -1203,7 +1203,12 @@ static void InitSystem()
   sigaction(SIGSEGV, &sa, nullptr);
 
   // In .bss, like on the 3DS: close enough to the C++ functions for BL.
-  alignas(4096) static u8 region[4 * 1024 * 1024];
+  alignas(4096) static u8 region[20 * 1024 * 1024];
+  if (g_region_size > sizeof region)
+  {
+    puts("REGION is too large");
+    exit(2);
+  }
   g_region = region;
   g_sim.on_fail = SimFail;
   g_sim.Init(g_region, g_region_size);

@@ -31,6 +31,7 @@ constexpr u32 START_SOUND = 0xD0;
 constexpr u32 STOP_SOUND = 0xD1;
 constexpr u32 SET_VOLUME = 0xD2;
 constexpr u32 GET_SOUND_POSITION = 0xD3;
+constexpr u32 ALLOCATE_CODE = 0xD4;
 }  // namespace
 
 bool IsBareMetal()
@@ -40,6 +41,11 @@ bool IsBareMetal()
     return R_SUCCEEDED(svcGetSystemInfo(&answer, SYSTEM_INFO_FIRM, 0)) && answer == 1;
   }();
   return s_is_bare_metal;
+}
+
+bool AllocateCode(u8* address, size_t size)
+{
+  return CallSystem<ALLOCATE_CODE>(reinterpret_cast<u32>(address), size) == 0;
 }
 
 bool StartSound(const s16* left, const s16* right, u32 size, u32 sample_rate)

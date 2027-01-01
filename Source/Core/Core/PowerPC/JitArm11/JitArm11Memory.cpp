@@ -12,6 +12,7 @@
 #include "Common/CTR/CTRInclude.h"
 #include "Common/CTR/CTRMemory.h"
 #include "Common/CTR/CodeMemory.h"
+#include "Common/CTR/Firm.h"
 #include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
@@ -24,7 +25,15 @@ namespace JitArm11Memory
 // 8 MiB hold roughly half a million compiled PowerPC instructions. Once they are full, the oldest
 // blocks make room for new ones, and those that still run have to be compiled again.
 constexpr size_t CODE_REGION_SIZE = 8 * 1024 * 1024;
-alignas(4096) static u8 s_code_region[CODE_REGION_SIZE];
+// This section has no place in the linker script, so it ends up behind everything else.
+[[gnu::section(".sbss.code_region")]] alignas(4096) static u8 s_code_region[CODE_REGION_SIZE];
+
+// The bare metal version has memory to spare, and large games compile more than 8 MiB again and
+// again. There, the region goes on behind the program, as far as branches from its end still reach
+// the program's start.
+constexpr uintptr_t PROGRAM_START = 0x00100000;
+constexpr size_t BRANCH_REACH = 32 * 1024 * 1024;
+static size_t s_region_size = CODE_REGION_SIZE;
 
 static bool s_initialized = false;
 static bool s_usable = false;
@@ -68,10 +77,20 @@ u8* GetCodeRegion(size_t* size)
   {
     s_initialized = true;
     s_usable = Common::CTR::MakeExecutable(s_code_region, CODE_REGION_SIZE);
+    if (s_usable && Common::CTR::Firm::IsBareMetal())
+    {
+      u8* const end = s_code_region + CODE_REGION_SIZE;
+      const uintptr_t start = reinterpret_cast<uintptr_t>(end);
+      constexpr uintptr_t LIMIT = PROGRAM_START + BRANCH_REACH - 4096;
+      if (start < LIMIT && Common::CTR::Firm::AllocateCode(end, LIMIT - start))
+        s_region_size += LIMIT - start;
+      else
+        WARN_LOG_FMT(DYNA_REC, "No more memory for code behind {:08x}", start);
+    }
   }
   if (!s_usable)
     return nullptr;
-  *size = CODE_REGION_SIZE;
+  *size = s_region_size;
   return s_code_region;
 }
 

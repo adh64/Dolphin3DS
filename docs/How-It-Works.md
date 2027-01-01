@@ -129,7 +129,8 @@ it, and how the HOME Menu and system applets behave in it isn't documented. If t
 change `SystemModeExt` in `Source/Core/Dolphin3DS/resources/Dolphin3DS.rsf` from `178MB` to `124MB` and
 build the CIA again. That's enough for GameCube games only.
 
-The `.firm` version has all 256 MB, less than 1 MB of which belongs to its kernel.
+The `.firm` version has all 256 MB, less than 1 MB of which belongs to its kernel. Compiled
+code gets about 19 MB there instead of 8: it goes on behind the program, as far as branches reach.
 
 Dolphin3DS doesn't split memory up front. Its heap grows and shrinks as needed, and the big
 emulated memory blocks come straight from the kernel. All free memory is shared.

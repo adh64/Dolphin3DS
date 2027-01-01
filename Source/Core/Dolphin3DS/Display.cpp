@@ -3,7 +3,12 @@
 
 #include "Dolphin3DS/Display.h"
 
+#include <array>
+#include <cstring>
+#include <memory>
+
 #include "Common/CTR/CTRInclude.h"
+#include "Common/CTR/Firm.h"
 #include "Common/CommonTypes.h"
 #include "Dolphin3DS/UI/Screens.h"
 
@@ -12,6 +17,17 @@ namespace Dolphin3DS::Display
 namespace
 {
 std::recursive_mutex s_lock;
+
+// The bare metal version has the screens' pixels in video memory. The CPU takes long to read from
+// there, and drawing reads a lot, so that happens in normal memory first. There's one for each of a
+// screen's two pictures.
+struct DrawingBuffer
+{
+  const u16* screen_pixels = nullptr;
+  std::unique_ptr<u16[]> pixels;
+};
+std::array<std::array<DrawingBuffer, 2>, 2> s_drawing_buffers;
+
 aptHookCookie s_apt_hook;
 
 gfxScreen_t GetGfxScreen(Screen screen)
@@ -28,6 +44,26 @@ u16* GetPixels(Screen screen)
 {
   return reinterpret_cast<u16*>(
       gfxGetFramebuffer(GetGfxScreen(screen), GFX_LEFT, nullptr, nullptr));
+}
+
+size_t GetPixelCount(Screen screen)
+{
+  return size_t(GetWidth(screen)) * UI::SCREEN_HEIGHT;
+}
+
+u16* GetDrawingPixels(Screen screen)
+{
+  u16* const pixels = GetPixels(screen);
+  for (DrawingBuffer& buffer : s_drawing_buffers[static_cast<size_t>(screen)])
+  {
+    if (!buffer.pixels)
+      break;
+    if (!buffer.screen_pixels)
+      buffer.screen_pixels = pixels;
+    if (buffer.screen_pixels == pixels)
+      return buffer.pixels.get();
+  }
+  return pixels;
 }
 
 // The last pictures are still there after the HOME Menu or sleep mode, but they only come back to
@@ -50,7 +86,16 @@ void Initialize()
 {
   // Games need the top screen with 4 bytes per pixel, and libctru gets new memory for the pixels
   // whenever they get larger. With this, there's enough from the start.
-  gfxInit(GSP_RGBA8_OES, GSP_RGB565_OES, false);
+  const bool in_video_memory = Common::CTR::Firm::IsBareMetal();
+  if (in_video_memory)
+  {
+    for (const Screen screen : {Screen::Top, Screen::Bottom})
+    {
+      for (DrawingBuffer& buffer : s_drawing_buffers[static_cast<size_t>(screen)])
+        buffer.pixels = std::make_unique<u16[]>(GetPixelCount(screen));
+    }
+  }
+  gfxInit(GSP_RGBA8_OES, GSP_RGB565_OES, in_video_memory);
   gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
   aptHook(&s_apt_hook, OnAptEvent, nullptr);
 }
@@ -63,13 +108,18 @@ void Shutdown()
 
 Picture::Picture(Screen screen)
     : m_lock(s_lock), m_screen(screen),
-      m_canvas(GetPixels(screen), GetWidth(screen), UI::SCREEN_HEIGHT)
+      m_canvas(GetDrawingPixels(screen), GetWidth(screen), UI::SCREEN_HEIGHT)
 {
 }
 
 Picture::~Picture()
 {
-  GSPGPU_FlushDataCache(GetPixels(m_screen), GetWidth(m_screen) * UI::SCREEN_HEIGHT * sizeof(u16));
+  u16* const pixels = GetPixels(m_screen);
+  const size_t size = GetPixelCount(m_screen) * sizeof(u16);
+  if (const u16* const drawn = GetDrawingPixels(m_screen); drawn != pixels)
+    std::memcpy(pixels, drawn, size);
+  else
+    GSPGPU_FlushDataCache(pixels, size);
   gfxScreenSwapBuffers(GetGfxScreen(m_screen), false);
 }
 
