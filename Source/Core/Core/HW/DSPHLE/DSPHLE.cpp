@@ -63,7 +63,12 @@ bool DSPHLE::Initialize(bool wii, bool dsp_thread)
   // For games that need the same timing each time.
   m_is_in_step = !Config::Get(Config::MAIN_GAME_AHEAD_OF_VIDEO);
   if (HasCoreToSpare())
+  {
+#ifdef __3DS__
+    Common::CTR::ExpectSoundThread();
+#endif
     m_work_thread = std::thread(&DSPHLE::WorkThread, this);
+  }
 
   return true;
 }

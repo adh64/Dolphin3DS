@@ -246,6 +246,8 @@ if(NINTENDO_3DS)
     CTR/CodeMemory.h
     CTR/Cores.cpp
     CTR/Cores.h
+    CTR/Firm.cpp
+    CTR/Firm.h
     CTR/CTRInclude.h
     CTR/CpuProfile.cpp
     CTR/CpuProfile.h

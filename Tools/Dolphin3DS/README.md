@@ -31,7 +31,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 - `./run-tests.py jit gpu-state` only runs the tests whose names start with that. `--list` shows all names.
 - The tests use random numbers. `--seed 100` takes others, and `--scale 10` tests ten times as much. After
   a bigger change, both are a good idea.
-- `buttons` and `start` need a build for the 3DS, too (`build-3ds.sh`). Without one, they're left out.
+- `buttons`, `start` and `firm` need a build for the 3DS, too (`build-3ds.sh`). Without one, they're left out.
 
 ## What the tests check
 
@@ -74,6 +74,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `folders` | The layer that remembers what's in Dolphin's folders on the SD card (`CardFolders.cpp`): random requests, also from several threads and with failures, have to get the same answers as without it |
 | `nand` | The emulated Wii's files: made-up Wiis with random requests, each started several times. All has to be as it was before, also the owners and the order of the files, which another thread writes to the SD card later |
 | `start` | The 3DS build from its first instruction to the list of games, through what it does before the first Wii game starts, and out again, with stand-ins for the parts of the 3DS's system that it uses: threads on four cores, memory, time and files. The SD card is empty, used, slow, damaged, write-protected, full, or stops answering. The app has to get to the list in time, and with few requests to the SD card. Until then, something has to move on the screen, and if it takes long, the app has to say what it's waiting for |
+| `firm` | The [`.firm` version](../../Source/Firm/README.md) from its first instruction on: the whole system with four ARM11 cores, the ARM9, page tables, interrupts, timers and an SD card, and Dolphin in it. It has to get to the list of games and out again, run a small game with pictures and sound, also when the cores run at changing speeds, and show a crash |
 
 The JIT's tests run in six ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
 compiled again along the usual path, as `compatible`, like the app's `JIT, compatible`, with `sessions`: the

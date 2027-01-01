@@ -86,6 +86,19 @@ class Run:
     same_as: list = None
 
 
+def has_left(output):
+    return "The 3DS restarts." in output
+
+
+def has_drawn(output):
+    pictures = re.search(r"^game: picture (\d+)", output, re.MULTILINE)
+    return pictures is not None and int(pictures[1]) >= 20 and "sound channel 1" in output
+
+
+def has_crashed(output):
+    return re.search(r"3ds/dolphin/crash\.txt", output, re.IGNORECASE) is not None
+
+
 def is_right_program(output):
     # Programs that never end are stopped, and compared up to there.
     return re.search(r"ok  | time ticks", output) is not None
@@ -243,6 +256,28 @@ def tests(programs, guests, elf, scale, seed):
     yield "start", [
         program("start", elf, cia, sd_card) for sd_card in SD_CARDS if elf.exists() and cia.exists()
     ]
+    firm = elf.parents[1] / "Dolphin3DS.firm"
+    firm_build = elf.parents[1] / "Source/Core/Dolphin3DS/firm"
+    screen = guests / "screen/screen.elf"
+    out = programs.parent / "firm"
+    yield "firm", [
+        # The list of games, and out again.
+        program("boot", firm, firm_build, out / "list", "4", "3:START", check=has_left),
+        # A game that draws and makes a sound, at different speeds of the cores.
+        *[
+            program(
+                "boot", firm, firm_build, out / f"game-{i}", "5", "2.5:A", screen,
+                settings={"SEED": str(seed + i)} if i else {},
+                check=has_drawn,
+            )
+            for i in range(4)
+        ],
+        program(
+            "boot", firm, firm_build, out / "crash", "4.5", "2.5:A", screen,
+            settings={"CRASH": "3.5"},
+            check=has_crashed,
+        ),
+    ] if firm.exists() and screen.exists() else []
 
 
 def execute(command, settings):

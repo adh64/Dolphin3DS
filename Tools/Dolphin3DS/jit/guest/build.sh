@@ -106,6 +106,7 @@ cd "$out"
   for name in wii_reverb gamecube_reverb gamecube_crosstalk table_search; do
     echo "build loops/$name $guest/$name.S crt0 gcc -Wa,-mregnames,-mgekko"
   done
+  echo "build screen/screen $guest/screen.c crt0 gcc -O2"
   echo "build tables/tables-gcc $guest/tables.c crt0 gcc -O2"
   for part in 1 2 3 4 5 6 7 8 9 10; do
     echo "build tables/tables-$part $guest/tables.c crt0 clang -O2 -DPART=$part"

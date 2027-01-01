@@ -284,6 +284,10 @@ int GetHelperCore()
 {
   return g_with_thread ? 3 : USUAL_CORE;
 }
+
+void ExpectSoundThread()
+{
+}
 }  // namespace CTR
 void SetCurrentThreadName(const char*)
 {

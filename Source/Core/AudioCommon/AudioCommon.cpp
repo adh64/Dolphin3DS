@@ -6,6 +6,7 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 
+#include "AudioCommon/CSNDStream.h"
 #include "AudioCommon/CubebStream.h"
 #include "AudioCommon/Mixer.h"
 #include "AudioCommon/NDSPStream.h"
@@ -37,6 +38,11 @@ static std::unique_ptr<SoundStream> CreateSoundStreamForBackend(std::string_view
     return std::make_unique<OpenSLESStream>();
   else if (backend == BACKEND_WASAPI && WASAPIStream::IsValid())
     return std::make_unique<WASAPIStream>();
+#ifdef __3DS__
+  // The bare metal version has no DSP.
+  else if (backend == BACKEND_NDSP && CSNDStream::IsValid())
+    return std::make_unique<CSNDStream>();
+#endif
   else if (backend == BACKEND_NDSP && NDSPStream::IsValid())
     return std::make_unique<NDSPStream>();
   return {};

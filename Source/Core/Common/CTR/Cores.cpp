@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "Common/CTR/CTRInclude.h"
+#include "Common/CTR/Firm.h"
 #include "Common/CommonTypes.h"
 
 namespace Common::CTR
@@ -17,6 +18,7 @@ struct Cores
 {
   int video;
   int helpers;
+  int sound;
 };
 
 // Whether threads can be created for a core, and also get to run there.
@@ -44,8 +46,10 @@ Cores FindCores()
   const bool has_core_2 = CanUseCore(2);
   const bool has_core_3 = CanUseCore(3);
   if (!has_core_2 && !has_core_3)
-    return {USUAL_CORE, USUAL_CORE};
-  return {has_core_2 ? 2 : 3, has_core_3 ? 3 : 2};
+    return {USUAL_CORE, USUAL_CORE, USUAL_CORE};
+  const int helpers = has_core_3 ? 3 : 2;
+  const int sound = Firm::IsBareMetal() && CanUseCore(1) ? 1 : helpers;
+  return {has_core_2 ? 2 : 3, helpers, sound};
 }
 
 const Cores& GetCores()
@@ -54,7 +58,7 @@ const Cores& GetCores()
   return s_cores;
 }
 
-thread_local bool t_expects_video_thread = false;
+thread_local std::optional<int> t_expected_core;
 }  // namespace
 
 int GetVideoCore()
@@ -67,13 +71,23 @@ int GetHelperCore()
   return GetCores().helpers;
 }
 
-void ExpectVideoThread()
+int GetSoundCore()
 {
-  t_expects_video_thread = true;
+  return GetCores().sound;
 }
 
-int GetCoreForNextThread()
+void ExpectVideoThread()
 {
-  return std::exchange(t_expects_video_thread, false) ? GetVideoCore() : GetHelperCore();
+  t_expected_core = GetVideoCore();
+}
+
+void ExpectSoundThread()
+{
+  t_expected_core = GetSoundCore();
+}
+
+std::optional<int> TakeExpectedCore()
+{
+  return std::exchange(t_expected_core, std::nullopt);
 }
 }  // namespace Common::CTR

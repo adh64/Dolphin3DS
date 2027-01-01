@@ -1,0 +1,70 @@
+# Dolphin3DS without the 3DS's system
+
+The code in this folder makes `Dolphin3DS.firm` out of the same program that's in the CIA. A `.firm` starts
+instead of the 3DS's own system, so Dolphin gets everything that the system keeps for itself otherwise:
+
+| | CIA | `.firm` |
+| --- | --- | --- |
+| CPU cores | 3 | 4. The sound has one of its own |
+| Memory | 178 MB | 256 MB, of which the system in this folder takes less than 1 MB |
+| HOME Menu, sleep mode, Rosalina menu | yes | no. Leaving the app restarts the 3DS |
+| Sound | DSP, needs `dspfirm.cdc` | The ARM11's own sound channels (CSND), needs nothing |
+
+Nothing in here can write to the 3DS's internal memory (NAND): there's no driver for it. It only uses the SD
+card.
+
+[The main readme](../../README.md#the-firm-version) says how to start it.
+
+## How it works
+
+Dolphin itself doesn't know much about it. It's a normal program for the 3DS's system, built with libctru, and
+the small kernel in [`kernel/`](kernel) answers the system calls and the requests to services that it uses.
+That's why one build is enough for both, and why an improvement of one is there for the other, too.
+
+Three places in Dolphin do ask, with `Common::CTR::Firm::IsBareMetal()`: which core the sound gets, which sound
+output there is, and what the log says.
+
+| File | What it does |
+| --- | --- |
+| `kernel/Main.cpp` | The start, step by step. Each step is on the top screen, so that a photo shows where it stopped |
+| `kernel/Start.s`, `Vectors.s` | The first instructions of each core, and where exceptions, interrupts and system calls arrive |
+| `kernel/Interrupts.cpp` | Wakes up the other three cores, sets the CPU to 804 MHz, and hands out interrupts |
+| `kernel/Memory.cpp` | Page tables, free memory, L1 and L2 caches |
+| `kernel/Scheduler.cpp` | Threads with priorities on four cores, and everything that they can wait for |
+| `kernel/Syscalls.cpp` | The system calls |
+| `kernel/Services.cpp` | The requests to services: GPU, buttons, files, and the few others that Dolphin makes |
+| `kernel/Files.cpp` | Files on the SD card, through the ARM9, and the RomFS |
+| `kernel/Graphics.cpp`, `Screen.cpp` | The GPU's command queue and interrupts, the two screens, and the text of the start |
+| `kernel/Input.cpp` | Buttons, sticks, touch screen, battery |
+| `kernel/Sound.cpp` | Two sound channels that play a buffer again and again |
+| `kernel/Time.cpp`, `Clock.cpp` | The counter that all times come from, and the date |
+| `kernel/CrossCall.cpp` | One core asks the others to do something |
+| `kernel/Crash.cpp` | The screen after a crash, and `crash.txt` |
+| `kernel/Loader.cpp` | Puts Dolphin and its RomFS where they belong, and starts it |
+| `arm9/main.c` | The other CPU. It has the SD card, and does what the kernel asks for in `Mailbox.h` |
+| `make-firm.py` | Puts both programs, Dolphin and its RomFS into one file |
+
+The drivers for the hardware come from profi200's [libn3ds](https://github.com/profi200/libn3ds), in
+[`Externals/libn3ds`](../../Externals/libn3ds).
+
+## Files that it writes
+
+Besides what [the CIA version](../../README.md#install) has on the SD card, and in the same folder:
+
+- `firm.txt`: the text of the last start that worked.
+- `crash.txt`: what the crash screen shows, and more of the stack.
+
+## Testing
+
+`Tools/Dolphin3DS` has a test, `firm`, that starts the whole `.firm` on a PC, goes to the list of games, runs a
+small game and crashes on purpose. It simulates four ARM11 cores, the ARM9, the page tables, interrupts and
+timers, with stand-ins for the other devices.
+
+It can't show whether the caches, the clock, the GPU, the sound and the SD card of a real 3DS do what this code
+expects of them.
+
+## License
+
+The files in this folder and libn3ds are licensed under the GNU General Public License, version 3 or later.
+Dolphin's license, version 2 or later, allows that combination, so `Dolphin3DS.firm` as a whole is under
+version 3. The CIA has none of this code and stays under version 2 or later.

@@ -40,6 +40,8 @@ endif()
 
 if(NINTENDO_3DS)
   target_sources(audiocommon PRIVATE
+    CSNDStream.cpp
+    CSNDStream.h
     NDSPStream.cpp
     NDSPStream.h
   )

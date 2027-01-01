@@ -15,6 +15,7 @@
 [Download](https://github.com/adh64/Dolphin3DS/releases) •
 [Discord](https://discord.gg/BSwpVhjmMV) •
 [Install](#install) •
+[.firm version](#the-firm-version) •
 [Boost](#boost) •
 [Controls](#controls) •
 [Settings](#settings) •
@@ -40,6 +41,8 @@ a new renderer that draws with the 3DS's GPU.
 - **3DS GPU renderer:** animated models, lighting, reflections and the GameCube's texture combiners run on
   the 3DS's PICA200
 - **Uses three CPU cores:** the game on one, video on the next, sound and disc reads on the third
+- **[A `.firm` version](#the-firm-version)** that starts without the 3DS's system, and has all four CPU cores and
+  256 MB of RAM for itself
 - **[Boost](#boost):** finds out which of a game's functions only draw, and leaves them out in the frames
   that you don't see anyway
 - **178 MB of RAM:** the CIA asks for the New 3DS's largest memory mode by itself
@@ -97,6 +100,27 @@ Settings for a single game can go into `Config/GameSettings/`, as with Dolphin o
 there until you make it.
 
 </details>
+
+## The .firm version
+
+`Dolphin3DS.firm` is the same Dolphin3DS, but it takes the place of the 3DS's own system while it runs. It uses
+all four CPU cores and all 256 MB of RAM. It's new, so expect problems, and keep the CIA.
+
+1. Copy `Dolphin3DS.firm` to `sdmc:/luma/payloads/`.
+2. Turn the console off. Hold **START** while you turn it on again. If there are more files in that folder, Luma3DS
+   shows a list to choose from.
+3. The top screen shows each step of the start. After that, it's the app that you know, with the same games,
+   saves and settings in `sdmc:/3ds/Dolphin/`.
+
+What's different:
+
+- There's no HOME Menu, no sleep mode and no Rosalina menu. START in the game list restarts the console.
+- Sound doesn't need `dspfirm.cdc`.
+- It never writes to the console's internal memory, only to the SD card.
+
+If it stops during the start or shows a crash screen, take a photo of the top screen for your
+[issue](https://github.com/adh64/Dolphin3DS/issues). Hold the POWER button to turn the console off.
+[`Source/Firm`](Source/Firm/README.md) describes how it works.
 
 ## Boost
 
@@ -212,7 +236,7 @@ submodules.
    ./build-3ds.sh
    ```
 
-The CIA ends up at `build-3ds/Dolphin3DS.cia`. A full build takes a while, as it's all of Dolphin.
+The CIA ends up at `build-3ds/Dolphin3DS.cia`, and the [`.firm` version](#the-firm-version) next to it. A full build takes a while, as it's all of Dolphin.
 
 ### Tests
 
@@ -229,6 +253,7 @@ the memory goes, and how the cores share the work. The parts that are new or ver
 | Where | What |
 | --- | --- |
 | [`Source/Core/Dolphin3DS`](Source/Core/Dolphin3DS) | The app: its screens, the settings, memory and threads |
+| [`Source/Firm`](Source/Firm) | The small system of the [`.firm` version](#the-firm-version) |
 | [`Source/Core/Core/PowerPC/JitArm11`](Source/Core/Core/PowerPC/JitArm11) | The JIT from PowerPC to ARM11 |
 | [`Source/Core/Core/PowerPC/DrawCode`](Source/Core/Core/PowerPC/DrawCode) | [Boost](#boost) |
 | [`Source/Core/VideoBackends/Software`](Source/Core/VideoBackends/Software) | The 3DS GPU renderer (`CTR*` files), next to Dolphin's software renderer |
@@ -247,6 +272,7 @@ still here too.
 - [The Dolphin team](https://github.com/dolphin-emu/dolphin/graphs/contributors), whose emulator this is
 - [devkitPro](https://devkitpro.org) for devkitARM, libctru and citro3d
 - [Luma3DS](https://github.com/LumaTeam/Luma3DS), without which none of this could run on a 3DS
+- [libn3ds](https://github.com/profi200/libn3ds) by derrek and profi200, whose drivers the `.firm` version uses
 - [Project_CTR](https://github.com/3DSGuy/Project_CTR) for makerom, and
   [3ds-bannertool](https://github.com/carstene1ns/3ds-bannertool) for the banner
 - [Inter](https://rsms.me/inter/), the font of the app's screens, and [Lucide](https://lucide.dev) for their
@@ -259,6 +285,9 @@ still here too.
 Dolphin3DS is licensed under the GNU General Public License, version 2 or later, like Dolphin. See
 [COPYING](COPYING) and the [LICENSES](LICENSES) folder. The font Inter is under the
 [SIL Open Font License](LICENSES/OFL-1.1.txt), and Lucide's icons under the [ISC License](LICENSES/ISC.txt).
+
+The system of the `.firm` version and its drivers are under version 3 or later, and so is `Dolphin3DS.firm` as a
+whole: see [Source/Firm](Source/Firm/README.md#license).
 
 It comes without any games, firmware or other files from Nintendo. This project isn't affiliated with
 Nintendo or the Dolphin team.

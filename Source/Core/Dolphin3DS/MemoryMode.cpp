@@ -27,7 +27,8 @@ std::string Describe(const MemoryInfo& info)
                 info.is_new_3ds ? "New 3DS" : "Old 3DS",
                 static_cast<unsigned long>(info.app_region_size >> 20),
                 static_cast<unsigned long>(info.app_region_free >> 20),
-                info.app_region_size >= DEV1_APP_MEMORY ? " [178 MB mode]" :
+                info.app_region_size > DEV1_APP_MEMORY  ? " [bare metal]" :
+                info.app_region_size == DEV1_APP_MEMORY ? " [178 MB mode]" :
                 HasExtendedMemory(info)                 ? " [124 MB mode]" :
                                                           "");
   return buffer;

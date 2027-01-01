@@ -52,6 +52,8 @@ Dolphin includes or links code of the following third-party software projects:
    [BSD 3-Clause](https://github.com/miniupnp/miniupnp/blob/master/miniupnpc/LICENSE)
 - [Microsoft Visual C++ Runtime Library](http://www.microsoft.com/en-us/download/details.aspx?id=40784):
    [System Library if not distributed](https://www.gnu.org/licenses/gpl-faq.html#WindowsRuntimeAndGPL)
+- [libn3ds](https://github.com/profi200/libn3ds) (only in Dolphin3DS.firm):
+   [GPLv3+](https://github.com/profi200/libn3ds/blob/master/LICENSE.txt)
 - [OpenAL Soft](http://kcat.strangesoft.net/openal.html):
    [LGPLv2+](http://repo.or.cz/w/openal-soft.git/blob/HEAD:/COPYING)
 - [OpenGL Header (MESA)](http://mesa3d.org/):

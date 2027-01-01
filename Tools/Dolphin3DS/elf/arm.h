@@ -61,6 +61,80 @@ public:
     hook_page.resize(1 << 20);
   }
 
+  // A core with the modes of the processor, for the system of the bare metal version. The memory
+  // belongs to somebody else, who says for each page whether it can be read (1) and written (2).
+  // Everything else goes to on_access, which returns false for a data abort.
+  Arm(u8* memory, const u8* page_rights_) : mem(memory), page_rights(page_rights_)
+  {
+    std::memset(d, 0, sizeof(d));
+    hook_page.resize(1 << 20);
+  }
+  const u8* const page_rights = nullptr;
+  std::function<bool(Arm&, u32 address, u32 size, bool write)> on_access;
+  std::function<void(Arm&, u32 address)> on_misaligned;
+  std::function<void(Arm&, u32 insn)> on_system_register;
+  enum Mode : u32
+  {
+    USER = 0x10,
+    FIQ = 0x11,
+    IRQ = 0x12,
+    SUPERVISOR = 0x13,
+    ABORT = 0x17,
+    UNDEFINED = 0x1B,
+    SYSTEM = 0x1F,
+  };
+  u32 mode = USER;
+  bool interrupts_off = false;
+  bool is_waiting = false;  // WFI
+  bool has_aborted = false;
+  u32 fpexc = 0x40000000;
+  u32 vectors = 0xFFFF0000;
+
+  u32 GetCpsr() const
+  {
+    return (u32(N) << 31) | (u32(Z) << 30) | (u32(C) << 29) | (u32(V) << 28) | (u32(Q) << 27) |
+           (ge << 16) | (u32(E) << 9) | (u32(interrupts_off) << 7) | mode;
+  }
+  void SetCpsr(u32 v)
+  {
+    N = v >> 31;
+    Z = (v >> 30) & 1;
+    C = (v >> 29) & 1;
+    V = (v >> 28) & 1;
+    Q = (v >> 27) & 1;
+    ge = (v >> 16) & 15;
+    E = (v >> 9) & 1;
+    SetControl(v);
+  }
+  void SetControl(u32 v)
+  {
+    interrupts_off = (v >> 7) & 1;
+    SetMode(v & 31);
+    if (v & 0x20)
+      Fail("return to Thumb code");
+  }
+  void SetMode(u32 new_mode)
+  {
+    Bank& from = GetBank(mode);
+    from.sp = r[13];
+    from.lr = r[14];
+    mode = new_mode;
+    const Bank& to = GetBank(mode);
+    r[13] = to.sp;
+    r[14] = to.lr;
+  }
+  // What the processor does for an interrupt, a system call and so on.
+  void EnterException(u32 new_mode, u32 offset, u32 return_address)
+  {
+    const u32 cpsr = GetCpsr();
+    SetMode(new_mode);
+    GetBank(mode).spsr = cpsr;
+    interrupts_off = true;
+    E = false;
+    r[14] = return_address;
+    r[15] = vectors + offset;
+  }
+
   void Hook(u32 address, std::function<void(Arm&)> function)
   {
     hooks[address] = std::move(function);
@@ -81,6 +155,14 @@ public:
   }
   std::string String(u32 a) const { return reinterpret_cast<const char*>(mem + a); }
 
+  // These instructions raise a data abort for such an address, whatever the processor's settings.
+  void FailToAlign(const char* what, u32 address)
+  {
+    if (!on_misaligned)
+      return Fail(std::string("unaligned ") + what);
+    on_misaligned(*this, address);
+    has_aborted = true;
+  }
   void Fail(const std::string& what)
   {
     if (failed)
@@ -105,13 +187,15 @@ public:
   };
   Context GetContext() const
   {
-    Context context{.N = N,
+    Context context{.r = {},
+                    .N = N,
                     .Z = Z,
                     .C = C,
                     .V = V,
                     .Q = Q,
                     .ge = ge,
                     .E = E,
+                    .d = {},
                     .fpscr = fpscr,
                     .tls_register = tls_register};
     std::memcpy(context.r, r, sizeof(r));
@@ -178,10 +262,37 @@ public:
   }
 
 private:
+  struct Bank
+  {
+    u32 sp = 0, lr = 0, spsr = 0;
+  };
+  Bank banks[6];
+  Bank& GetBank(u32 which)
+  {
+    switch (which)
+    {
+    case USER:
+    case SYSTEM:
+      return banks[0];
+    case SUPERVISOR:
+      return banks[1];
+    case IRQ:
+      return banks[2];
+    case ABORT:
+      return banks[3];
+    case UNDEFINED:
+      return banks[4];
+    default:
+      return banks[5];
+    }
+  }
+  bool IsSystem() const { return page_rights != nullptr; }
+
   std::vector<bool> hook_page;
   u32 current = 0;
   bool exclusive = false;
   u32 exclusive_address = 0;
+  u32 exclusive_value = 0;
 
   static u32 Ror(u32 v, u32 n)
   {
@@ -377,7 +488,9 @@ public:
         {
           if (((insn >> 16) & 15) != 0)
             Msr(insn, Ror(insn & 0xFF, (insn >> 7) & 30));
-          return;  // otherwise a hint (NOP, YIELD, WFE, SEV, WFI)
+          else if ((insn & 0xFF) == 3)
+            is_waiting = IsSystem();
+          return;  // otherwise a hint (NOP, YIELD, WFE, SEV)
         }
         return Fail("unknown instruction");
       }
@@ -409,6 +522,8 @@ public:
       {
         if (svc)
           svc(*this, insn & 0xFFFFFF);
+        else if (IsSystem())
+          EnterException(SUPERVISOR, 8, current + 4);
         else
           Fail("system call");
         return;
@@ -428,14 +543,62 @@ private:
       return;
     }
     if ((insn & 0xFFF10020) == 0xF1000000)  // CPS
+    {
+      if (!IsSystem())
+        return;
+      if ((insn & 0x80080) == 0x80080)
+        interrupts_off = (insn >> 18) & 1;
+      if (insn & 0x20000)
+        SetMode(insn & 31);
       return;
+    }
+    if (IsSystem() && (insn & 0xFE5FFFE0) == 0xF84D0500)  // SRS
+    {
+      const u32 which = insn & 31;
+      const bool up = (insn >> 23) & 1, pre = (insn >> 24) & 1;
+      const u32 base = which == mode ? r[13] : GetBank(which).sp;
+      const u32 address = up ? base + (pre ? 4 : 0) : base - 8 + (pre ? 0 : 4);
+      Check(address, 8, true);
+      if (failed)
+        return;
+      Write<u32>(address, r[14]);
+      Write<u32>(address + 4, GetBank(mode).spsr);
+      if (insn & 0x200000)
+        (which == mode ? r[13] : GetBank(which).sp) = up ? base + 8 : base - 8;
+      return;
+    }
+    if (IsSystem() && (insn & 0xFE50FFFF) == 0xF8100A00)  // RFE
+    {
+      const u32 rn = (insn >> 16) & 15;
+      const bool up = (insn >> 23) & 1, pre = (insn >> 24) & 1;
+      const u32 base = r[rn];
+      const u32 address = up ? base + (pre ? 4 : 0) : base - 8 + (pre ? 0 : 4);
+      Check(address, 8, false);
+      if (failed)
+        return;
+      const u32 pc = Read<u32>(address);
+      const u32 cpsr = Read<u32>(address + 4);
+      if (insn & 0x200000)
+        r[rn] = up ? base + 8 : base - 8;
+      SetCpsr(cpsr);
+      r[15] = pc;
+      return;
+    }
     if (insn == 0xF57FF01F)  // CLREX
     {
       exclusive = false;
       return;
     }
     if ((insn & 0xFE000000) == 0xFA000000)
-      return Fail("BLX to Thumb code");
+    {
+      // That's Thumb code, so it has to be a function with a hook.
+      const u32 target = current + 8 + static_cast<u32>(s32(insn << 8) >> 6) + ((insn >> 23) & 2);
+      if (hooks.count(target) == 0)
+        return Fail("BLX to Thumb code");
+      r[14] = current + 4;
+      r[15] = target;
+      return;
+    }
     if ((insn & 0xFF000000) == 0xFE000000)
       return Coprocessor(insn);
     Fail("unknown instruction");
@@ -529,7 +692,18 @@ private:
   void Msr(u32 insn, u32 v)
   {
     if (insn & 0x00400000)
-      return Fail("MSR SPSR");
+    {
+      if (!IsSystem())
+        return Fail("MSR SPSR");
+      u32 mask = 0;
+      for (u32 i = 0; i < 4; ++i)
+        mask |= (insn & (0x10000u << i)) ? 0xFFu << (i * 8) : 0;
+      u32& spsr = GetBank(mode).spsr;
+      spsr = (spsr & ~mask) | (v & mask);
+      return;
+    }
+    if (IsSystem() && (insn & 0x00010000))
+      SetControl(v);
     if (insn & 0x00080000)
     {
       N = v >> 31;
@@ -594,8 +768,7 @@ private:
     case 0:
       if (op & 1)
         return Msr(insn, r[rm]);
-      r[(insn >> 12) & 15] = (u32(N) << 31) | (u32(Z) << 30) | (u32(C) << 29) | (u32(V) << 28) |
-                             (u32(Q) << 27) | (ge << 16) | (u32(E) << 9) | 0x10;
+      r[(insn >> 12) & 15] = op == 2 ? GetBank(mode).spsr : GetCpsr();
       return;
     case 1:
       if (op == 1)
@@ -705,30 +878,33 @@ private:
     const bool pre = (insn >> 24) & 1;
     const u32 address = pre ? moved : base;
     const bool load = (insn >> 20) & 1;
-    if (E)
-      return Fail("big-endian access");
     u32 value = 0;
     if (load)
     {
       Check(address, op2 == 2 ? 1 : 2, false);
-      value = op2 == 1 ? Read<u16>(address) :
-              op2 == 2 ? u32(s32(Read<s8>(address))) :
-                         u32(s32(Read<s16>(address)));
+      if (failed || has_aborted)
+        return;
+      const u16 half = E ? __builtin_bswap16(Read<u16>(address)) : Read<u16>(address);
+      value = op2 == 1 ? half : op2 == 2 ? u32(s32(Read<s8>(address))) : u32(s32(s16(half)));
     }
     else if (op2 == 1)
     {
       Check(address, 2, true);
-      Write<u16>(address, u16(r[rd]));
+      if (failed || has_aborted)
+        return;
+      Write<u16>(address, E ? __builtin_bswap16(u16(r[rd])) : u16(r[rd]));
     }
     else
     {
       if (address & 3)
-        return Fail("unaligned LDRD/STRD");
+        return FailToAlign("LDRD/STRD", address);
       Check(address, 8, op2 == 3);
+      if (failed || has_aborted)
+        return;
       if (op2 == 3)
       {
-        Write<u32>(address, r[rd]);
-        Write<u32>(address + 4, r[rd + 1]);
+        Write<u32>(address, Order(r[rd]));
+        Write<u32>(address + 4, Order(r[rd + 1]));
       }
     }
     if (!pre || (insn & 0x00200000))
@@ -739,11 +915,14 @@ private:
     }
     else if (op2 == 2)
     {
-      const u32 low = Read<u32>(address), high = Read<u32>(address + 4);
-      r[rd] = low;
-      r[rd + 1] = high;
+      const u32 first = Order(Read<u32>(address)), second = Order(Read<u32>(address + 4));
+      r[rd] = first;
+      r[rd + 1] = second;
     }
   }
+
+  // A word as it is in memory.
+  u32 Order(u32 value) const { return E ? __builtin_bswap32(value) : value; }
 
   void Synchronization(u32 insn)
   {
@@ -752,6 +931,9 @@ private:
     const u32 op = (insn >> 20) & 15;
     if (op == 0 || op == 4)
     {
+      Check(address, op ? 1 : 4, true);
+      if (failed || has_aborted)
+        return;
       const u32 old = op ? Read<u8>(address) : Read<u32>(address);
       if (op)
         Write<u8>(address, u8(r[rm]));
@@ -762,10 +944,13 @@ private:
     }
     const u32 size = (op >> 1) & 3;  // 0 word, 1 double, 2 byte, 3 halfword
     Check(address, size == 0 ? 4 : size == 1 ? 8 : size == 2 ? 1 : 2, !(op & 1));
+    if (failed || has_aborted)
+      return;
     if (op & 1)
     {
       exclusive = true;
       exclusive_address = address;
+      exclusive_value = Read<u32>(address & ~3u);
       switch (size)
       {
       case 0:
@@ -784,7 +969,9 @@ private:
       }
       return;
     }
-    if (!exclusive || exclusive_address != address)
+    // (Another core may have changed it.)
+    if (!exclusive || exclusive_address != address ||
+        (IsSystem() && exclusive_value != Read<u32>(address & ~3u)))
     {
       r[rd] = 1;
       return;
@@ -824,6 +1011,15 @@ private:
   Range last_range{1, 0, false};
   void Check(u32 a, u32 size, bool write)
   {
+    if (IsSystem())
+    {
+      const u8 need = write ? 2 : 1;
+      if ((page_rights[a >> 12] & need) && (page_rights[(a + size - 1) >> 12] & need))
+        return;
+      if (!on_access(*this, a, size, write))
+        has_aborted = true;
+      return;
+    }
     if (a >= last_range.first && a + size <= last_range.last && (!write || last_range.writable))
       return;
     for (const Range& range : ranges)
@@ -849,7 +1045,7 @@ private:
     const u32 address = pre ? moved : base;
     const bool byte = (insn >> 22) & 1;
     Check(address, byte ? 1 : 4, !(insn & 0x00100000));
-    if (failed)
+    if (failed || has_aborted)
       return;
     if (insn & 0x00100000)
     {
@@ -870,6 +1066,31 @@ private:
       r[rn] = moved;
   }
 
+  // LDM with the PC and the processor's state.
+  void ReturnFromException(u32 insn)
+  {
+    const u32 rn = (insn >> 16) & 15;
+    const u32 count = __builtin_popcount(insn & 0xFFFF);
+    const u32 base = r[rn];
+    const bool up = (insn >> 23) & 1, pre = (insn >> 24) & 1;
+    u32 address = up ? base + (pre ? 4 : 0) : base - count * 4 + (pre ? 0 : 4);
+    Check(address, count * 4, false);
+    if (failed || has_aborted)
+      return;
+    if (insn & 0x00200000)
+      r[rn] = up ? base + count * 4 : base - count * 4;
+    for (u32 i = 0; i < 15; ++i)
+    {
+      if (!(insn & (1u << i)))
+        continue;
+      r[i] = Read<u32>(address);
+      address += 4;
+    }
+    const u32 target = Read<u32>(address);
+    SetCpsr(GetBank(mode).spsr);
+    r[15] = target & ~3u;
+  }
+
   void LoadStoreMultiple(u32 insn)
   {
     const u32 rn = (insn >> 16) & 15;
@@ -877,16 +1098,38 @@ private:
     const u32 count = __builtin_popcount(list);
     const u32 base = r[rn];
     if (insn & 0x00400000)
-      return Fail("LDM/STM of user registers");
-    if (E)
-      return Fail("big-endian LDM/STM");
+    {
+      if (!IsSystem())
+        return Fail("LDM/STM of user registers");
+      if ((insn & 0x00100000) && (list & 0x8000))
+        return ReturnFromException(insn);
+      if (insn & 0x00200000)
+        return Fail("LDM/STM of user registers");
+      const u32 first = (insn & 0x00800000) ? base + (((insn >> 24) & 1) ? 4 : 0) :
+                                              base - count * 4 + (((insn >> 24) & 1) ? 0 : 4);
+      Check(first, count * 4, !(insn & 0x00100000));
+      const u32 old_mode = mode;
+      SetMode(SYSTEM);
+      for (u32 i = 0, address = first; i < 15; ++i)
+      {
+        if (!(list & (1u << i)))
+          continue;
+        if (insn & 0x00100000)
+          r[i] = Read<u32>(address);
+        else
+          Write<u32>(address, r[i]);
+        address += 4;
+      }
+      SetMode(old_mode);
+      return;
+    }
     const bool up = (insn >> 23) & 1, pre = (insn >> 24) & 1;
     u32 address = up ? base + (pre ? 4 : 0) : base - count * 4 + (pre ? 0 : 4);
     const u32 moved = up ? base + count * 4 : base - count * 4;
     if (address & 3)
-      return Fail("unaligned LDM/STM");
+      return FailToAlign("LDM/STM", address);
     Check(address, count * 4, !(insn & 0x00100000));
-    if (failed)
+    if (failed || has_aborted)
       return;
     if (insn & 0x00100000)
     {
@@ -896,7 +1139,7 @@ private:
       {
         if (list & (1u << i))
         {
-          SetReg(i, Read<u32>(address));
+          SetReg(i, Order(Read<u32>(address)));
           address += 4;
         }
       }
@@ -906,7 +1149,7 @@ private:
     {
       if (list & (1u << i))
       {
-        Write<u32>(address, i == 15 ? current + 8 : r[i]);
+        Write<u32>(address, Order(i == 15 ? current + 8 : r[i]));
         address += 4;
       }
     }
@@ -1211,25 +1454,23 @@ private:
     {
       const u32 address = up ? R(rn) + offset : R(rn) - offset;
       if (address & 3)
-        return Fail("unaligned VLDR/VSTR");
+        return FailToAlign("VLDR/VSTR", address);
       Check(address, dbl ? 8 : 4, !load);
-      if (failed)
+      if (failed || has_aborted)
         return;
-      if (E)
-        return Fail("big-endian VLDR/VSTR");
       if (load)
       {
         if (dbl)
-          d[vd] = Read<u64>(address);
+          d[vd] = E ? __builtin_bswap64(Read<u64>(address)) : Read<u64>(address);
         else
-          s[vd] = Read<u32>(address);
+          s[vd] = Order(Read<u32>(address));
       }
       else
       {
         if (dbl)
-          Write<u64>(address, d[vd]);
+          Write<u64>(address, E ? __builtin_bswap64(d[vd]) : d[vd]);
         else
-          Write<u32>(address, s[vd]);
+          Write<u32>(address, Order(s[vd]));
       }
       return;
     }
@@ -1237,26 +1478,26 @@ private:
     u32 address = up ? base : base - offset;
     const u32 count = dbl ? (insn & 0xFF) / 2 : insn & 0xFF;
     if (address & 3)
-      return Fail("unaligned VLDM/VSTM");
+      return FailToAlign("VLDM/VSTM", address);
     Check(address, offset, !load);
-    if (failed)
+    if (failed || has_aborted)
       return;
     for (u32 i = 0; i < count; ++i)
     {
       if (dbl)
       {
         if (load)
-          d[vd + i] = Read<u64>(address);
+          d[vd + i] = E ? __builtin_bswap64(Read<u64>(address)) : Read<u64>(address);
         else
-          Write<u64>(address, d[vd + i]);
+          Write<u64>(address, E ? __builtin_bswap64(d[vd + i]) : d[vd + i]);
         address += 8;
       }
       else
       {
         if (load)
-          s[vd + i] = Read<u32>(address);
+          s[vd + i] = Order(Read<u32>(address));
         else
-          Write<u32>(address, s[vd + i]);
+          Write<u32>(address, Order(s[vd + i]));
         address += 4;
       }
     }
@@ -1308,14 +1549,20 @@ private:
     {
       const u32 crn = (insn >> 16) & 15, crm = insn & 15, op2 = (insn >> 5) & 7;
       const u32 rt = (insn >> 12) & 15;
+      if (crn == 13 && crm == 0 && op2 == 3 && !(insn & 0x00100000) && IsSystem())
+      {
+        tls_register = r[rt];
+        return;
+      }
       if (crn == 13 && crm == 0 && (insn & 0x00100000))
       {
         r[rt] = tls_register;
         return;
       }
-      if (crn == 7 && !(insn & 0x00100000))
+      if (crn == 7 && !(insn & 0x00100000) && !IsSystem())
         return;  // Barriers and cache maintenance.
-      (void)op2;
+      if (on_system_register)
+        return on_system_register(*this, insn);
       return Fail("unknown system register");
     }
     if ((coprocessor & 14) != 10)
@@ -1340,7 +1587,7 @@ private:
         const u32 reg = (insn >> 16) & 15;
         if (load)
         {
-          const u32 v = reg == 1 ? fpscr : reg == 0 ? 0x410120B4 : 0;
+          const u32 v = reg == 1 ? fpscr : reg == 0 ? 0x410120B4 : reg == 8 ? fpexc : 0;
           if (rt == 15)
           {
             N = fpscr >> 31;

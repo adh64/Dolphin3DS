@@ -138,3 +138,25 @@ if(MAKEROM_EXE)
 else()
   message(WARNING "makerom not found: only the ELF is built, and no CIA.")
 endif()
+
+# The bare metal version: the same program and RomFS with the small system in Source/Firm, which takes
+# the place of the 3DS's own. The system has a Makefile of its own because its ARM9 part needs other
+# compiler flags than everything else.
+find_program(MKROMFS3DS_EXE mkromfs3ds)
+find_program(PYTHON3_EXE python3)
+if(MKROMFS3DS_EXE AND PYTHON3_EXE)
+  set(_firm_source ${CMAKE_SOURCE_DIR}/Source/Firm)
+  set(_firm_build ${CMAKE_CURRENT_BINARY_DIR}/firm)
+  set(_firm_romfs ${CMAKE_CURRENT_BINARY_DIR}/romfs.bin)
+  file(GLOB_RECURSE _firm_files CONFIGURE_DEPENDS ${_firm_source}/*)
+  add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/Dolphin3DS.firm
+    COMMAND make -C ${_firm_source} BUILD=${_firm_build} DEVKITARM=$ENV{DEVKITARM}
+    COMMAND ${MKROMFS3DS_EXE} ${DOLPHIN3DS_ROMFS} ${_firm_romfs}
+    COMMAND ${PYTHON3_EXE} ${_firm_source}/make-firm.py ${_firm_build}/arm9.elf
+            ${_firm_build}/arm11.elf $<TARGET_FILE:dolphin-3ds> ${_firm_romfs}
+            ${CMAKE_BINARY_DIR}/Dolphin3DS.firm
+    DEPENDS dolphin-3ds ${_firm_files})
+  add_custom_target(dolphin-3ds-firm ALL DEPENDS ${CMAKE_BINARY_DIR}/Dolphin3DS.firm)
+else()
+  message(STATUS "mkromfs3ds or python3 not found: the bare metal version isn't built.")
+endif()

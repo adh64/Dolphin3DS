@@ -104,8 +104,9 @@ extern "C" int __wrap___syscall_thread_create(struct __pthread_t** thread, void*
   if (priority > WORKER_PRIORITY)
     priority = WORKER_PRIORITY;
 
-  const int core =
-      is_from_main_thread ? Common::CTR::USUAL_CORE : Common::CTR::GetCoreForNextThread();
+  const int usual_core =
+      is_from_main_thread ? Common::CTR::USUAL_CORE : Common::CTR::GetHelperCore();
+  const int core = Common::CTR::TakeExpectedCore().value_or(usual_core);
   Thread t =
       threadCreate(reinterpret_cast<ThreadFunc>(func), arg, stack_size, priority, core, false);
   if (!t)
@@ -138,4 +139,6 @@ extern "C" void Dolphin3DS_OnThreadNamed(const char* name)
   // next 20 ms (NDSPStream, WORKER_PRIORITY - 1). None of that is as urgent.
   if (thread_name == "DSP HLE work")
     svcSetThreadPriority(CUR_THREAD_HANDLE, WORKER_PRIORITY - 2);
+  else if (thread_name == "Sound output")
+    svcSetThreadPriority(CUR_THREAD_HANDLE, WORKER_PRIORITY - 1);
 }

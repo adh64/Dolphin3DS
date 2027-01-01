@@ -19,6 +19,7 @@
 #include "Common/CTR/CTRMemory.h"
 #include "Common/CTR/Cores.h"
 #include "Common/CTR/CpuProfile.h"
+#include "Common/CTR/Firm.h"
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
@@ -475,6 +476,16 @@ int GetVideoCore()
 int GetHelperCore()
 {
   return 3;
+}
+
+int GetSoundCore()
+{
+  return 3;
+}
+
+bool Firm::IsBareMetal()
+{
+  return false;
 }
 
 size_t GetLargeBlockTotal()

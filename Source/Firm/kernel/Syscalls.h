@@ -1,0 +1,19 @@
+// Copyright 2027 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// What this system has and the 3DS's own doesn't. Dolphin's side is Source/Core/Common/CTR/Firm.h.
+
+#pragma once
+
+#include "Cpu.h"
+
+namespace Firm
+{
+// svcGetSystemInfo's answer to this is 1 here, and an error elsewhere.
+constexpr u32 SYSTEM_INFO_FIRM = 0x4649524D;
+
+constexpr u32 SYSCALL_START_SOUND = 0xD0;
+constexpr u32 SYSCALL_STOP_SOUND = 0xD1;
+constexpr u32 SYSCALL_SET_VOLUME = 0xD2;
+constexpr u32 SYSCALL_GET_SOUND_POSITION = 0xD3;
+}  // namespace Firm

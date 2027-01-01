@@ -96,6 +96,7 @@ for START.
     interrupt the emulated CPU hundreds of times a second.
   * Core 1 is left alone: using it as well as core 2 can freeze the console when the Rosalina menu
     opens (ctr64 found this).
+  * In the `.firm` version, there's no system that needs core 1, and it gets the sound.
 * **Frontend** (`Source/Core/Dolphin3DS/`): the console UI, game list, first-run settings, the
   memory mode check, the heap manager, the RomFS mount and SD folder layout (`Storage.cpp`,
   `Settings.cpp`), and the CIA RSF, icon and banner.
@@ -114,6 +115,9 @@ for START.
   on the bottom screen, and it names the current step. If a step takes more than 10 seconds, it also says
   which file it's waiting for and where in the code, so a photo is enough to find the reason.
 
+* **The `.firm` version:** the same program without the 3DS's system. A small kernel in
+  [`Source/Firm`](../Source/Firm/README.md) takes its place.
+
 ## Memory
 
 The CIA's header asks for the New 3DS **178 MB** mode (memory type 7), so the console switches to it
@@ -124,6 +128,8 @@ In the 178 MB mode the system keeps only 46 MB for itself instead of 100 MB. Ret
 it, and how the HOME Menu and system applets behave in it isn't documented. If they misbehave,
 change `SystemModeExt` in `Source/Core/Dolphin3DS/resources/Dolphin3DS.rsf` from `178MB` to `124MB` and
 build the CIA again. That's enough for GameCube games only.
+
+The `.firm` version has all 256 MB, less than 1 MB of which belongs to its kernel.
 
 Dolphin3DS doesn't split memory up front. Its heap grows and shrinks as needed, and the big
 emulated memory blocks come straight from the kernel. All free memory is shared.

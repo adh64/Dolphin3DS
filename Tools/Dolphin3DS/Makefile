@@ -332,6 +332,7 @@ $(eval $(call program,start,./app/discs ./elf/start,$(FLAGS_64),))
 $(eval $(call program,wii-remote,./elf/wii_remote,$(FLAGS_64),))
 $(eval $(call program,control-cost,./elf/control_cost,$(FLAGS_64),))
 $(eval $(call program,vertex-cost,./elf/vertex_cost,$(FLAGS_64),))
+$(eval $(call program,boot,./elf/boot,$(FLAGS_64),))
 
 .PHONY: all $(PROGRAMS)
 all: $(PROGRAMS)

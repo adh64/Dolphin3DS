@@ -25,6 +25,7 @@
 #include "Common/CTR/CTRMemory.h"
 #include "Common/CTR/Cores.h"
 #include "Common/CTR/CpuProfile.h"
+#include "Common/CTR/Firm.h"
 #include "Common/CTR/InputDebug.h"
 #include "Common/CommonPaths.h"
 #include "Common/CommonTypes.h"
@@ -704,9 +705,10 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   const u32 code_checksum = Dolphin3DS::CodeInfo::GetChecksum();
   NOTICE_LOG_FMT(
       COMMON,
-      "Dolphin3DS, code {:08x}: video on core {}, sound, disc reads and the like on core "
-      "{}",
-      code_checksum, std::max(Common::CTR::GetVideoCore(), 0),
+      "Dolphin3DS{}, code {:08x}: video on core {}, sound on core {}, disc reads and the like on "
+      "core {}",
+      Common::CTR::Firm::IsBareMetal() ? " bare metal" : "", code_checksum,
+      std::max(Common::CTR::GetVideoCore(), 0), std::max(Common::CTR::GetSoundCore(), 0),
       std::max(Common::CTR::GetHelperCore(), 0));
 
   s_stop_requested = false;
