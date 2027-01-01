@@ -11,6 +11,7 @@
 
 #include "Crash.h"
 #include "Files.h"
+#include "Graphics.h"
 #include "Memory.h"
 #include "Scheduler.h"
 #include "Services.h"
@@ -142,8 +143,16 @@ static u32 GetSystemInfo(u32* r)
     r[1] = 1;
     return RESULT_OK;
   case SYSTEM_INFO_FIRM:
-    r[1] = 1;
+  {
+    // 0: whether it's this system. From 1 on: two numbers for each display.
+    const u32 what = parameter;
+    if (what > 4)
+      return RESULT_INVALID_ARGUMENT;
+    const u64 answer = what == 0 ? 1 : DescribeDisplay((what - 1) / 2, (what - 1) % 2);
+    r[1] = static_cast<u32>(answer);
+    r[2] = static_cast<u32>(answer >> 32);
     return RESULT_OK;
+  }
   default:
     return RESULT_INVALID_ARGUMENT;
   }

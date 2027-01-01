@@ -6,6 +6,8 @@
 #include <cstdarg>
 #include <cstring>
 
+#include "Graphics.h"
+
 #include "arm11/drivers/gx.h"
 #include "arm11/font_6x10.h"
 
@@ -31,6 +33,7 @@ bool InitScreen()
   if (!s_has_screen)
     return false;
   ClearScreen();
+  WaitForBorder(1);
   display.fb_a0 = PIXELS;
   display.fb_a1 = PIXELS;
   display.fb_stride = HEIGHT * sizeof(u16);

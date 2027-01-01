@@ -635,6 +635,8 @@ void LogMemoryUse()
                  osGetMemRegionFree(MEMREGION_APPLICATION) >> 10, __ctru_heap_size >> 10,
                  heap.uordblks >> 10, heap.ordblks, heap.keepcost >> 10,
                  Common::CTR::GetLargeBlockTotal() >> 10, linearSpaceFree() >> 10);
+  if (Common::CTR::Firm::IsBareMetal())
+    NOTICE_LOG_FMT(COMMON, "Screens: {}", Common::CTR::Firm::DescribeDisplays());
 }
 
 // The same, and which allocations fill the heap, each time that has grown by a good bit.

@@ -13,6 +13,8 @@
 #include "arm11/drivers/gpu_regs.h"
 #include "arm11/drivers/gx.h"
 #include "arm11/drivers/interrupt.h"
+#include "arm11/drivers/pdc_presets.h"
+#include "arm11/drivers/pdn.h"
 
 namespace Firm
 {
@@ -95,10 +97,100 @@ static_assert(offsetof(SharedPage, commands) == 0x800);
 alignas(PAGE_SIZE) static SharedPage s_shared;
 static Object* s_event;
 static volatile u32 s_frames;
+static volatile u32 s_display_errors[2];
 
-void InitGpu()
+// What a screen should show from the next frame on, if the app doesn't say it in the shared page.
+struct RequestedPicture
 {
-  getCfg11Regs()->gpuprot = 0;  // The GPU may use all of the memory.
+  volatile u32 is_new;
+  ScreenInfo info;
+};
+static RequestedPicture s_requested[2];
+
+// Interrupts for the frames only.
+constexpr u32 DISPLAY_ON = PDC_CNT_OUT_EN | PDC_CNT_NO_IRQ_ERR | PDC_CNT_NO_IRQ_H | PDC_CNT_EN;
+
+static Pdc& GetDisplay(u32 screen)
+{
+  return screen == 0 ? getGxRegs()->pdc0 : getGxRegs()->pdc1;
+}
+
+void WaitForBorder(u32 screen)
+{
+  const Pdc& display = GetDisplay(screen);
+  const u32 end = g_pdcPresets[screen == 0 ? 0 : PDC_PRESET_IDX_BOT].v_border;
+  // There may be no counter yet. This is more than a frame for sure.
+  for (u32 i = 0; i < 2'000'000 && (display.v_count & 0xFFF) < end; ++i)
+  {
+  }
+}
+
+static void WaitForNextFrame()
+{
+  WaitForBorder(0);
+  const Pdc& display = GetDisplay(0);
+  for (u32 i = 0; i < 2'000'000 && (display.v_count & 0xFFF) >= 20; ++i)
+  {
+  }
+}
+
+struct DisplayState
+{
+  u32 addresses[4];
+  u32 format;
+  u32 stride;
+  u32 next;
+};
+
+// In the middle of a frame, it might still be reading from memory. After that, the two displays can
+// get each other's data.
+static DisplayState StopDisplay(u32 screen)
+{
+  Pdc& display = GetDisplay(screen);
+  const DisplayState state{{display.fb_a0, display.fb_a1, display.fb_b0, display.fb_b1},
+                           display.fb_fmt,
+                           display.fb_stride,
+                           display.swap & PDC_SWAP_NEXT_MASK};
+  WaitForBorder(screen);
+  display.cnt = PDC_CNT_NO_IRQ_ALL;
+  display.swap = PDC_SWAP_IRQ_ACK_ALL | PDC_SWAP_RST_FIFO;
+  return state;
+}
+
+static void StartDisplay(u32 screen, const DisplayState& state)
+{
+  const PdcPreset& preset = g_pdcPresets[screen == 0 ? 0 : PDC_PRESET_IDX_BOT];
+  Pdc& display = GetDisplay(screen);
+  // From h_total to signal_pol.
+  const volatile u32* const timings = &preset.h_total;
+  volatile u32* const registers = &display.h_total;
+  for (u32 i = 0; i < offsetof(PdcPreset, border_color) / sizeof(u32); ++i)
+    registers[i] = timings[i];
+  display.border_color = 0;
+  display.pic_dim = preset.pic_dim;
+  display.pic_border_h = preset.pic_border_h;
+  display.pic_border_v = preset.pic_border_v;
+  display.latch_pos = preset.latch_pos;
+  display.fb_a0 = state.addresses[0];
+  display.fb_a1 = state.addresses[1];
+  display.fb_b0 = state.addresses[2];
+  display.fb_b1 = state.addresses[3];
+  display.fb_fmt = state.format;
+  display.fb_stride = state.stride;
+  display.color_lut_idx = 0;
+  for (u32 i = 0; i < 256; ++i)
+    display.color_lut_data = PDC_COLOR_RGB(1, 1, 1) * i;
+  display.swap = PDC_SWAP_IRQ_ACK_ALL | state.next;
+  display.cnt = DISPLAY_ON;
+}
+
+static void ResetGpu()
+{
+  Pdn* const pdn = getPdnRegs();
+  pdn->gpu_cnt = PDN_GPU_CNT_CLK_EN;
+  WaitCycles(100);
+  pdn->gpu_cnt = PDN_GPU_CNT_CLK_EN | PDN_GPU_CNT_NORST_ALL;
+  WaitCycles(100);
 
   GxRegs* const gx = getGxRegs();
   gx->gpu_clk = 0x70100;
@@ -113,6 +205,43 @@ void InitGpu()
   gx->p3d[GPUREG_IRQ_MASK] = 0xFFFFFFF0;
   gx->p3d[GPUREG_IRQ_AUTOSTOP] = 1;
   gx->p3d[GPUREG_START_DRAW_FUNC0] = 1;
+
+  // The first transfer after a reset is sometimes wrong, so here's one that doesn't matter.
+  gx->ppf.in_addr = VRAM_START >> 3;
+  gx->ppf.out_addr = (VRAM_START + 16) >> 3;
+  gx->ppf.flags = PPF_TEXCOPY;
+  gx->ppf.len = 16;
+  gx->ppf.tc_indim = 0;
+  gx->ppf.tc_outdim = 0;
+  gx->ppf.cnt = PPF_EN;
+  for (u32 i = 0; i < 100'000 && (gx->ppf.cnt & PPF_EN) != 0; ++i)
+  {
+  }
+  gx->ppf.cnt = 0;
+}
+
+void InitGpu()
+{
+  getCfg11Regs()->gpuprot = 0;  // The GPU may use all of the memory.
+
+  // Whatever has started this .firm has turned on the screens. They stay on, but black while
+  // there's nothing for them.
+  GxRegs* const gx = getGxRegs();
+  const bool has_displays = (gx->pdc0.cnt & gx->pdc1.cnt & PDC_CNT_EN) != 0;
+  if (!has_displays)
+  {
+    ResetGpu();
+    return;
+  }
+  Register(LCD_FILL_TOP) = LCD_FILL_BLACK;
+  Register(LCD_FILL_BOTTOM) = LCD_FILL_BLACK;
+  const DisplayState top = StopDisplay(0);
+  const DisplayState bottom = StopDisplay(1);
+  ResetGpu();
+  StartDisplay(0, top);
+  StartDisplay(1, bottom);
+  for (u32 i = 0; i < 4; ++i)
+    WaitForNextFrame();
   Register(LCD_FILL_TOP) = 0;
   Register(LCD_FILL_BOTTOM) = 0;
 }
@@ -146,7 +275,7 @@ static void PushEvent(u32 event)
 
 static void Show(u32 screen, const ScreenInfo& info)
 {
-  Pdc& display = screen == 0 ? getGxRegs()->pdc0 : getGxRegs()->pdc1;
+  Pdc& display = GetDisplay(screen);
   const u32 left = GetPhysicalAddress(info.left);
   const u32 right = GetPhysicalAddress(info.right);
   if (left == 0 || HasCrashed())
@@ -172,10 +301,20 @@ static void Show(u32 screen, const ScreenInfo& info)
 static void OnFrame(u32 id)
 {
   const u32 screen = id - IRQ_PDC0;
-  Pdc& display = screen == 0 ? getGxRegs()->pdc0 : getGxRegs()->pdc1;
+  Pdc& display = GetDisplay(screen);
+  if ((display.swap & PDC_SWAP_IRQ_ACK_ERR) != 0)
+    s_display_errors[screen] = s_display_errors[screen] + 1;
   display.swap = PDC_SWAP_IRQ_ACK_ALL | (display.swap & PDC_SWAP_NEXT_MASK);
   if (screen == 0)
     s_frames = s_frames + 1;
+
+  RequestedPicture& requested = s_requested[screen];
+  if (requested.is_new != 0)
+  {
+    MemoryBarrier();
+    Show(screen, requested.info);
+    requested.is_new = 0;
+  }
 
   ScreenUpdate& update = s_shared.screens[screen];
   volatile u32* const header = reinterpret_cast<volatile u32*>(&update);
@@ -226,12 +365,14 @@ void StartGraphicsInterrupts()
   SetInterruptHandler(IRQ_PDC1, core, OnFrame);
   SetInterruptHandler(IRQ_PPF, core, OnGpu);
   SetInterruptHandler(IRQ_P3D, core, OnGpu);
-  // Interrupts for the frames only.
-  constexpr u32 CONTROL = PDC_CNT_OUT_EN | PDC_CNT_NO_IRQ_ERR | PDC_CNT_NO_IRQ_H | PDC_CNT_EN;
-  if ((gx->pdc0.cnt & PDC_CNT_EN) != 0)
-    gx->pdc0.cnt = CONTROL;
-  if ((gx->pdc1.cnt & PDC_CNT_EN) != 0)
-    gx->pdc1.cnt = CONTROL;
+}
+
+u64 DescribeDisplay(u32 screen, u32 what)
+{
+  const Pdc& display = GetDisplay(screen);
+  if (what == 0)
+    return u64{display.fb_fmt} << 32 | display.fb_a0;
+  return u64{display.swap} << 32 | s_display_errors[screen];
 }
 
 u32 GetFrameCount()
@@ -376,9 +517,13 @@ void HandleGraphics(Session*, u32* command)
   }
   case 0x5:  // SetBufferSwap
   {
-    ScreenInfo info;
-    __builtin_memcpy(&info, &command[2], sizeof(info));
-    Show(command[1] & 1, info);
+    // Between two frames, as the display must not see another format in the middle of one.
+    RequestedPicture& requested = s_requested[command[1] & 1];
+    requested.is_new = 0;
+    MemoryBarrier();
+    __builtin_memcpy(&requested.info, &command[2], sizeof(requested.info));
+    MemoryBarrier();
+    requested.is_new = 1;
     Answer(command, RESULT_OK);
     return;
   }

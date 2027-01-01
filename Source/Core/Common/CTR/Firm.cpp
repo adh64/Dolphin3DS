@@ -3,6 +3,10 @@
 
 #include "Common/CTR/Firm.h"
 
+#include <array>
+
+#include <fmt/format.h>
+
 #include "Common/CTR/CTRInclude.h"
 
 namespace Common::CTR::Firm
@@ -41,6 +45,20 @@ bool IsBareMetal()
     return R_SUCCEEDED(svcGetSystemInfo(&answer, SYSTEM_INFO_FIRM, 0)) && answer == 1;
   }();
   return s_is_bare_metal;
+}
+
+std::string DescribeDisplays()
+{
+  std::array<s64, 4> answers{};
+  for (size_t i = 0; i < answers.size(); ++i)
+    svcGetSystemInfo(&answers[i], SYSTEM_INFO_FIRM, static_cast<s32>(i + 1));
+  const auto describe = [&](size_t first) {
+    const u64 picture = answers[first];
+    const u64 state = answers[first + 1];
+    return fmt::format("format {:08x}, picture at {:08x}, state {:08x}, {} errors", picture >> 32,
+                       static_cast<u32>(picture), state >> 32, static_cast<u32>(state));
+  };
+  return fmt::format("top: {}; bottom: {}", describe(0), describe(2));
 }
 
 bool AllocateCode(u8* address, size_t size)

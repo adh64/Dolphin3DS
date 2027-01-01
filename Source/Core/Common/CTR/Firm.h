@@ -7,11 +7,16 @@
 // (Source/Firm). It's the same program: this tells where it runs, and has what only that system
 // can do.
 
+#include <string>
+
 #include "Common/CommonTypes.h"
 
 namespace Common::CTR::Firm
 {
 bool IsBareMetal();
+
+// The registers of both display controllers, for the log.
+std::string DescribeDisplays();
 
 // Gets memory for code at this address, for example right behind the program. Both numbers have to
 // be multiples of 4096.

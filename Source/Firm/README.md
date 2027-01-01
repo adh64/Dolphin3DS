@@ -52,6 +52,18 @@ A few places in Dolphin do ask, with `Common::CTR::Firm::IsBareMetal()`:
 The drivers for the hardware come from profi200's [libn3ds](https://github.com/profi200/libn3ds), in
 [`Externals/libn3ds`](../../Externals/libn3ds).
 
+## The two displays
+
+Whatever starts the `.firm` has turned the screens on already, and they stay on. Each display has a controller that
+reads its picture from memory, line by line, and on a real 3DS these two get confused easily: then they show parts of
+each other's picture, or one colour. So `Graphics.cpp` keeps to these rules:
+
+- Once the CPU has its final speed, both controllers stop, get reset together with the GPU, and start again.
+- After that, a picture's format only changes between two frames.
+- The pictures are in video memory.
+
+`dolphin.log` has a line, `Screens:`, with the state of both controllers.
+
 ## Files that it writes
 
 Besides what [the CIA version](../../README.md#install) has on the SD card, and in the same folder:

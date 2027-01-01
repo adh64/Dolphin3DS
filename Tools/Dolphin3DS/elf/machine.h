@@ -31,6 +31,9 @@ public:
   static constexpr u32 ARM9_RAM = 0x08000000, ARM9_RAM_SIZE = 0x180000;
   static constexpr u64 TICKS_PER_LINE = 24 * 451;
   static constexpr u64 TICKS_PER_FRAME = TICKS_PER_LINE * 414;
+  // The lines in which each display reads its picture from memory.
+  static constexpr u32 PICTURE_START[]{2, 82};
+  static constexpr u32 PICTURE_END = 402;
 
   // Ticks of 268 MHz. Each round of instructions on all cores takes the same time.
   u64 now = 0;
@@ -661,7 +664,7 @@ private:
     u32 interrupt;
   };
   std::vector<Event> m_events;
-  u64 m_next_frame = TICKS_PER_FRAME;
+  u64 m_next_frame = TICKS_PER_LINE * PICTURE_END;
   void RaiseLater(u32 interrupt, u64 ticks) { m_events.push_back({now + ticks, interrupt}); }
 
   u64 GetNextEvent() const
@@ -759,6 +762,28 @@ private:
     return Reg(offset);
   }
 
+  // On a real 3DS, the displays may not survive it if something other than the next picture's
+  // address changes while they read from memory.
+  void CheckDisplays(u32 offset)
+  {
+    const bool is_shared =
+        offset == 0x141200 || offset == 0x400004 || offset == 0x400050 || offset == 0x400054;
+    for (u32 screen = 0; screen < 2; ++screen)
+    {
+      const u32 base = 0x400400 + screen * 0x100;
+      const u32 own = offset - base;
+      const bool is_own =
+          own < 0x50 || (own >= 0x5C && own < 0x68) || own == 0x70 || own == 0x74 || own == 0x90;
+      const u32 line = static_cast<u32>(now % TICKS_PER_FRAME / TICKS_PER_LINE);
+      if ((is_shared || is_own) && (Reg(base + 0x74) & 1) != 0 && line >= PICTURE_START[screen] &&
+          line < PICTURE_END)
+      {
+        failure = "display " + std::to_string(screen) + " was changed while it read line " +
+                  std::to_string(line) + " (register " + std::to_string(offset) + ")";
+      }
+    }
+  }
+
   void WriteRegister(u32 core, u32 address, u32 value, u32 mask)
   {
     if (address >= 0x17E10000 && address < 0x17E11000)
@@ -771,6 +796,7 @@ private:
     if (address < 0x10000000 || address >= 0x10500000)
       return;
     const u32 offset = address - 0x10000000;
+    CheckDisplays(offset);
     u32& reg = Reg(offset);
     const u32 old = reg;
     reg = (reg & ~mask) | value;
@@ -849,6 +875,7 @@ private:
     case 0x400478:
     case 0x400578:
       pictures[offset == 0x400578] += ((old ^ reg) & 1);
+      reg &= 1;  // The others are only commands.
       return;
     case 0x161000:
     case 0x144000:

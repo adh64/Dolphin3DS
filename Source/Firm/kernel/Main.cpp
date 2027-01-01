@@ -140,7 +140,6 @@ extern "C" void BootOtherCore()
 
 extern "C" void BootCore0()
 {
-  InitGpu();
   InitScreen();
   Print(Color::WHITE, "Dolphin3DS bare metal\n\nMemory tables...");
   InitPageTables();
@@ -156,6 +155,11 @@ extern "C" void BootCore0()
   if (s_num_cores == 0)
     Panic("This needs a New 3DS", 0);
   Print(Color::GRAY, " %u", s_num_cores);
+  Done();
+
+  // Not before the CPU has its final speed, as memory pauses for a moment when that changes.
+  Print(Color::WHITE, "GPU and screens...");
+  InitGpu();
   Done();
 
   Print(Color::WHITE, "L2 cache...");
