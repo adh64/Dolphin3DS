@@ -16,6 +16,7 @@ class CSNDStream final : public SoundStream
 {
 #ifdef __3DS__
 public:
+  CSNDStream();
   ~CSNDStream() override;
   bool Init() override;
   bool SetRunning(bool running) override;
@@ -23,6 +24,8 @@ public:
   static bool IsValid();
 
 private:
+  // At exactly the rate of the 3DS's speakers, the hardware doesn't have to convert the samples.
+  static constexpr u32 SAMPLE_RATE = 47605;
   // About 85 ms, of which up to 75 are ready to be played.
   static constexpr u32 NUM_BLOCKS = 8;
   static constexpr u32 FRAMES_PER_BLOCK = 512;

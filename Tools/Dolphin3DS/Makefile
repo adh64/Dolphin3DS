@@ -245,7 +245,7 @@ $(eval $(call program,mixer,$(patsubst $(CORE)/%.cpp,%,$(wildcard $(CORE)/Core/H
   Common/IOFile Common/Timer Core/DSP/DSPAccelerator Core/HW/DSPHLE/DSPHLE \
   Core/HW/DSPHLE/MailHandler ./mixer/stubs ./mixer/test_mixer,$(FLAGS_64) $(ON_3DS) -fwrapv))
 
-# Today's mixer for the sound output, and the one from before the port.
+# Today's mixer for the sound output, and the one from before the port, as it is on a PC.
 OUTPUT_FLAGS := $(FLAGS_32) $(ON_3DS)
 OUTPUT_ORIGINAL := -I$(ORIGINAL) -DMixer=OriginalMixer -DFUNCTION=MakeOriginalSide
 OUTPUT_OBJECTS := $(OUT)/output/original-mixer.o $(OUT)/output/original-side.o
@@ -255,7 +255,7 @@ $(OUT)/output/original-mixer.o: $(ORIGINAL)/AudioCommon/Mixer.cpp
 $(OUT)/output/original-side.o: $(HERE)/output/side.cpp | $(ORIGINAL)/done
 	@mkdir -p $(@D)
 	$(CXX) $(OUTPUT_ORIGINAL) $(OUTPUT_FLAGS) $(INCLUDES) -MMD -MP -c $< -o $@
-$(eval $(call program,output,AudioCommon/Mixer Core/Config/MainSettings \
+$(eval $(call program,output,AudioCommon/Mixer AudioCommon/TimeStretcher Core/Config/MainSettings \
   $(addprefix ./output/, side stubs test_output),$(OUTPUT_FLAGS) -DFUNCTION=MakeNewSide, \
   $(LINK_32),$(OUTPUT_OBJECTS) $(COMMON_OBJECTS)))
 -include $(OUTPUT_OBJECTS:.o=.d)

@@ -42,6 +42,8 @@ if(NINTENDO_3DS)
   target_sources(audiocommon PRIVATE
     CSNDStream.cpp
     CSNDStream.h
+    TimeStretcher.cpp
+    TimeStretcher.h
     NDSPStream.cpp
     NDSPStream.h
   )

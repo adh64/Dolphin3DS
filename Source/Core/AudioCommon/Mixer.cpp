@@ -526,7 +526,7 @@ std::pair<s32, s32> Mixer::MixerFifo::GetVolume() const
   return std::make_pair(m_LVolume.load(), m_RVolume.load());
 }
 
-void Mixer::MixerFifo::Enqueue()
+const Mixer::MixerFifo::Granule& Mixer::MixerFifo::GetGranuleWindow()
 {
   // import numpy as np
   // import scipy.signal as signal
@@ -579,7 +579,12 @@ void Mixer::MixerFifo::Enqueue()
       0.0016786636f, 0.0013036694f, 0.0010002765f, 0.0007573262f, 0.0005649486f, 0.0004144844f,
       0.0002984010f, 0.0002102045f, 0.0001443499f, 0.0000961509f, 0.0000616906f, 0.0000377350f,
       0.0000216492f, 0.0000113187f, 0.0000050749f, 0.0000016272f};
+  return GRANULE_WINDOW;
+}
 
+#ifndef __3DS__
+void Mixer::MixerFifo::Enqueue()
+{
   const std::size_t head = m_queue_head.load(std::memory_order_acquire);
 
   // Check if we run out of space in the circular queue. (rare)
@@ -594,9 +599,10 @@ void Mixer::MixerFifo::Enqueue()
 
   // By preconstructing the granule window, we have the best chance of
   // the compiler optimizing this loop using SIMD instructions.
+  const Granule& window = GetGranuleWindow();
   const std::size_t start_index = m_next_buffer_index;
   for (std::size_t i = 0; i < GRANULE_SIZE; ++i)
-    m_queue[head][i] = m_next_buffer[(i + start_index) & GRANULE_MASK] * GRANULE_WINDOW[i];
+    m_queue[head][i] = m_next_buffer[(i + start_index) & GRANULE_MASK] * window[i];
 
   m_queue_head.store(next_head, std::memory_order_release);
   m_queue_fading.store(false, std::memory_order_relaxed);
@@ -648,3 +654,30 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
 
   return m_queue_fading.load(std::memory_order_relaxed);
 }
+#else
+// Each granule starts in the middle of the last one, and the windows of the two add up to 1. So
+// this gives exactly what the time stretcher makes.
+bool Mixer::MixerFifo::Dequeue(Granule* granule)
+{
+  const u32 sample_rate =
+      std::max(static_cast<u32>(m_input_sample_rate_dividend / m_input_sample_rate_divisor), 1u);
+  const u32 delay = static_cast<u32>(u64{sample_rate} * m_mixer->m_config_audio_buffer_ms / 2000);
+  // Only fill gaps when running to prevent stutter on pause.
+  const bool can_repeat = m_mixer->m_config_fill_audio_gaps &&
+                          Core::GetState(Core::System::GetInstance()) == Core::State::Running;
+  std::array<float[2], GRANULE_OVERLAP> samples;
+  const bool should_fade =
+      m_stretcher.Read(samples.data(), GRANULE_OVERLAP, sample_rate, delay, can_repeat);
+
+  const Granule& window = GetGranuleWindow();
+  for (std::size_t i = 0; i < GRANULE_OVERLAP; ++i)
+  {
+    const StereoPair sample(samples[i][0], samples[i][1]);
+    (*granule)[i] = m_last_samples[i] * window[i];
+    (*granule)[i + GRANULE_OVERLAP] = sample * window[i + GRANULE_OVERLAP];
+    m_last_samples[i] = sample;
+  }
+  m_queue_fading.store(should_fade, std::memory_order_relaxed);
+  return should_fade;
+}
+#endif

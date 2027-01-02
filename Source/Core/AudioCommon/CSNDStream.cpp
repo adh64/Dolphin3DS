@@ -20,6 +20,10 @@ bool CSNDStream::IsValid()
   return Common::CTR::Firm::IsBareMetal();
 }
 
+CSNDStream::CSNDStream() : SoundStream(SAMPLE_RATE)
+{
+}
+
 CSNDStream::~CSNDStream()
 {
   SetRunning(false);

@@ -407,6 +407,12 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   four Wii Remotes, GBAs and so on. It resamples and mixes all of them all the time, which took an
   estimated third of core 3, and made the game's own sound start late. Now sources that have been
   silent for a second only keep their place, and the game's sound goes first.
+* **Sound of slow games:** a game below full speed makes too little sound. Dolphin fills the gaps by going
+  back and playing the last pieces again, which sounds rough and repeats drum beats. Here, the sound gets
+  slower together with the game and keeps its pitch (`AudioCommon/TimeStretcher.cpp`): now and then, it
+  blends into a place a few periods back where the waveform looks the same. It avoids places with the start
+  of a beat, and has more sound waiting the slower the game is, so that there's a choice. At full speed, it
+  changes nothing.
 * **Controllers at rest:** the emulated Wii Remote tells the game 200 times a second what it's doing.
   In Mario Galaxy 2, working out how it moves, tilts and points took half of all the time that the
   console's timed events need. Now that's only done while something moves it: the C-Stick, the touch

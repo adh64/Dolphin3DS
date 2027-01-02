@@ -8,6 +8,7 @@
 #include <bit>
 
 #include "AudioCommon/SurroundDecoder.h"
+#include "AudioCommon/TimeStretcher.h"
 #include "AudioCommon/WaveFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
@@ -68,13 +69,7 @@ private:
 
   class MixerFifo final
   {
-#ifdef __3DS__
-    // 64 granules hold 170-256 ms of audio, above the 80 ms default buffer. 256 made the 12
-    // mixer FIFOs take 6.6 MB of the 3DS heap.
-    static constexpr std::size_t MAX_GRANULE_QUEUE_SIZE = 64;
-#else
     static constexpr std::size_t MAX_GRANULE_QUEUE_SIZE = 256;
-#endif
     static constexpr std::size_t GRANULE_QUEUE_MASK = MAX_GRANULE_QUEUE_SIZE - 1;
 
     struct StereoPair final
@@ -122,6 +117,9 @@ private:
 
     DOLPHIN_FORCE_INLINE void PushSample(s16 left, s16 right)
     {
+#ifdef __3DS__
+      m_stretcher.Push(left, right);
+#else
       m_next_buffer[m_next_buffer_index] = {left, right};
       m_next_buffer_index = (m_next_buffer_index + 1) & GRANULE_MASK;
 
@@ -129,6 +127,7 @@ private:
       // next buffer every time we fill half of the samples.
       if (m_next_buffer_index == 0 || m_next_buffer_index == m_next_buffer.size() / 2)
         Enqueue();
+#endif
     }
 
     void Mix(s16* samples, std::size_t num_samples);
@@ -156,13 +155,20 @@ private:
     Granule m_front, m_back;
 
     std::atomic<std::size_t> m_granule_queue_size{20};
+#ifdef __3DS__
+    // Instead of the queue. Few games always run at full speed.
+    TimeStretcher m_stretcher;
+    std::array<StereoPair, GRANULE_OVERLAP> m_last_samples{};
+#else
     std::array<Granule, MAX_GRANULE_QUEUE_SIZE> m_queue;
+#endif
     std::atomic<std::size_t> m_queue_head{0};
     std::atomic<std::size_t> m_queue_tail{0};
     std::atomic<bool> m_queue_fading{false};
     std::atomic<bool> m_queue_looping{false};
     float m_fade_volume = 1.0;
 
+    static const Granule& GetGranuleWindow();
     void Enqueue();
     bool Dequeue(Granule* granule);
 
