@@ -211,7 +211,8 @@ bool JitArm11::Init()
   RefreshConfig();
 
   size_t size = 0;
-  u8* const code_region = JitArm11Memory::GetCodeRegion(&size);
+  size_t hot_size = 0;
+  u8* const code_region = JitArm11Memory::GetCodeRegion(&size, &hot_size);
   if (!code_region)
     return false;
   if (!JitArm11Memory::IsEndiannessKept(code_region))
@@ -258,6 +259,8 @@ bool JitArm11::Init()
   }
   m_bat_snapshot_valid = false;
   m_ram_areas = {};
+  for (auto& entry : m_host_page_table)
+    entry = NO_HOST_PAGE;
   m_may_trap = false;
   m_steady = 0;
   m_steady_unchecked = 0;
@@ -321,7 +324,7 @@ bool JitArm11::Init()
       Common::ComputeCRC32(code_region, static_cast<size_t>(GetCodePtr() - code_region));
   u8* const blocks = reinterpret_cast<u8*>((reinterpret_cast<uintptr_t>(GetCodePtr()) + 63) & ~63U);
   UseRegion(blocks, size - static_cast<size_t>(blocks - code_region));
-  u8* const hot_blocks = code_region + size - size / 4;
+  u8* const hot_blocks = code_region + size - hot_size;
   m_usual_code = {.begin = blocks, .end = hot_blocks};
   m_hot_code = {.begin = hot_blocks, .end = code_region + size};
   m_usual_code.Reset();
@@ -763,8 +766,8 @@ void JitArm11::RebuildHostPageTable()
 {
   auto& memory = m_system.GetMemory();
   const PowerPC::BatTable& dbat = m_mmu.GetDBATTable();
-  u8* const ram = memory.GetRAM();
-  u8* const exram = memory.GetEXRAM();
+  u8* const ram = memory.GetRAMForCode();
+  u8* const exram = memory.GetEXRAMForCode();
   u8* const l1_cache = memory.GetL1Cache();
   const u32 ram_size = memory.GetRamSizeReal();
   const u32 exram_size = exram ? memory.GetExRamSizeReal() : 0;
@@ -774,7 +777,7 @@ void JitArm11::RebuildHostPageTable()
   for (u32 page = 0; page < PowerPC::BAT_PAGE_COUNT; ++page)
   {
     const u32 entry = dbat[page];
-    u32 value = 0;
+    u32 value = NO_HOST_PAGE;
     if (usable && (entry & PowerPC::BAT_PHYSICAL_BIT) != 0)
     {
       const u32 physical = entry & PowerPC::BAT_RESULT_MASK;
@@ -804,13 +807,20 @@ void JitArm11::RebuildHostPageTable()
       if (m_host_page_table[(address + offset) >> PowerPC::BAT_INDEX_SHIFT] != area.host_offset)
         area.usable = false;
     }
-    // Programs with a page table use virtual memory at addresses that may lead to something else in
-    // the app's memory.
-    area.traps = area.usable && m_catches_aborts && m_ppc_state.spr[SPR_SDR] == 0 &&
-                 HasOnlyItsOwnMemory(target, area);
   };
   set_area(Target::MEM1, 0x80000000, memory.GetRamSize(), ram_size, ram);
   set_area(Target::MEM2, 0x90000000, memory.GetExRamSize(), exram_size, exram);
+  for (const Target target : {Target::MEM1, Target::MEM2})
+  {
+    // Programs with a page table use virtual memory at addresses that may lead to something else in
+    // the app's memory.
+    RamArea& area = m_ram_areas[static_cast<u32>(target)];
+    area.traps = area.usable && m_catches_aborts && m_ppc_state.spr[SPR_SDR] == 0 &&
+                 HasOnlyItsOwnMemory(target, area);
+  }
+  m_same_addresses =
+      std::ranges::any_of(m_ram_areas, &RamArea::usable) &&
+      std::ranges::all_of(m_ram_areas, [](const RamArea& area) { return area.host_offset == 0; });
   if (m_ram_areas != old_areas)
     m_clear_requested = true;
 

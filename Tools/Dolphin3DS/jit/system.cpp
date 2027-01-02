@@ -13,6 +13,7 @@
 
 #include "Common/CTR/CTRMemory.h"
 #include "Common/CTR/CpuProfile.h"
+#include "Common/CTR/Firm.h"
 #include "Common/FPURoundMode.h"
 #include "Common/HookableEvent.h"
 #include "Common/Timer.h"
@@ -319,7 +320,7 @@ void* AllocateLargeBlock(size_t size)
   void* const wanted = first && !getenv("ODDMEM") ? (void*)0x14FC0000 : nullptr;
   first = false;
   void* p = mmap(wanted, size + GUARD_SIZE, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | (wanted ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+                 MAP_SHARED | MAP_ANONYMOUS | (wanted ? MAP_FIXED_NOREPLACE : 0), -1, 0);
   if (p == MAP_FAILED || mprotect(static_cast<u8*>(p) + size, GUARD_SIZE, PROT_NONE) != 0)
     return nullptr;
   return p;
@@ -331,6 +332,29 @@ bool FreeLargeBlock(void*)
 size_t GetFreeAppMemory()
 {
   return g_free_memory;
+}
+
+// On bare metal, compiled code finds the memory at the console's addresses. FARRAM=1 is for the
+// 3DS's own system, which can't do that.
+bool Firm::IsBareMetal()
+{
+  return !getenv("FARRAM");
+}
+
+u8* Firm::MapTwice(const u8* memory, size_t size, u32 address)
+{
+  if (!IsBareMetal())
+    return nullptr;
+  // (A size of 0 leaves the first view as it is.)
+  void* const second = mremap(const_cast<u8*>(memory), 0, size, MREMAP_MAYMOVE | MREMAP_FIXED,
+                              reinterpret_cast<void*>(address));
+  return second == MAP_FAILED ? nullptr : static_cast<u8*>(second);
+}
+
+void Firm::UnmapSecond(u8* address, size_t size)
+{
+  if (address)
+    munmap(address, size);
 }
 }  // namespace Common::CTR
 

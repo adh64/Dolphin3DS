@@ -34,6 +34,7 @@ constexpr size_t CODE_REGION_SIZE = 8 * 1024 * 1024;
 constexpr uintptr_t PROGRAM_START = 0x00100000;
 constexpr size_t BRANCH_REACH = 32 * 1024 * 1024;
 static size_t s_region_size = CODE_REGION_SIZE;
+static size_t s_hot_size = CODE_REGION_SIZE / 4;
 
 static bool s_initialized = false;
 static bool s_usable = false;
@@ -71,7 +72,7 @@ bool IsEndiannessKept(u8* code)
   return (Common::CTR::CallCode<u32>(code, 10'000'000U) & CPSR_E) != 0;
 }
 
-u8* GetCodeRegion(size_t* size)
+u8* GetCodeRegion(size_t* size, size_t* hot_size)
 {
   if (!s_initialized)
   {
@@ -81,9 +82,14 @@ u8* GetCodeRegion(size_t* size)
     {
       u8* const end = s_code_region + CODE_REGION_SIZE;
       const uintptr_t start = reinterpret_cast<uintptr_t>(end);
-      constexpr uintptr_t LIMIT = PROGRAM_START + BRANCH_REACH - 4096;
+      constexpr uintptr_t LIMIT = PROGRAM_START + BRANCH_REACH;
+      constexpr size_t OUT_OF_REACH = 4096;
       if (start < LIMIT && Common::CTR::Firm::AllocateCode(end, LIMIT - start))
-        s_region_size += LIMIT - start;
+      {
+        // What runs most goes into the memory that the GPU and the screens leave alone.
+        s_region_size += LIMIT - start - OUT_OF_REACH;
+        s_hot_size = Common::CTR::Firm::EXTRA_MEMORY_SIZE - OUT_OF_REACH;
+      }
       else
         WARN_LOG_FMT(DYNA_REC, "No more memory for code behind {:08x}", start);
     }
@@ -91,6 +97,7 @@ u8* GetCodeRegion(size_t* size)
   if (!s_usable)
     return nullptr;
   *size = s_region_size;
+  *hot_size = s_hot_size;
   return s_code_region;
 }
 

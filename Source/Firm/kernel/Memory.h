@@ -48,6 +48,22 @@ bool AllocateHeap(u32 address, u32 size, u32 permissions);
 u32 AllocateLinear(u32 address, u32 size, u32 permissions);
 bool FreeAppMemory(u32 address, u32 size);
 bool Protect(u32 address, u32 size, u32 permissions);
+// For programs that write code, at any address below the heap. The end of a large piece is in the
+// New 3DS's extra memory, if that isn't slower. The app can't give any of it back.
+bool AllocateCode(u32 address, u32 size);
+// A second address for some of the app's linear memory.
+bool MapTwice(u32 memory, u32 size, u32 address);
+bool UnmapSecond(u32 address, u32 size);
+
+// How long it takes to get something that's in no cache, in picoseconds: from the FCRAM, and from
+// the extra memory.
+struct MemorySpeed
+{
+  u32 main;
+  u32 extra;
+};
+void MeasureMemory();
+MemorySpeed GetMemorySpeed();
 
 // Makes the devices see what the cores wrote (clean), or the cores what devices wrote
 // (invalidate), on all four cores and in the L2 cache. Any address that is mapped.

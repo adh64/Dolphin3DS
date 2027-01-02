@@ -322,7 +322,12 @@ void Arm11Emitter::ADDI2R(Reg rd, Reg rn, u32 value, Reg scratch)
 {
   Operand2 op2;
   u32 chunks[4];
-  if (Operand2::TryImm(value, &op2))
+  if (value == 0)
+  {
+    if (rd != rn)
+      MOV(rd, Op(rn));
+  }
+  else if (Operand2::TryImm(value, &op2))
   {
     ADD(rd, rn, op2);
   }

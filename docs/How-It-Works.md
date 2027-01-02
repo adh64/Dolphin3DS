@@ -231,6 +231,11 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     memory at the host address, so the 3DS's CPU raises a data abort. Dolphin3DS catches it, and
     compiles the block again for that. Hardware registers and everything else that isn't RAM take
     Dolphin's normal path.
+  * **The console's addresses:** in the `.firm`, compiled code finds the emulated RAM where it is on a
+    GameCube or Wii, at 0x80000000 and 0x90000000. So that constant is 0, and a register that has an
+    address is all that a load or store needs, without another one for the host address. An address in
+    the other part of the RAM than expected is fine there, too. The 3DS's own system doesn't let
+    programs use these addresses, so the CIA can't do it.
   * **Global variables:** GameCube and Wii games have two registers that always point to their small
     global variables. The host addresses of these variables are known as long as both stay the same,
     so the JIT keeps a table of them.

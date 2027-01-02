@@ -45,15 +45,18 @@ u32 ReadWord(const u8* address)
 }
 }  // namespace
 
-bool JitArm11::HasOnlyItsOwnMemory(Target target, const RamArea& area)
+bool JitArm11::HasOnlyItsOwnMemory(Target target, const RamArea& area) const
 {
   struct Range
   {
     u32 address;
     u32 size;
   };
-  static constexpr std::array<Range, 9> RANGES = {{
-      {0x00000000, 0x01800000},  // physical addresses, and what programs find at null pointers
+  // Physical addresses, and what programs find at null pointers. If programs' addresses are ours,
+  // too, our own program starts after the first 1 MiB.
+  const u32 null_size = area.host_offset == 0 ? 0x00100000 : 0x01800000;
+  const std::array<Range, 9> ranges = {{
+      {0x00000000, null_size},
       {0x80000000, 0x01800000},  // MEM1
       {0x90000000, 0x04000000},  // MEM2
       {0xC0000000, 0x01800000},  // MEM1 without the cache
@@ -63,9 +66,12 @@ bool JitArm11::HasOnlyItsOwnMemory(Target target, const RamArea& area)
       {0xD0000000, 0x04000000},  // MEM2 without the cache
       {0xE0000000, 0x00010000},  // the locked cache
   }};
-  for (const Range& range : RANGES)
+  for (const Range& range : ranges)
   {
+    // (Accesses to the other part of the RAM may have gone to the right place, too.)
+    const Target other = FindRamArea(range.address);
     if (range.address == area.address ||
+        (IsRamArea(other) && GetRamArea(other).host_offset == area.host_offset) ||
         JitArm11Memory::IsUnmapped(range.address + area.host_offset, range.size))
     {
       continue;
@@ -272,7 +278,7 @@ bool JitArm11::RunAccessExitTest()
            after.big_endian == Common::swap32(before.r[0]);
   };
 
-  const u8* const ram = m_system.GetMemory().GetRAM();
+  const u8* const ram = m_system.GetMemory().GetRAMForCode();
   if (!ram)
     return false;
   m_abort_pc_offset = UNKNOWN_OFFSET;

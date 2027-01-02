@@ -299,9 +299,9 @@ void Report(u32 part)
 
 // The parts of the GPU that draw are off and forget everything while their bits are 0. Runs in
 // supervisor mode.
-__attribute__((noinline)) u32 ResetUnits(void*)
+__attribute__((noinline)) u32 ResetUnits(void* control_register)
 {
-  volatile u32* const control = Common::CTR::SupervisorPointer<volatile u32>(0x10141200);
+  volatile u32* const control = static_cast<volatile u32*>(control_register);
   constexpr u32 GEOMETRY_AND_RASTERIZER = 0b1100;
   const auto wait = [] {
     for (u32 i = 0; i < 1000; ++i)
@@ -318,7 +318,7 @@ void Reset()
 {
   if (!Common::CTR::HasSupervisor())
     return;
-  Common::CTR::CallSupervisor<void>(&ResetUnits, nullptr);
+  Common::CTR::CallSupervisor<void>(&ResetUnits, Common::CTR::GetSupervisorPointer(0x10141200));
   // What GSP does after a reset: acknowledge interrupts, set up the one for the end of a list, and
   // get ready for new state.
   constexpr std::pair<u32, u32> REGISTERS[] = {

@@ -89,6 +89,11 @@ static void FinishStart(void*)
   if (entry == 0)
     Panic("Dolphin's file is damaged", Register(APP_LINEAR_START + APP_FILE - FCRAM_START));
   Done();
+  Print(Color::WHITE, "Speed of memory...");
+  MeasureMemory();
+  const MemorySpeed speed = GetMemorySpeed();
+  Print(Color::GRAY, " %u and %u ns", speed.main / 1000, speed.extra / 1000);
+  Done();
   Print(Color::WHITE, "%u MB free. Starting Dolphin...\n", GetFreeMemory() >> 20);
 
   const u32 stack = AllocatePhysical(FIRST_STACK_SIZE, PAGE_SIZE, true);

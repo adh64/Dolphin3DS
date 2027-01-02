@@ -4,6 +4,7 @@
 #include "Common/CTR/Supervisor.h"
 
 #include "Common/CTR/CTRInclude.h"
+#include "Common/CTR/Firm.h"
 
 namespace Common::CTR
 {
@@ -15,5 +16,12 @@ bool HasSupervisor()
     return R_SUCCEEDED(svcGetSystemInfo(&version, 0x10000, 0)) && version != 0;
   }();
   return s_has_supervisor;
+}
+
+void* GetSupervisorPointer(u32 physical_address)
+{
+  // The bare metal version has the registers where they really are.
+  return reinterpret_cast<void*>(Firm::IsBareMetal() ? physical_address :
+                                                       physical_address | 1U << 31);
 }
 }  // namespace Common::CTR

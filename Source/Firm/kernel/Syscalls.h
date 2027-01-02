@@ -18,4 +18,7 @@ constexpr u32 SYSCALL_SET_VOLUME = 0xD2;
 constexpr u32 SYSCALL_GET_SOUND_POSITION = 0xD3;
 // Memory at an address, which the program can also run code from.
 constexpr u32 SYSCALL_ALLOCATE_CODE = 0xD4;
+// A second address for linear memory.
+constexpr u32 SYSCALL_MAP_TWICE = 0xD5;
+constexpr u32 SYSCALL_UNMAP_SECOND = 0xD6;
 }  // namespace Firm

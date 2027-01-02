@@ -255,7 +255,7 @@ void JitArm11::EmitLoopEntry()
       base.aligned |= m_base_regions[info.base_region].aligned;
       if (!IsRamArea(base.area))
         no_base |= LiveGuest(ra);
-      if (info.base_again && is_usual && !is_pointer(ra))
+      if (info.base_again && is_usual && !is_pointer(ra) && !m_same_addresses)
         --uses[ra];  // served by the base cache
     }
   }
@@ -334,6 +334,7 @@ void JitArm11::EmitLoopEntry()
     for (u32 guest = 1; guest < 32; ++guest)
     {
       if ((no_base & LiveGuest(guest)) == 0 && !IsConstant(guest) && !is_pointer(guest) &&
+          !(m_same_addresses && m_regs.host[guest] >= 0) &&
           loop_bases[guest].accesses > loop_bases[best].accesses)
       {
         best = guest;
@@ -397,7 +398,8 @@ bool JitArm11::IsLoopHome(u32 guest, int home) const
     return false;
   if (const int index = home - static_cast<int>(CACHE_SIZE); index >= 0 && m_bases[index].pinned)
     return m_bases[index].guest == static_cast<s8>(guest);
-  return m_loop_regs.host[guest] == home && IsHostForm(m_loop_regs.offset[guest]);
+  return m_loop_regs.host[guest] == home &&
+         (m_same_addresses || IsHostForm(m_loop_regs.offset[guest]));
 }
 
 // For such a home register: how much further on it has to be when the next round starts, because of

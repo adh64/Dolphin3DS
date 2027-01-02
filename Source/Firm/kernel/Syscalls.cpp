@@ -144,11 +144,15 @@ static u32 GetSystemInfo(u32* r)
     return RESULT_OK;
   case SYSTEM_INFO_FIRM:
   {
-    // 0: whether it's this system. From 1 on: two numbers for each display.
+    // 0: whether it's this system. From 1 on: two numbers for each display. 5: how long the FCRAM
+    // takes, and how long the extra memory.
     const u32 what = parameter;
-    if (what > 4)
+    if (what > 5)
       return RESULT_INVALID_ARGUMENT;
-    const u64 answer = what == 0 ? 1 : DescribeDisplay((what - 1) / 2, (what - 1) % 2);
+    const MemorySpeed speed = GetMemorySpeed();
+    const u64 answer = what == 0 ? 1 :
+                       what == 5 ? u64{speed.extra} << 32 | speed.main :
+                                   DescribeDisplay((what - 1) / 2, (what - 1) % 2);
     r[1] = static_cast<u32>(answer);
     r[2] = static_cast<u32>(answer >> 32);
     return RESULT_OK;
@@ -488,9 +492,14 @@ static u32 RunSyscall(u32 number, Frame* frame)
     {
       return RESULT_INVALID_ADDRESS;
     }
-    return AllocateHeap(r[0], r[1], PERMISSION_READ | PERMISSION_WRITE | PERMISSION_EXECUTE) ?
+    return AllocateCode(r[0], r[1]) ? RESULT_OK : RESULT_OUT_OF_MEMORY;
+  case SYSCALL_MAP_TWICE:
+  case SYSCALL_UNMAP_SECOND:
+    if (((r[0] | r[1] | r[2]) & (PAGE_SIZE - 1)) != 0 || r[1] == 0)
+      return RESULT_INVALID_ADDRESS;
+    return (number == SYSCALL_MAP_TWICE ? MapTwice(r[0], r[1], r[2]) : UnmapSecond(r[0], r[1])) ?
                RESULT_OK :
-               RESULT_OUT_OF_MEMORY;
+               RESULT_INVALID_ADDRESS;
   default:
     return RESULT_NOT_IMPLEMENTED;
   }

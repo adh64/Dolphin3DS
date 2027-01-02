@@ -9,6 +9,7 @@
 #include "Crash.h"
 #include "CrossCall.h"
 #include "Scheduler.h"
+#include "Time.h"
 
 extern "C" u8 g_vectors[];
 
@@ -47,6 +48,8 @@ static volatile u32* const s_first_level = reinterpret_cast<volatile u32*>(PAGE_
 constexpr u32 NUM_PAGES = FCRAM_SIZE / PAGE_SIZE;
 static u32 s_used_pages[NUM_PAGES / 32];
 static u32 s_free_pages = NUM_PAGES;
+static MemorySpeed s_speed;
+static bool s_extra_ram_is_free;
 
 // The L2 cache controller.
 constexpr u32 L2_REGISTERS = MPCORE_REGISTERS + 0x10000;
@@ -164,12 +167,8 @@ void InitPageTables()
   for (u32 i = 0; i < 4096; ++i)
     s_first_level[i] = 0;
 
-  // The registers, also where programs for the 3DS's own system expect them in the kernel.
-  for (const u32 offset : {0u, 0x80000000u})
-  {
-    MapDevice(0x10100000 + offset, 0x10100000, 0x400000, SECTION_DEVICE);
-    MapDevice(MPCORE_REGISTERS + offset, MPCORE_REGISTERS, SECTION_SIZE, SECTION_DEVICE);
-  }
+  MapDevice(0x10100000, 0x10100000, 0x400000, SECTION_DEVICE);
+  MapDevice(MPCORE_REGISTERS, MPCORE_REGISTERS, SECTION_SIZE, SECTION_DEVICE);
   MapDevice(VRAM_START, VRAM_START, VRAM_SIZE, SECTION_UNCACHED);
   MapDevice(APP_VRAM_START, VRAM_START, VRAM_SIZE, SECTION_UNCACHED);
 
@@ -427,7 +426,7 @@ MemoryRegion QueryMemory(u32 address)
   address = AlignDown(address, PAGE_SIZE);
   if (address >= APP_LINEAR_END)
   {
-    // Nothing of the app's. The registers at 0x80000000 are none of its business.
+    // Only second addresses for memory that's also below.
     region.start = APP_LINEAR_END;
     region.size = 0 - APP_LINEAR_END;
     region.permissions = 0;
@@ -493,7 +492,9 @@ u32 AllocateLinear(u32 address, u32 size, u32 permissions)
     }
     else
     {
-      physical = AllocatePages(size / PAGE_SIZE, 1, false);
+      // (At the start of a section, large blocks may also be mapped elsewhere in sections.)
+      const u32 alignment = size >= SECTION_SIZE ? PAGES_PER_SECTION : 1;
+      physical = AllocatePages(size / PAGE_SIZE, alignment, false);
       if (physical == 0)
         return 0;
       address = physical - FCRAM_START + APP_LINEAR_START;
@@ -539,6 +540,97 @@ bool FreeAppMemory(u32 address, u32 size)
       MarkPages((start[i] - FCRAM_START) / PAGE_SIZE, length[i] / PAGE_SIZE, false);
   }
   return true;
+}
+
+bool AllocateCode(u32 address, u32 size)
+{
+  constexpr u32 PERMISSIONS = PERMISSION_READ | PERMISSION_WRITE | PERMISSION_EXECUTE;
+  const u32 end = address + size;
+  // (The app is built for the extra memory to start at a section.)
+  const bool uses_extra = s_extra_ram_is_free && size > EXTRA_RAM_SIZE && end % SECTION_SIZE == 0;
+  const u32 main_size = uses_extra ? size - EXTRA_RAM_SIZE : size;
+  if (!AllocateHeap(address, main_size, PERMISSIONS))
+    return false;
+  if (uses_extra)
+  {
+    s_extra_ram_is_free = false;
+    Map(address + main_size, EXTRA_RAM_START, EXTRA_RAM_SIZE, PERMISSIONS);
+    std::memset(reinterpret_cast<void*>(address + main_size), 0, EXTRA_RAM_SIZE);
+  }
+  return true;
+}
+
+bool MapTwice(u32 memory, u32 size, u32 address)
+{
+  if (memory < APP_LINEAR_START || memory >= APP_LINEAR_END || size > APP_LINEAR_END - memory ||
+      address < APP_SECOND_START || address >= APP_SECOND_END || size > APP_SECOND_END - address ||
+      // Otherwise, the same byte could be in two places of the L1 cache.
+      (memory ^ address) % SECTION_SIZE != 0 || !IsMapped(memory, size))
+  {
+    return false;
+  }
+  SchedulerLock lock;
+  if (!IsFreeRange(address, size))
+    return false;
+  MapLocked(address, GetPhysicalAddress(memory), size, PERMISSION_READ | PERMISSION_WRITE);
+  return true;
+}
+
+bool UnmapSecond(u32 address, u32 size)
+{
+  if (address < APP_SECOND_START || address >= APP_SECOND_END || size > APP_SECOND_END - address)
+    return false;
+  Unmap(address, size);
+  return true;
+}
+
+// Follows a chain through all of the memory, in an order that no cache can guess.
+static u32 MeasurePicoseconds(u32 physical_address)
+{
+  // (The L2 cache may get two lines at once.)
+  constexpr u32 STEP = 2 * LINE_SIZE;
+  constexpr u32 COUNT = EXTRA_RAM_SIZE / STEP;
+  Map(MEASURED_RAM, physical_address, EXTRA_RAM_SIZE, PERMISSION_READ | PERMISSION_WRITE);
+  const auto link = [](u32 i) -> u32& { return *reinterpret_cast<u32*>(MEASURED_RAM + i * STEP); };
+  for (u32 i = 0; i < COUNT; ++i)
+    link(i) = MEASURED_RAM + i * STEP;
+  // Every exchange makes one ring of two.
+  u32 random = 1;
+  for (u32 i = COUNT - 1; i != 0; --i)
+  {
+    random = random * 1664525 + 1013904223;
+    const u32 other = static_cast<u32>(u64{random} * i >> 32);
+    const u32 old = link(i);
+    link(i) = link(other);
+    link(other) = old;
+  }
+  const u64 start = GetTicks();
+  u32 next = MEASURED_RAM;
+  for (u32 i = 0; i < COUNT; ++i)
+    next = *reinterpret_cast<volatile u32*>(next);
+  const u64 ticks = GetTicks() - start;
+  const bool is_right = next == MEASURED_RAM;
+  // Nothing of this may get written back into what the memory is used for later.
+  CleanAndInvalidateCaches(MEASURED_RAM, EXTRA_RAM_SIZE);
+  Unmap(MEASURED_RAM, EXTRA_RAM_SIZE);
+  return is_right ? static_cast<u32>(ticks * (1'000'000'000'000 / TICKS_PER_SECOND) / COUNT) : 0;
+}
+
+void MeasureMemory()
+{
+  const u32 main = AllocatePhysical(EXTRA_RAM_SIZE, SECTION_SIZE, true);
+  if (main == 0)
+    return;
+  s_speed.main = MeasurePicoseconds(main);
+  FreePhysical(main, EXTRA_RAM_SIZE);
+  s_speed.extra = MeasurePicoseconds(EXTRA_RAM_START);
+  // If it's only as quick, it's still one that the GPU and the screens don't use.
+  s_extra_ram_is_free = s_speed.extra != 0 && s_speed.extra <= s_speed.main + s_speed.main / 16;
+}
+
+MemorySpeed GetMemorySpeed()
+{
+  return s_speed;
 }
 
 bool Protect(u32 address, u32 size, u32 permissions)

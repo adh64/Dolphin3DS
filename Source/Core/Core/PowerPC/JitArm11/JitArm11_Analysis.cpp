@@ -1257,7 +1257,7 @@ JitArm11::LiveSet JitArm11::AnalyzeLiveness(const LiveSet& loop_live,
     // register that's only read for its address counts for the first access, which looks the host
     // address up.
     u64 reads = e.in.regs;
-    if (info.base_again && info.base_uses != 0 && ReadsOnlyAddress(op.inst))
+    if (info.base_again && info.base_uses != 0 && !m_same_addresses && ReadsOnlyAddress(op.inst))
       reads &= ~LiveGuest(op.inst.RA);
     const u64 guests = (e.in.regs | e.out.regs) & LIVE_GUESTS;
     const u32 guest_count = static_cast<u32>(std::popcount(guests));

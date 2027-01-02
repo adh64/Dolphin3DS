@@ -950,6 +950,15 @@ std::optional<JitArm11::HostPlace> JitArm11::TakePlace(u32 guest, Target area)
 {
   if (const auto place = FindPlace(guest, area))
     return place;
+  if (m_same_addresses && IsRamArea(area) && !IsConstant(guest) &&
+      (m_regs.loaded & LiveGuest(guest)) == 0 &&
+      !(area == Target::MEM1 && IsSteady(guest) && guest != 1))
+  {
+    // The value itself will do.
+    CacheGuest(guest);
+    if (const auto place = FindPlace(guest, area))
+      return place;
+  }
   if (m_info->base_uses < 2)
     return std::nullopt;
   if (const int old_base = FindBase(guest); old_base >= 0)
@@ -963,9 +972,9 @@ std::optional<JitArm11::HostPlace> JitArm11::TakePlace(u32 guest, Target area)
   // If nothing reads the value itself, the register that has it can have the host address instead.
   const u64 bit = LiveGuest(guest);
   // (In a loop, it would have to become what it was again, if the next round expects it there.)
-  const bool can_convert = m_is_lazy && (!m_in_loop || m_loop_regs.host[guest] < 0) &&
-                           IsRamArea(area) && !IsConstant(guest) &&
-                           FindNeed(guest, m_op_index) != Need::Value;
+  const bool can_convert = m_is_lazy && !m_same_addresses &&
+                           (!m_in_loop || m_loop_regs.host[guest] < 0) && IsRamArea(area) &&
+                           !IsConstant(guest) && FindNeed(guest, m_op_index) != Need::Value;
   const auto convert = [&] {
     const u32 home = static_cast<u32>(m_regs.host[guest]);
     const u64 others = m_guests_in[home] & ~bit;

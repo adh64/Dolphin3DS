@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "Common/CTR/BackgroundLog.h"
+#include "Common/CTR/Firm.h"
 #include "Common/FileUtil.h"
 #include "Common/GekkoDisassembler.h"
 #include "Common/IOFile.h"
@@ -92,9 +93,10 @@ static void PlaceBlock(const void* begin, const void* end);
 
 namespace JitArm11Memory
 {
-u8* GetCodeRegion(size_t* size)
+u8* GetCodeRegion(size_t* size, size_t* hot_size)
 {
   *size = g_region_size;
+  *hot_size = g_region_size / 4;
   return g_region;
 }
 void FlushCode(const void* begin, const void* end, std::span<u8* const> patches)
@@ -1259,6 +1261,11 @@ static void InitSystem()
       range(&g_test_fifo, sizeof(g_test_fifo), "FIFO"),
       range(system.GetMemory().GetL1Cache(), system.GetMemory().GetL1CacheSize(), "L1"),
   };
+  // Compiled code may have a second view of the memory, at the console's addresses.
+  if (u8* const ram = system.GetMemory().GetRAMForCode(); ram != g_ram)
+    g_sim.writable.push_back(range(ram, RAM_SIZE, "MEM1 for code"));
+  if (u8* const exram = system.GetMemory().GetEXRAMForCode(); exram != g_exram)
+    g_sim.writable.push_back(range(exram, EXRAM_SIZE, "MEM2 for code"));
   auto& exceptions = system.GetPowerPC().GetExceptionHistory();
   g_sim.writable.push_back(range(&exceptions, sizeof(exceptions), "exceptions"));
   auto& changes = MemoryChanges::s_state;

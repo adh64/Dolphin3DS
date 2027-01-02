@@ -17,7 +17,11 @@
 #include <set>
 #include <span>
 #include <tuple>
+#include <utility>
 
+#ifdef __3DS__
+#include "Common/CTR/Firm.h"
+#endif
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
@@ -150,7 +154,8 @@ void MemoryManager::Init()
   // MEM1 is padded from 24 MiB to a power of two (32 MiB) so that addresses can be masked, but
   // nothing legitimately uses the padding. To save 8 MiB, place MEM1 right before the region that
   // follows it (MEM2 on Wii, fake VMEM on GameCube) and let the padding overlap that region's start
-  // instead of allocating it. The L1 cache goes first.
+  // instead of allocating it. The L1 cache goes first, or last if MapForCode() wants MEM1 to start
+  // where the block does.
   {
     PhysicalMemoryRegion& ram = m_physical_regions[0];
     PhysicalMemoryRegion& l1_cache = m_physical_regions[1];
@@ -160,9 +165,14 @@ void MemoryManager::Init()
                                        nullptr;
     const u32 padding = GetRamSize() - GetRamSizeReal();
 
+    const bool l1_cache_is_last = Common::CTR::Firm::IsBareMetal();
+
     mem_size = 0;
-    l1_cache.shm_position = mem_size;
-    mem_size += l1_cache.size;
+    if (!l1_cache_is_last)
+    {
+      l1_cache.shm_position = mem_size;
+      mem_size += l1_cache.size;
+    }
     ram.shm_position = mem_size;
     if (after_ram && after_ram->size >= padding)
     {
@@ -178,6 +188,11 @@ void MemoryManager::Init()
         after_ram->shm_position = mem_size;
         mem_size += after_ram->size;
       }
+    }
+    if (l1_cache_is_last)
+    {
+      l1_cache.shm_position = mem_size;
+      mem_size += l1_cache.size;
     }
   }
 #endif
@@ -209,6 +224,8 @@ void MemoryManager::Init()
     }
   }
 
+  MapForCode();
+
   m_physical_page_mappings_base = reinterpret_cast<u8*>(m_physical_page_mappings.data());
   m_logical_page_mappings_base = reinterpret_cast<u8*>(m_logical_page_mappings.data());
 
@@ -216,6 +233,17 @@ void MemoryManager::Init()
 
   INFO_LOG_FMT(MEMMAP, "Memory system initialized. RAM at {}", fmt::ptr(m_ram));
   m_is_initialized = true;
+}
+
+// Gives the RAM a second place, the same as on the console, so that compiled code can use a
+// program's addresses as they are. Only the bare metal version has these addresses.
+void MemoryManager::MapForCode()
+{
+#ifdef __3DS__
+  m_ram_for_code = Common::CTR::Firm::MapTwice(m_ram, GetRamSize(), 0x80000000);
+  if (m_exram)
+    m_exram_for_code = Common::CTR::Firm::MapTwice(m_exram, GetExRamSizeReal(), 0x90000000);
+#endif
 }
 
 bool MemoryManager::IsAddressInFastmemArea(const u8* address) const
@@ -593,6 +621,10 @@ void MemoryManager::Shutdown()
   ShutdownFastmemArena();
 
   m_is_initialized = false;
+#ifdef __3DS__
+  Common::CTR::Firm::UnmapSecond(std::exchange(m_ram_for_code, nullptr), GetRamSize());
+  Common::CTR::Firm::UnmapSecond(std::exchange(m_exram_for_code, nullptr), GetExRamSizeReal());
+#endif
   for (const PhysicalMemoryRegion& region : m_physical_regions)
   {
     if (!region.active)

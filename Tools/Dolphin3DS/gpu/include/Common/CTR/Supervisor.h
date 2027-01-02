@@ -23,9 +23,8 @@ u32 CallSupervisor(u32 (*function)(Argument*), Argument* argument)
   pica::AfterSupervisor();
   return result;
 }
-template <typename T>
-T* SupervisorPointer(u32 address)
+inline void* GetSupervisorPointer(u32 address)
 {
-  return const_cast<T*>(reinterpret_cast<const volatile u32*>(pica::PhysicalRegister(address)));
+  return const_cast<uint32_t*>(pica::PhysicalRegister(address));
 }
 }  // namespace Common::CTR

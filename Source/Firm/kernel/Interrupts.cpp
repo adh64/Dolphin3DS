@@ -99,6 +99,9 @@ u32 StartCores()
     WaitCycles(403);
     SetSpeed(SOCMODE_LGR2_804MHZ);
   }
+  // The program that loads the .firm may have left the extra memory off.
+  if ((pdn->lgr_cnt & PDN_LGR_CNT_WRAM_EXT_EN) == 0)
+    pdn->lgr_cnt = pdn->lgr_cnt | PDN_LGR_CNT_WRAM_EXT_EN;
   cfg11->gpu_n3ds_cnt = GPU_N3DS_CNT_TEX_FIX | GPU_N3DS_CNT_N3DS_MODE;
   cfg11->cdma_peripherals = CDMA_PERIPHERALS_ALL;
 

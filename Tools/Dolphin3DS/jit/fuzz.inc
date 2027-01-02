@@ -1950,7 +1950,8 @@ static void ClearOtherMemory()
 {
   for (const auto& [memory, size] : {std::pair{g_ram, RAM_SIZE}, std::pair{g_exram, EXRAM_SIZE}})
   {
-    if (madvise(memory + SNAP, size - SNAP, MADV_DONTNEED) != 0)
+    // (The memory is shared, as compiled code may have a second view of it.)
+    if (madvise(memory + SNAP, size - SNAP, MADV_REMOVE) != 0)
     {
       perror("madvise");
       _exit(4);

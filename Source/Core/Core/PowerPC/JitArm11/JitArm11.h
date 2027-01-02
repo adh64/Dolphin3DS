@@ -486,13 +486,15 @@ private:
   // Where a load or store goes when its registers have these values.
   Target FindTarget(UGeckoInstruction inst, u32 ra_value, u32 rb_value) const;
 
+  // In the table of host pages: there's no RAM. (A distance of 0 is a valid one.)
+  static constexpr u32 NO_HOST_PAGE = 1;
   void RebuildHostPageTable();
   bool BatsChanged() const;
   // The host address for an effective address in RAM (by the data BATs), or 0.
   u32 HostAddress(u32 address) const
   {
     const u32 page = m_host_page_table[address >> PowerPC::BAT_INDEX_SHIFT];
-    return page != 0 ? page + address : 0;
+    return page != NO_HOST_PAGE ? page + address : 0;
   }
 
   // --- Blocks that are used again (JitArm11_KeptBlocks.cpp) ---
@@ -1158,7 +1160,7 @@ private:
   bool RunPairTest();
   // Whether the other addresses that programs use don't lead to any memory of the app's, at the
   // distance of this part of the RAM.
-  static bool HasOnlyItsOwnMemory(Target target, const RamArea& area);
+  bool HasOnlyItsOwnMemory(Target target, const RamArea& area) const;
   // Whether an access that was meant for this part of the RAM, but goes elsewhere, can be left to
   // its access exit.
   bool CanTrap(Target target) const
@@ -1591,6 +1593,9 @@ private:
   // data accesses there may go straight to host memory, else 0.
   std::array<PowerPC::BigEndian<u32>, PowerPC::BAT_PAGE_COUNT> m_host_page_table{};
   std::array<RamArea, RAM_AREAS> m_ram_areas{};
+  // Whether compiled code finds the RAM where programs do. Then a guest register's value is its
+  // host address, too, and no register is needed for the latter.
+  bool m_same_addresses = false;
   std::array<u32, 16> m_bat_snapshot{};
   u32 m_hid4_snapshot = 0;
   u32 m_sdr_snapshot = 0;

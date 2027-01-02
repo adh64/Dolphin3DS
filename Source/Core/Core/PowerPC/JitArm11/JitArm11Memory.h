@@ -15,7 +15,7 @@ namespace JitArm11Memory
 // Makes the code region executable (Luma3DS allows read/write/execute pages) and checks that
 // generated code runs, and that rewritten code runs in its new form. Returns nullptr when the
 // system refuses; the JIT then can't be used. Must be called on the thread that runs the JIT.
-u8* GetCodeRegion(size_t* size);
+u8* GetCodeRegion(size_t* size, size_t* hot_size);
 
 // Makes code written to [begin, end) and single patched instructions visible to instruction fetches
 // on the current core.

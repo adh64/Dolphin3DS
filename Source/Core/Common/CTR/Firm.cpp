@@ -36,6 +36,8 @@ constexpr u32 STOP_SOUND = 0xD1;
 constexpr u32 SET_VOLUME = 0xD2;
 constexpr u32 GET_SOUND_POSITION = 0xD3;
 constexpr u32 ALLOCATE_CODE = 0xD4;
+constexpr u32 MAP_TWICE = 0xD5;
+constexpr u32 UNMAP_SECOND = 0xD6;
 }  // namespace
 
 bool IsBareMetal()
@@ -61,9 +63,30 @@ std::string DescribeDisplays()
   return fmt::format("top: {}; bottom: {}", describe(0), describe(2));
 }
 
+std::string DescribeMemory()
+{
+  s64 answer = 0;
+  svcGetSystemInfo(&answer, SYSTEM_INFO_FIRM, 5);
+  return fmt::format("{} ns, extra memory {} ns", static_cast<u32>(answer) / 1000,
+                     static_cast<u32>(answer >> 32) / 1000);
+}
+
 bool AllocateCode(u8* address, size_t size)
 {
   return CallSystem<ALLOCATE_CODE>(reinterpret_cast<u32>(address), size) == 0;
+}
+
+u8* MapTwice(const u8* memory, size_t size, u32 address)
+{
+  if (!IsBareMetal() || CallSystem<MAP_TWICE>(reinterpret_cast<u32>(memory), size, address) != 0)
+    return nullptr;
+  return reinterpret_cast<u8*>(address);
+}
+
+void UnmapSecond(u8* address, size_t size)
+{
+  if (address)
+    CallSystem<UNMAP_SECOND>(reinterpret_cast<u32>(address), size);
 }
 
 bool StartSound(const s16* left, const s16* right, u32 size, u32 sample_rate)

@@ -141,7 +141,7 @@ void JitArm11::EmitFloatLoad(const Address& address, FPSize size, u32 dreg)
   }
 
   const Reg guest_address = EmitPageLookup(address.reg, address.offset);
-  CMP(R1, Operand2::Imm(0));
+  CMP(R1, Operand2::Imm(NO_HOST_PAGE));
   const FixupBranch not_ram = B(CC_EQ);
   ADD(R1, R1, Op(guest_address));
   load(R1, 0);
@@ -362,7 +362,7 @@ void JitArm11::EmitFloatStore(const Address& address, FPSize size, const FloatVa
   }
 
   const Reg guest_address = EmitPageLookup(address.reg, address.offset);
-  CMP(R1, Operand2::Imm(0));
+  CMP(R1, Operand2::Imm(NO_HOST_PAGE));
   const FixupBranch not_ram = B(CC_EQ);
   ADD(R1, R1, Op(guest_address));
   EmitFloatToRegs(size, value);

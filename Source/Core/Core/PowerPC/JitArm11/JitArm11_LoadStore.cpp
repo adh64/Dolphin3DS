@@ -302,6 +302,10 @@ JitArm11::Address JitArm11::GetTrappingIndexedAddress(u32 ra, u32 rb)
     }
     address.reg = place->reg;
   }
+  else if (m_same_addresses)
+  {
+    address.reg = ReadGuest(guest, R1);
+  }
   else
   {
     address.reg = R1;
@@ -340,7 +344,10 @@ JitArm11::Address JitArm11::GetIndexedAddress(u32 ra, u32 rb, bool update)
   {
     const bool needs_check = !is_aligned && NeedsAlignment(js.op->inst);
     EmitRamCheck(address.reg, m_info->target, needs_check, js.compilerPC);
-    EmitCheckedHostAddress(R1, address.reg, m_info->target);
+    // (R0 is for the value.)
+    const Reg host = m_same_addresses && address.reg != R0 ? address.reg : R1;
+    if (host == R1)
+      EmitCheckedHostAddress(R1, address.reg, m_info->target);
     if (update)
     {
       DestGuest(ra, R0);
@@ -348,7 +355,7 @@ JitArm11::Address JitArm11::GetIndexedAddress(u32 ra, u32 rb, bool update)
       SetFacts(ra, {m_info->target, is_aligned || needs_check});
     }
     address.kind = Address::Kind::Base;
-    address.reg = R1;
+    address.reg = host;
     address.aligned = is_aligned || needs_check;
   }
   else if (update)
@@ -442,7 +449,7 @@ FixupBranch JitArm11::EmitBranchIfNotRam(Reg guest_address)
     CMP(guest_address, Operand2::Imm(m_system.GetMemory().GetRamSizeReal()));
     return B(CC_HS);
   }
-  CMP(R1, Operand2::Imm(0));
+  CMP(R1, Operand2::Imm(NO_HOST_PAGE));
   return B(CC_EQ);
 }
 
@@ -1229,7 +1236,7 @@ bool JitArm11::CompileDcbz(UGeckoInstruction inst)
   {
     BIC(R0, address.reg, Operand2::Imm(31));
     EmitPageLookup(R0, 0);
-    CMP(R1, Operand2::Imm(0));
+    CMP(R1, Operand2::Imm(NO_HOST_PAGE));
     const SlowBranch slow = BranchToSlow(CC_EQ);
     ADD(R1, R1, Op(R0));
     clear_line();

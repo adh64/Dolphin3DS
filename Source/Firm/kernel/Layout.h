@@ -21,6 +21,10 @@
 // The last part of the FCRAM belongs to the kernel, too, for what doesn't fit into the AXI WRAM.
 #define FAR_RAM_START 0x2FFC0000
 #define FAR_RAM_SIZE 0x40000
+// 4 MiB that only the New 3DS has, next to the AXI WRAM. Its own system uses them for the camera
+// that follows the player's eyes.
+#define EXTRA_RAM_START 0x1F000000
+#define EXTRA_RAM_SIZE 0x00400000
 #define VRAM_START 0x18000000
 #define VRAM_SIZE 0x00600000
 
@@ -37,9 +41,15 @@
 #define APP_VRAM_START 0x1F000000
 #define APP_LINEAR_START 0x30000000
 #define APP_LINEAR_END 0x40000000
+// From here on, the app can map its memory a second time.
+#define APP_SECOND_START 0x80000000
+#define APP_SECOND_END 0xC0000000
 // The app's image: this plus its virtual address is its physical address, so that 1 MiB sections
 // can map it.
 #define APP_IMAGE_OFFSET 0x2E000000
+
+// For the kernel, before the app starts.
+#define MEASURED_RAM 0x70000000
 
 #define VECTORS 0xFFFF0000
 

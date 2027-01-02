@@ -25,6 +25,13 @@ A few places in Dolphin do ask, with `Common::CTR::Firm::IsBareMetal()`:
 
 - Which core the sound gets, and which sound output there is.
 - How much memory there is for compiled code. Its file in `Cache/JIT-firm` is a separate one, as it only fits this.
+- Where the compiled code that runs most is. The New 3DS has 4 MB of extra memory next to the CPU's own, which its
+  system uses to find the player's face. Nothing else reads from there, not even the GPU or the screens. The start
+  measures how quick it is, and if it's slower than the main memory, it stays empty. `dolphin.log` has the times:
+  `Time to read from memory`.
+- Where compiled code sees the emulated console's memory: at the same addresses as on the console
+  (`MemoryManager::MapForCode()`). It's the same memory twice, at the same place within 1 MiB, so that the CPU's caches
+  don't mix it up.
 - Where the pictures for the screens are. Here it's video memory: while both displays read from main memory, they got
   parts of each other's picture on a real 3DS.
 - What the log says.

@@ -27,6 +27,7 @@ public:
   static constexpr u32 NUM_CORES = 4;
   static constexpr u32 FCRAM = 0x20000000, FCRAM_SIZE = 0x10000000;
   static constexpr u32 VRAM = 0x18000000, VRAM_SIZE = 0x600000;
+  static constexpr u32 EXTRA_RAM = 0x1F000000, EXTRA_RAM_SIZE = 0x400000;
   static constexpr u32 AXI = 0x1FF80000, AXI_SIZE = 0x80000;
   static constexpr u32 ARM9_RAM = 0x08000000, ARM9_RAM_SIZE = 0x180000;
   static constexpr u64 TICKS_PER_LINE = 24 * 451;
@@ -106,6 +107,8 @@ public:
       return m_memory + OFFSET_AXI + (address - AXI);
     if (address >= VRAM && address - VRAM < VRAM_SIZE)
       return m_memory + OFFSET_VRAM + (address - VRAM);
+    if (address >= EXTRA_RAM && address - EXTRA_RAM < EXTRA_RAM_SIZE)
+      return m_memory + OFFSET_EXTRA + (address - EXTRA_RAM);
     return nullptr;
   }
 
@@ -312,7 +315,8 @@ public:
   }
 
 private:
-  static constexpr u32 OFFSET_AXI = 0, OFFSET_VRAM = 0x100000, OFFSET_FCRAM = 0x1000000;
+  static constexpr u32 OFFSET_AXI = 0, OFFSET_VRAM = 0x100000;
+  static constexpr u32 OFFSET_EXTRA = 0x800000, OFFSET_FCRAM = 0x1000000;
   static constexpr u32 IRQ_TIMER = 29;
 
   int m_memory_file;

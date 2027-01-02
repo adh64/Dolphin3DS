@@ -17,10 +17,21 @@ bool IsBareMetal();
 
 // The registers of both display controllers, for the log.
 std::string DescribeDisplays();
+// How long the 3DS's two kinds of memory take, for the log.
+std::string DescribeMemory();
 
 // Gets memory for code at this address, for example right behind the program. Both numbers have to
-// be multiples of 4096.
+// be multiples of 4096. If it's large and ends at a multiple of 1 MiB, its last EXTRA_MEMORY_SIZE
+// bytes are in memory of the New 3DS that nothing else uses.
+constexpr size_t EXTRA_MEMORY_SIZE = 0x400000;
 bool AllocateCode(u8* address, size_t size);
+
+// Makes a piece of linear memory readable and writable at a second address, too. Returns it, or
+// null if that isn't possible, as on the 3DS's own system. All numbers have to be multiples of
+// 4096, and those of 1 MiB are the quickest to access.
+u8* MapTwice(const u8* memory, size_t size, u32 address);
+// Takes such a second address back. Null is fine.
+void UnmapSecond(u8* address, size_t size);
 
 // The sound hardware plays two buffers again and again, one for each side, with 16-bit samples.
 // They have to be in linear memory. The size is in bytes, for one of them.

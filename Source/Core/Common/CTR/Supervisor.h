@@ -24,9 +24,6 @@ u32 CallSupervisor(u32 (*function)(Argument*), Argument* argument)
 }
 
 // Where physical memory and hardware registers are in supervisor mode. Luma3DS maps all of them.
-template <typename T>
-T* SupervisorPointer(u32 physical_address)
-{
-  return reinterpret_cast<T*>(physical_address | 1u << 31);
-}
+// Not to be called in that mode.
+void* GetSupervisorPointer(u32 physical_address);
 }  // namespace Common::CTR

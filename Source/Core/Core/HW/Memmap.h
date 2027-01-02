@@ -93,6 +93,10 @@ public:
   u8*& GetRAM() { return m_ram; }
   u8*& GetEXRAM() { return m_exram; }
   u8* GetL1Cache() { return m_l1_cache; }
+  // Where compiled code sees the same memory. If the system allows that, it's at the addresses that
+  // it has on the console.
+  u8* GetRAMForCode() const { return m_ram_for_code ? m_ram_for_code : m_ram; }
+  u8* GetEXRAMForCode() const { return m_exram_for_code ? m_exram_for_code : m_exram; }
   u8*& GetFakeVMEM() { return m_fake_vmem; }
 
   MMIO::Mapping* GetMMIOMapping() const { return m_mmio_mapping.get(); }
@@ -166,6 +170,8 @@ public:
   }
 
 private:
+  void MapForCode();
+
   enum class HostPageType
   {
     // 4K or smaller
@@ -194,6 +200,8 @@ private:
   u8* m_ram = nullptr;
   u8* m_exram = nullptr;
   u8* m_l1_cache = nullptr;
+  u8* m_ram_for_code = nullptr;
+  u8* m_exram_for_code = nullptr;
   u8* m_fake_vmem = nullptr;
 
   // m_ram_size is the amount allocated by the emulator, whereas m_ram_size_real
