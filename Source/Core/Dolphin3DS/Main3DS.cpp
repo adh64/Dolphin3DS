@@ -223,7 +223,7 @@ public:
         "seconds, in %:{}\n  Video {:.1f}%: "
         "commands {:.1f}% state {:.1f}% vertices {:.1f}% textures {:.1f}% copies {:.1f}% 3DS GPU "
         "{:.1f}%\n  Each frame: {:.0f} draws ({:.0f} kept) in {:.0f} batches and {:.1f} parts, "
-        "{:.1f}k triangles, {:.1f} textures ({:.0f} tiles)\n"
+        "{:.1f}k triangles, {:.1f} textures ({:.0f} tiles, {:.0f} by the other core)\n"
         "  {:.0f}k commands/s, FIFO {} KiB, {:.0f} KiB/s in {:.0f} pieces/s\n"
         "  The CPU waited {:.1f}% of the time:{}\n  Sound:{}\n  Disc:{}\n  Video core events {}",
         interval.Speed(), interval.Seconds(), interval.PerSecond(&Counters::frames_drawn),
@@ -235,7 +235,8 @@ public:
         interval.PerFrame(&Counters::draws), interval.PerFrame(&Counters::kept_draws),
         interval.PerFrame(&Counters::batches), interval.PerFrame(&Counters::gpu_parts),
         interval.PerFrame(&Counters::vertices) / 3000.0, interval.PerFrame(&Counters::textures),
-        interval.PerFrame(&Counters::tiles), interval.PerSecond(&Counters::commands) / 1000.0,
+        interval.PerFrame(&Counters::tiles), interval.PerFrame(&Counters::assistant_tiles),
+        interval.PerSecond(&Counters::commands) / 1000.0,
         (fifo.CPEnd.load(std::memory_order_relaxed) -
          fifo.CPBase.load(std::memory_order_relaxed)) >>
             10,
@@ -280,6 +281,7 @@ private:
     u32 vertices;
     u32 textures;
     u32 tiles;
+    u32 assistant_tiles;
     u32 fifo_bytes;
     u32 fifo_pieces;
     u32 commands;
@@ -330,6 +332,7 @@ private:
             .vertices = get(FrameSkip::s_vertices),
             .textures = get(FrameSkip::s_textures_converted),
             .tiles = get(FrameSkip::s_tiles_converted),
+            .assistant_tiles = get(FrameSkip::s_assistant_tiles),
             .fifo_bytes = get(FrameSkip::s_fifo_bytes),
             .fifo_pieces = get(FrameSkip::s_fifo_pieces),
             .commands = get(FrameSkip::s_commands),

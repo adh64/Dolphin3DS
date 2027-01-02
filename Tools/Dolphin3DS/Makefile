@@ -147,7 +147,7 @@ $(OUT)/citro3d-objects/%.o: $(CITRO3D)/include/citro3d.h $(LIBCTRU)/libctru/incl
 	@mkdir -p $(@D)
 	$(CC) $(LIBRARY_FLAGS) -I$(CITRO3D)/include -I$(LIBCTRU)/libctru/include -c $(CITRO3D)/source/$*.c -o $@
 
-$(eval $(call program,gpu,$(VERTEX_LOADER) $(CODE_EMITTER) Core/HW/MemoryChanges \
+$(eval $(call program,gpu,$(VERTEX_LOADER) $(CODE_EMITTER) Common/CTR/Assistant Core/HW/MemoryChanges \
   $(addprefix VideoBackends/Software/, CTRGPU CTRGPUDraw CTRGPUKept CTRGPUReport CTRGPUState CTRGPUTev \
     CTRGPUTextures CTRGPUWatchdog CTRVertex CTRVertexCopy Clipper SWBoundingBox SWEfbInterface SetupUnit \
     Tev TextureSampler TransformUnit) \

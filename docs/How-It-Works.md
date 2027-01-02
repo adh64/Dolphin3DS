@@ -31,7 +31,7 @@ With `Details in games` in the settings, there are numbers instead, for a closer
 | `Video` | How much of its time the video core works, how many of the game's frames were `drawn` (the others were skipped), how long the emulated CPU `waits` for video, and how long the `JIT` takes to compile code |
 | `Game` | What the emulated CPU's core does: the game's own code, the console's timed `events`, mixing the game's `sound`, and instructions that the JIT leaves to the `interpreter` |
 | `Commands`, `Textures` | What the video core does: read the game's graphics commands, set up the 3DS GPU for a draw (`state`), convert `vertices` and textures, copy and show pictures (`copies`), and wait for the `3DS GPU` |
-| `draws in` | The game's draws in each drawn frame, in how many the 3DS GPU got them after merging, the triangles, and the textures that had to be converted |
+| `draws in` | The game's draws in each drawn frame, in how many the 3DS GPU got them after merging, the triangles, and the textures that had to be converted, with how many of their tiles core 3 has done |
 | `commands/s` | The game's graphics commands, and how often the CPU waited for video |
 | `Of 1000 cycles` | On the emulated CPU's core: the instructions `done`, and the cycles that it waited for `code` and for `data` from memory |
 | `frames` | How many were shown, the free memory, and the `heap`, the memory that Dolphin itself uses |
@@ -615,6 +615,10 @@ How it draws:
   and stored as LA8, RGB565, RGBA5551, RGBA4, RGB8 or RGBA8 depending on the format and alpha. That
   happens a few rows at a time, so it doesn't need memory for the whole texture. A 9.5 MB cache keeps
   them; each one is hashed at most once per frame.
+* **Two cores for a texture:** in the `.firm`, core 3 helps the video thread with every texture that has
+  at least 48 tiles of 8x8 to convert (`Common/CTR/Assistant.cpp`). Both take one row of tiles after the
+  other, so if core 3 is busy, there's just less left for it. `dolphin.log` says how many tiles it has
+  done ("by the other core").
 * **Textures that change:** games change small parts of large textures. New Super Mario Bros. Wii has all
   tiles of a level in one with 1024x1024 pixels, and copies the moving ones (coins, question blocks) into it
   in each frame. The renderer knows which part has changed, and only converts that again.

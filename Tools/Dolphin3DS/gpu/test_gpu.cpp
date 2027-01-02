@@ -40,6 +40,9 @@
 #include <string>
 #include <thread>
 
+#include "Common/CTR/Assistant.h"
+#include "Common/CTR/Cores.h"
+#include "Common/CTR/Firm.h"
 #include "Common/FileUtil.h"
 #include "Common/Timer.h"
 #include "Core/Config/GraphicsSettings.h"
@@ -1428,6 +1431,50 @@ static std::array<int, 4> ReadTexel(const C3D_Tex& t, u32 x, u32 row)
   }
 }
 
+// ---- The second core ----
+
+// ASSISTANT=1: as in the bare metal version, where another core helps the video thread.
+static bool HasAssistant()
+{
+  static const char* const option = getenv("ASSISTANT");
+  return option && *option == '1';
+}
+
+bool Common::CTR::Firm::IsBareMetal()
+{
+  return HasAssistant();
+}
+
+int Common::CTR::GetHelperCore()
+{
+  return 3;
+}
+
+Thread threadCreate(ThreadFunc function, void* arg, size_t, int, int, bool)
+{
+  return reinterpret_cast<Thread>(new std::thread(function, arg));
+}
+
+Result threadJoin(Thread thread, u64)
+{
+  reinterpret_cast<std::thread*>(thread)->join();
+  return 0;
+}
+
+void threadFree(Thread thread)
+{
+  delete reinterpret_cast<std::thread*>(thread);
+}
+
+// Whether it has done something, but not everything.
+static bool CheckAssistant()
+{
+  Common::CTR::Assistant::Stop();
+  const u32 all = FrameSkip::s_tiles_converted, assistant = FrameSkip::s_assistant_tiles;
+  printf("  the second core has converted %u of %u tiles\n", assistant, all);
+  return HasAssistant() ? assistant != 0 && assistant < all : assistant == 0;
+}
+
 static int TestTextures(u32 cases, u32 seed)
 {
   if (!Start(true))
@@ -1520,7 +1567,7 @@ static int TestTextures(u32 cases, u32 seed)
       printf(" format %d: %d", i, worst[i]);
   }
   printf("\n");
-  return failed != 0;
+  return failed != 0 || !CheckAssistant();
 }
 
 // The other two use what pixels.inc has.

@@ -114,6 +114,8 @@ inline std::atomic<std::uint32_t> s_frames_drawn{0};
 inline std::atomic<std::uint32_t> s_frames_skipped{0};
 inline std::atomic<std::uint32_t> s_textures_converted{0};
 inline std::atomic<std::uint32_t> s_tiles_converted{0};
+// How many of these tiles another core has done for the video thread.
+inline std::atomic<std::uint32_t> s_assistant_tiles{0};
 inline std::atomic<std::uint32_t> s_draws{0};
 inline std::atomic<std::uint32_t> s_kept_draws{0};
 inline std::atomic<std::uint32_t> s_batches{0};

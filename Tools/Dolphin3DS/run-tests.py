@@ -114,6 +114,12 @@ def has_used_home(card):
     return log is not None and b"Boost" in log.read_bytes()
 
 
+def has_used_fourth_core(card):
+    # It converts parts of the game's textures.
+    log = next(card.rglob("DOLPHIN.LOG"), None)
+    return log is not None and re.search(rb"tiles, [1-9]\d* by the other core", log.read_bytes())
+
+
 def has_crashed(output):
     return re.search(r"3ds/dolphin/crash\.txt", output, re.IGNORECASE) is not None
 
@@ -231,6 +237,9 @@ def tests(programs, guests, elf, scale, seed):
         program("gpu", "textures", count(5000), seeds[0]),
         program("gpu", "changes", count(150), seeds[0]),
         program("gpu", "atlas", count(150), seeds[0]),
+        # Two cores share the larger ones.
+        program("gpu", "textures", count(5000), seeds[0], settings={"ASSISTANT": "1"}),
+        program("gpu", "changes", count(150), seeds[0], settings={"ASSISTANT": "1"}),
     ]
     yield "gpu-depth", [program("gpu", "depth", count(5000), seeds[0])]
     yield "copies", [
@@ -304,7 +313,8 @@ def tests(programs, guests, elf, scale, seed):
         # HOME switches Boost on, and then stops the game.
         program(
             "boot", firm, firm_build, out / "home", "12", "2.5:A,4:HOME,5.5:HOME:1.2,11:START",
-            screen, check=lambda output: has_left(output) and has_used_home(out / "home"),
+            screen, check=lambda output: has_left(output)
+            and has_used_home(out / "home") and has_used_fourth_core(out / "home"),
         ),
         program(
             "boot", firm, firm_build, out / "crash", "4.5", "2.5:A", screen,

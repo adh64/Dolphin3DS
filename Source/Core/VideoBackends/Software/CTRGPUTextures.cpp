@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <limits>
@@ -15,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "Common/CTR/Assistant.h"
 #include "Common/Swap.h"
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
@@ -58,7 +60,8 @@ struct CachedTexture
 u32 s_generation = 1;
 std::unordered_map<u64, CachedTexture> s_textures;
 size_t s_texture_bytes = 0;
-std::vector<u8> s_decoded;
+// For textures on their way to the GPU's formats, one for each core that converts them.
+std::array<std::vector<u8>, Common::CTR::Assistant::NUM_WORKERS> s_decoded;
 bool s_has_run_out = false;  // there was no room for a texture
 
 // The places in RAM that copies of the EFB were written to: `rows` pieces of `row_size` bytes,
@@ -468,6 +471,21 @@ public:
   bool Convert(const TileMask& tiles, const C3D_Tex& tex) const;
 
 private:
+  // What has become of some tiles.
+  struct Result
+  {
+    // In the GPU's memory
+    u32 written_begin = std::numeric_limits<u32>::max();
+    u32 written_end = 0;
+    u32 num_converted = 0;
+    u32 lost_alpha = 0;
+
+    void Add(const Result& other);
+  };
+  // The tiles of one row of them: those with a bit in `tiles`.
+  void ConvertRow(u32 tile_row, u64 tiles, const C3D_Tex& tex, std::vector<u8>* decoded,
+                  Result* result) const;
+
   // The game's textures have up to 1024x1024 texels in blocks of at least 4x4.
   static constexpr u32 MAX_BLOCKS = 1024 / 4;
 
@@ -576,62 +594,106 @@ TileMask TextureConverter::GetTiles(std::span<const u16> chunks) const
   return tiles;
 }
 
-bool TextureConverter::Convert(const TileMask& tiles, const C3D_Tex& tex) const
+void TextureConverter::Result::Add(const Result& other)
+{
+  written_begin = std::min(written_begin, other.written_begin);
+  written_end = std::max(written_end, other.written_end);
+  num_converted += other.num_converted;
+  lost_alpha |= other.lost_alpha;
+}
+
+void TextureConverter::ConvertRow(u32 tile_row, u64 tiles, const C3D_Tex& tex,
+                                  std::vector<u8>* decoded, Result* result) const
 {
   u8* const data = static_cast<u8*>(tex.data);
   const u32 tile_size = 64 * GetBytesPerTexel(tex.fmt);
   const u32 tiles_per_row = m_gpu_width / 8;
   const u32 num_tile_rows = m_gpu_height / 8;
-  u32 written_begin = std::numeric_limits<u32>::max(), written_end = 0;
-  u32 num_converted = 0;
-  u32 lost_alpha = 0;
-  for (u32 tile_row = 0; tile_row < num_tile_rows && lost_alpha == 0; ++tile_row)
+  const u16* const rows = &m_rows[tile_row * 8];
+  const u32 first_block_row = rows[0] / m_block_height;
+  const u32 num_block_rows = rows[7] / m_block_height + 1 - first_block_row;
+  while (tiles != 0 && result->lost_alpha == 0)
   {
-    const u16* const rows = &m_rows[tile_row * 8];
-    const u32 first_block_row = rows[0] / m_block_height;
-    const u32 num_block_rows = rows[7] / m_block_height + 1 - first_block_row;
-    for (u64 rest = tiles[tile_row]; rest != 0 && lost_alpha == 0;)
+    const u32 first_tile = std::countr_zero(tiles);
+    const u32 num_tiles = std::countr_one(tiles >> first_tile);
+    tiles &= ~MakeMask(first_tile, first_tile + num_tiles);
+
+    // Only a few rows at a time, so that they fit into the caches.
+    const u16* const columns = &m_columns[first_tile * 8];
+    const u32 first_block = columns[0] / m_block_width;
+    const u32 num_blocks = columns[num_tiles * 8 - 1] / m_block_width + 1 - first_block;
+    const u32 decoded_width = num_blocks * m_block_width;
+    const u32 row_size = decoded_width * 4;
+    const u32 block_row_size = m_block_height * row_size;
+    if (decoded->size() < num_block_rows * block_row_size)
+      decoded->resize(num_block_rows * block_row_size);
+    for (u32 i = 0; i < num_block_rows; ++i)
     {
-      const u32 first_tile = std::countr_zero(rest);
-      const u32 num_tiles = std::countr_one(rest >> first_tile);
-      rest &= ~MakeMask(first_tile, first_tile + num_tiles);
-
-      // Only a few rows at a time, so that they fit into the caches.
-      const u16* const columns = &m_columns[first_tile * 8];
-      const u32 first_block = columns[0] / m_block_width;
-      const u32 num_blocks = columns[num_tiles * 8 - 1] / m_block_width + 1 - first_block;
-      const u32 decoded_width = num_blocks * m_block_width;
-      const u32 row_size = decoded_width * 4;
-      const u32 block_row_size = m_block_height * row_size;
-      if (s_decoded.size() < num_block_rows * block_row_size)
-        s_decoded.resize(num_block_rows * block_row_size);
-      for (u32 i = 0; i < num_block_rows; ++i)
-      {
-        const u32 block = (first_block_row + i) * m_blocks_per_row + first_block;
-        TexDecoder_Decode(s_decoded.data() + i * block_row_size, m_data + block * m_block_size,
-                          int(decoded_width), int(m_block_height), m_format, m_palette,
-                          m_palette_format);
-      }
-
-      TileRun run{
-          .first_column = first_block * m_block_width, .columns = columns, .num_tiles = num_tiles};
-      // The game's first row is the last one in the GPU's memory.
-      for (u32 y = 0; y < 8; ++y)
-      {
-        const u32 row = rows[7 - y] - first_block_row * m_block_height;
-        run.rows[y] = s_decoded.data() + row * row_size;
-      }
-      const u32 offset = ((num_tile_rows - 1 - tile_row) * tiles_per_row + first_tile) * tile_size;
-      lost_alpha = ConvertTiles(tex.fmt, run, data + offset);
-      written_begin = std::min(written_begin, offset);
-      written_end = std::max(written_end, offset + num_tiles * tile_size);
-      num_converted += num_tiles;
+      const u32 block = (first_block_row + i) * m_blocks_per_row + first_block;
+      TexDecoder_Decode(decoded->data() + i * block_row_size, m_data + block * m_block_size,
+                        int(decoded_width), int(m_block_height), m_format, m_palette,
+                        m_palette_format);
     }
+
+    TileRun run{
+        .first_column = first_block * m_block_width, .columns = columns, .num_tiles = num_tiles};
+    // The game's first row is the last one in the GPU's memory.
+    for (u32 y = 0; y < 8; ++y)
+    {
+      const u32 row = rows[7 - y] - first_block_row * m_block_height;
+      run.rows[y] = decoded->data() + row * row_size;
+    }
+    const u32 offset = ((num_tile_rows - 1 - tile_row) * tiles_per_row + first_tile) * tile_size;
+    const u32 lost_alpha = ConvertTiles(tex.fmt, run, data + offset);
+    result->Add({.written_begin = offset,
+                 .written_end = offset + num_tiles * tile_size,
+                 .num_converted = num_tiles,
+                 .lost_alpha = lost_alpha});
   }
-  if (num_converted != 0)
-    FlushMemory(data + written_begin, written_end - written_begin);
-  FrameSkip::Count(FrameSkip::s_tiles_converted, num_converted);
-  return lost_alpha == 0;
+}
+
+bool TextureConverter::Convert(const TileMask& tiles, const C3D_Tex& tex) const
+{
+  // Waking up the other core takes as long as a few tiles.
+  constexpr u32 MIN_TILES_FOR_TWO = 48;
+
+  const u32 num_tile_rows = m_gpu_height / 8;
+  u32 num_tiles = 0;
+  for (u32 tile_row = 0; tile_row < num_tile_rows; ++tile_row)
+    num_tiles += std::popcount(tiles[tile_row]);
+
+  Result result;
+  if (num_tiles < MIN_TILES_FOR_TWO)
+  {
+    for (u32 tile_row = 0; tile_row < num_tile_rows && result.lost_alpha == 0; ++tile_row)
+      ConvertRow(tile_row, tiles[tile_row], tex, &s_decoded[0], &result);
+  }
+  else
+  {
+    std::array<Result, Common::CTR::Assistant::NUM_WORKERS> results;
+    std::atomic<bool> lost_alpha = false;
+    auto convert_row = [&](u32 tile_row, Common::CTR::Assistant::Worker worker) {
+      if (lost_alpha.load(std::memory_order_relaxed))
+        return;
+      Result& own = results[u32(worker)];
+      ConvertRow(tile_row, tiles[tile_row], tex, &s_decoded[u32(worker)], &own);
+      if (own.lost_alpha != 0)
+        lost_alpha.store(true, std::memory_order_relaxed);
+    };
+    Common::CTR::Assistant::Run(num_tile_rows, convert_row);
+    for (const Result& own : results)
+      result.Add(own);
+    FrameSkip::Count(FrameSkip::s_assistant_tiles,
+                     results[u32(Common::CTR::Assistant::Worker::Assistant)].num_converted);
+  }
+
+  if (result.num_converted != 0)
+  {
+    FlushMemory(static_cast<const u8*>(tex.data) + result.written_begin,
+                result.written_end - result.written_begin);
+  }
+  FrameSkip::Count(FrameSkip::s_tiles_converted, result.num_converted);
+  return result.lost_alpha == 0;
 }
 }  // namespace
 
@@ -791,15 +853,16 @@ std::optional<u32> GetOnlyTexel(u32 texmap)
   Core::System::GetInstance().GetFifo().OnRamRead(span.data(), size,
                                                   Fifo::LateReadCheck::Kind::Texture);
 
-  s_decoded.resize(std::max(s_decoded.size(), size_t(expanded_width) * expanded_height * 4));
-  TexDecoder_Decode(s_decoded.data(), span.data(), int(expanded_width), int(expanded_height),
-                    format, nullptr, TLUTFormat::IA8);
-  const u32 first = Load32(s_decoded.data());
+  std::vector<u8>& decoded = s_decoded[0];
+  decoded.resize(std::max(decoded.size(), size_t(expanded_width) * expanded_height * 4));
+  TexDecoder_Decode(decoded.data(), span.data(), int(expanded_width), int(expanded_height), format,
+                    nullptr, TLUTFormat::IA8);
+  const u32 first = Load32(decoded.data());
   for (u32 y = 0; y < height; ++y)
   {
     for (u32 x = 0; x < width; ++x)
     {
-      if (Load32(s_decoded.data() + (y * expanded_width + x) * 4) != first)
+      if (Load32(decoded.data() + (y * expanded_width + x) * 4) != first)
         return std::nullopt;
     }
   }
@@ -848,7 +911,6 @@ void ReleaseTextures()
   s_written_areas.fill({});
   s_num_writes = 0;
   s_forgotten_write = 0;
-  s_decoded.clear();
-  s_decoded.shrink_to_fit();
+  s_decoded = {};
 }
 }  // namespace SW::CTRGPU

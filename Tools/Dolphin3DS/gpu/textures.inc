@@ -189,7 +189,7 @@ static int TestChangedTextures(u32 cases, u32 seed)
   }
   printf("changes: %u cases, %llu checks, %u failed, %u errors. Converted %.1f%% of all tiles\n",
          cases, checks, failed, pica::g_errors, 100.0 * tiles / tiles_of_all);
-  return failed != 0 || pica::g_errors != 0;
+  return failed != 0 || pica::g_errors != 0 || !CheckAssistant();
 }
 
 // A game that copies small pictures into a larger texture, some of them next to each other, in each

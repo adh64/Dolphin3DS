@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // A small program for a whole GameCube: it sets up the GPU and the video output itself, shows a
-// triangle that turns, and plays a tone. The test that starts the bare metal version (elf/boot.cpp)
-// uses it, as that goes through all of Dolphin.
+// triangle that turns and a texture that changes, and plays a tone. The test that starts the bare
+// metal version (elf/boot.cpp) uses it, as that goes through all of Dolphin.
 #define NO_STATE_POINTER
 
 typedef unsigned char u8;
@@ -26,6 +26,9 @@ enum
   PICTURE_SIZE = 640 * 480 * 2,
   SOUND = 0x00A00000,
   SOUND_SIZE = 0x1000,
+  TEXTURE = 0x00A10000,
+  TEXTURE_WIDTH = 128,
+  TEXTURE_SIZE = TEXTURE_WIDTH * TEXTURE_WIDTH * 2,
   UNCACHED = 0xC0000000
 };
 
@@ -101,6 +104,52 @@ static void SetUpGPU(void)
   SendBP(0x51FFFFFF);
 }
 
+static void SetUpTexture(void)
+{
+  SendXF(0x1040, 5 << 7);  // coordinates from the vertices, with matrix 60
+  SendCP(0x30, 60 << 6);
+  SendXF(0x1018, 60 << 6);
+  SendBP(0x30000000 | (TEXTURE_WIDTH - 1));
+  SendBP(0x31000000 | (TEXTURE_WIDTH - 1));
+  SendBP(0x80000000);
+  SendBP(0x84000000);
+  SendBP(0x88000000 | 4 << 20 | (TEXTURE_WIDTH - 1) << 10 | (TEXTURE_WIDTH - 1));
+  SendBP(0x8C000000 | 3 << 18 | 3 << 15);
+  SendBP(0x90000000 | 3 << 18 | 3 << 15 | 0x4000);
+  SendBP(0x94000000 | TEXTURE >> 5);
+}
+
+// The pixels' colors come from the vertices, or from the texture.
+static void UseTexture(u32 on)
+{
+  UseFormat(on ? TEXTURED : COLORED);
+  SendXF(0x1008, on ? 1 << 4 : 1);
+  SendXF(0x103F, on);
+  SendBP(0x00000010 | on);
+  SendBP(0x28000000 | on << 6);
+  SendBP(on ? 0xC008FFF8 : 0xC008FFFA);
+}
+
+// It's different all over in each picture.
+static void DrawTexture(u32 frame)
+{
+  volatile u32* const texels = (volatile u32*)(UNCACHED | TEXTURE);
+  for (u32 i = 0; i < TEXTURE_SIZE / 4; i += 32)
+    texels[i] = (frame + i) * 0x01234567;
+  SendBP(0x66001000);  // The GPU forgets its textures.
+  SendBP(0x66001100);
+  UseTexture(1);
+  Begin(QUADS, TEXTURED, 4);
+  for (int i = 0; i < 4; ++i)
+  {
+    const s32 right = i == 1 || i == 2, bottom = i >= 2;
+    SendShorts(right * 100, bottom * 100, 0);
+    PIPE.s16 = right * 256;  // in 256ths
+    PIPE.s16 = bottom * 256;
+  }
+  UseTexture(0);
+}
+
 // Waits until the GPU has done all that.
 static void Finish(void)
 {
@@ -135,7 +184,9 @@ int main(void)
   Matrix m;
   SetIdentity(&m);
   LoadMatrix(&m, 0);
-  UseFormat(COLORED);
+  LoadMatrix(&m, 60);
+  SetUpTexture();
+  UseTexture(0);
   StartSound();
   REG16(0x2048) = 40 << 8 | 80;
   REG16(0x2002) |= 1;
@@ -156,6 +207,7 @@ int main(void)
     const float old_x = x;
     x = x * 0.9986295f - y * 0.0523360f;
     y = old_x * 0.0523360f + y * 0.9986295f;
+    DrawTexture(frame);
     ShowPicture(picture, 1);
     PROGRESS = frame << 4 | 1;
     Finish();

@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "Common/CTR/Assistant.h"
+#include "Common/CTR/Firm.h"
 #include "Common/Logging/Log.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "VideoBackends/Software/CTRGPUInternal.h"
@@ -395,6 +397,11 @@ bool Init()
   ForgetDrawState();
   C3D_TexEnvBufColor(0);
   C3D_DepthMap(true, -1.0f, 0.0f);
+
+  // Under the 3DS's own system, the other cores have enough to do. It also doesn't say whether
+  // flushing memory includes what another core has written.
+  if (Common::CTR::Firm::IsBareMetal())
+    Common::CTR::Assistant::Start();
   return true;
 }
 
@@ -819,6 +826,7 @@ u32 GetFrameCount()
 
 void Shutdown()
 {
+  Common::CTR::Assistant::Stop();
   DirectDraw::s_draw = nullptr;
   if (s_ok)
     ReleaseAll();
