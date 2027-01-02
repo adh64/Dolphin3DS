@@ -1214,6 +1214,7 @@ private:
   std::optional<u32> GetLoopChecksum(u32 address, u32 num_instructions) const;
   bool LoadsConstant(u32 address, double value) const;
   std::optional<u32> FindKnownLoop(u32 address, UGeckoInstruction first) const;
+  void LookForKnownLoops();
   void CompileKnownLoop();
   static const LoopJobs::Job* PrepareKnownLoop(JitArm11* jit, u32 index);
 

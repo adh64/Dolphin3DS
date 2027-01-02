@@ -800,10 +800,43 @@ static int GameMain(int argc, char** argv)
   }
 }
 
-// How long it takes to compile a game's functions, and then its busy blocks once more. The checksum
-// tells whether the code is still the same after a change, and CODE=file writes all of it to a
-// file. (Without the addresses of the routines that all blocks call, and with addresses in a block
-// counted from its start: these aren't the same in every build of this program.)
+// What the JIT knows about a block besides its code: which memory it depends on, where it leads,
+// the calls in it, and the formats of the FPRs.
+static u32 GetFactsChecksum(const JitBlock& block)
+{
+  u32 checksum = 0;
+  const auto add = [&checksum](u32 word) { checksum = std::rotl(checksum, 5) * 33 ^ word; };
+  for (const auto& [begin, end] : block.physical_addresses)
+  {
+    add(begin);
+    add(end);
+  }
+  for (const JitBlock::LinkData& link : block.linkData)
+  {
+    add(u32(link.exitPtrs - block.near_begin));
+    add(link.exitAddress);
+    add(link.call * 2 + link.return_point);
+    add(link.known_fprs);
+    add(link.double_fprs);
+  }
+  std::ranges::for_each(block.calls, add);
+  for (const u32 word : {block.originalSize, block.checked_fprs, block.double_fprs,
+                         block.single_operands, block.double_operands, block.exact_operands,
+                         u32{block.loops}, u32{block.is_hot}, u32{block.can_be_kept},
+                         u32{block.unchecked_guests}, u32{block.assumptions},
+                         block.undefined_after_returns, u32(block.code_checksum)})
+  {
+    add(word);
+  }
+  return checksum;
+}
+
+// How long it takes to compile a game's functions, and then its busy blocks once more. The
+// checksums (of the code and of the rest of the blocks) tell whether it's all still the same after
+// a change, and CODE=file writes the code to a file. (Without the addresses of the routines that
+// all blocks call, and with addresses in a block counted from its start: these aren't the same in
+// every build of this program.) With HISTORY=percent, there are made-up memories of that many
+// branches, as from the first runs.
 static int CompileMain(int argc, char** argv)
 {
   using namespace GameCode;
@@ -816,6 +849,11 @@ static int CompileMain(int argc, char** argv)
   fclose(f);
 
   HarnessAccess::Prepare(*g_jit);
+  if (const char* const percent = getenv("HISTORY"))
+  {
+    HarnessAccess::GuessWays(*g_jit, 1, atoi(percent), *program.known.begin(),
+                             *program.known.rbegin() + 4, ReadGuest32);
+  }
   auto& cache = HarnessAccess::Blocks(*g_jit);
   std::vector<u32> normal = program.entries;
   std::set<u32> seen(normal.begin(), normal.end());
@@ -849,11 +887,12 @@ static int CompileMain(int argc, char** argv)
     }
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &after);
     const double us = (after.tv_sec - before.tv_sec) * 1e6 + (after.tv_nsec - before.tv_nsec) / 1e3;
-    u32 blocks = 0, instructions = 0, bytes = 0, checksum = 0;
+    u32 blocks = 0, instructions = 0, bytes = 0, checksum = 0, facts = 0;
     cache.RunOnBlocks(Core::CPUThreadGuard{*g_system}, [&](const JitBlock& block) {
       ++blocks;
       instructions += block.originalSize;
       bytes += block.near_end - block.near_begin;
+      facts = std::rotl(facts, 5) * 33 ^ GetFactsChecksum(block);
       for (const u8* code = block.normalEntry; code != block.near_end; code += sizeof(u32))
       {
         u32 word = *reinterpret_cast<const u32*>(code);
@@ -867,8 +906,9 @@ static int CompileMain(int argc, char** argv)
                   u32(code - block.normalEntry), word);
       }
     });
-    printf("%u %s blocks, %u instructions, %u bytes (%08x): %.1f us per block\n", blocks, name,
-           instructions, bytes, checksum, us / rounds / std::max<size_t>(addresses->size(), 1));
+    printf("%u %s blocks, %u instructions, %u bytes (%08x, %08x): %.1f us per block\n", blocks,
+           name, instructions, bytes, checksum, facts,
+           us / rounds / std::max<size_t>(addresses->size(), 1));
   }
   if (code_file)
     fclose(code_file);

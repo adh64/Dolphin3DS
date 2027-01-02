@@ -636,8 +636,10 @@ void LogMemoryUse()
                  heap.uordblks >> 10, heap.ordblks, heap.keepcost >> 10,
                  Common::CTR::GetLargeBlockTotal() >> 10, linearSpaceFree() >> 10);
   if (Common::CTR::Firm::IsBareMetal())
+  {
     NOTICE_LOG_FMT(COMMON, "Screens: {}", Common::CTR::Firm::DescribeDisplays());
-  NOTICE_LOG_FMT(COMMON, "Time to read from memory: {}", Common::CTR::Firm::DescribeMemory());
+    NOTICE_LOG_FMT(COMMON, "Time to read from memory: {}", Common::CTR::Firm::DescribeMemory());
+  }
 }
 
 // The same, and which allocations fill the heap, each time that has grown by a good bit.

@@ -342,10 +342,7 @@ bool JitArm11::Init()
   analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
   analyzer.SetJoinThreshold(24);
   analyzer.SetLoops(!m_is_compatible);
-  analyzer.SetOwnLoops(m_is_compatible ? PPCAnalyst::PPCAnalyzer::IsOwnLoop{} :
-                                         [this](u32 address, UGeckoInstruction first) {
-                                           return FindKnownLoop(address, first).has_value();
-                                         });
+  LookForKnownLoops();
   analyzer.SetRegisterUse(false);
 
   if (!m_block_cache.Init())

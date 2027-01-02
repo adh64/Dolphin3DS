@@ -55,6 +55,8 @@ constexpr size_t MAX_JOINS = 64;
 constexpr u32 MAX_SKIPPED_INSTRUCTIONS = 5;
 // The most instructions that hardly ever run in a short skip on the usual path.
 constexpr u32 MAX_RARE_INSTRUCTIONS = 2;
+// The most instructions in a block that follows the usual path. (The last short skip stays whole.)
+constexpr size_t MAX_PATH_INSTRUCTIONS = 128 + 2 * MAX_SKIPPED_INSTRUCTIONS + 1;
 
 constexpr u32 INVALID_BRANCH_TARGET = 0xFFFFFFFF;
 
@@ -1387,9 +1389,10 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
 
   for (std::size_t i = 0; i < block_size; ++i)
   {
+    const auto result = m_reader.Read(address);
     if (m_join_threshold != 0 && i >= std::max<size_t>(skip_end, 1))
     {
-      if (StartsOwnLoop(address))
+      if (StartsOwnLoop(address, result))
         break;
       if (std::ranges::contains(loop.addresses, address))
       {
@@ -1403,7 +1406,6 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
       }
     }
 
-    const auto result = m_reader.Read(address);
     if (!result.valid)
     {
       if (i == 0)
@@ -1627,7 +1629,7 @@ std::optional<u32> ReturnTracker::Return()
   return m_addresses[--m_count];
 }
 
-void ReturnTracker::Update(UGeckoInstruction inst, u32 written_gprs)
+void ReturnTracker::UpdateSpecial(UGeckoInstruction inst, u32 written_gprs)
 {
   const bool sets_lr =
       inst.OPCD == 16 || inst.OPCD == 18 ? inst.LK != 0 : inst.OPCD == 19 && inst.LK_3 != 0;
@@ -1657,7 +1659,7 @@ bool InterruptSwitchFinder::IsSwitch(UGeckoInstruction inst) const
   return inst.OPCD == 31 && inst.SUBOP10 == 146 && ((m_copies >> inst.RS) & 1) != 0;  // mtmsr
 }
 
-void InterruptSwitchFinder::Update(UGeckoInstruction inst, u32 written_gprs)
+void InterruptSwitchFinder::UpdateCopies(UGeckoInstruction inst, u32 written_gprs)
 {
   UReg_MSR ee{};
   ee.EE = 1;
@@ -1745,20 +1747,62 @@ u32 GetWrittenGPRs(UGeckoInstruction inst, const GekkoOPInfo* opinfo)
 
 // Something else than a branch, on the way of the path.
 void UpdateReturns(ReturnTracker* returns, const PPCAnalyzer::PathRules& rules,
-                   UGeckoInstruction inst, const GekkoOPInfo* opinfo)
+                   UGeckoInstruction inst, u32 written_gprs)
 {
   if (!rules.trusts_returns && IsMtspr(inst) && GetSPRIndex(inst) == SPR_LR)
     returns->SetLost();
-  returns->Update(inst, GetWrittenGPRs(inst, opinfo));
+  returns->Update(inst, written_gprs);
 }
+
+// The instructions of a path so far, in pieces of those that are one after the other in memory.
+// That makes it quick to find out whether it has been somewhere before: most paths have few of
+// them.
+class PathPieces
+{
+public:
+  // The next instruction, and which of the path's calls it belongs to.
+  void Add(u32 address, u8 call = 0)
+  {
+    if (m_pieces.empty() || m_pieces.back().next != address || m_pieces.back().call != call)
+      m_pieces.push_back({.start = address, .next = address, .index = m_count, .call = call});
+    m_pieces.back().next += sizeof(UGeckoInstruction);
+    ++m_count;
+  }
+
+  // The index of the first instruction there, from that index on.
+  std::optional<u32> Find(u32 address, u8 call = 0, u32 begin = 0) const
+  {
+    for (const Piece& piece : m_pieces)
+    {
+      const u32 offset = address - piece.start;
+      if (offset >= piece.next - piece.start || piece.call != call)
+        continue;
+      const u32 index = piece.index + offset / u32{sizeof(UGeckoInstruction)};
+      if (index >= begin)
+        return index;
+    }
+    return std::nullopt;
+  }
+
+private:
+  struct Piece
+  {
+    u32 start;
+    u32 next;   // the address after it
+    u32 index;  // of its first instruction
+    u8 call;
+  };
+  Common::SmallVector<Piece, MAX_PATH_INSTRUCTIONS> m_pieces;
+  u32 m_count = 0;
+};
 }  // namespace
 
-bool PPCAnalyzer::StartsOwnLoop(u32 address) const
+void PPCAnalyzer::SetOwnLoops(std::span<const u32> first_instructions, IsOwnLoop function)
 {
-  if (!m_is_own_loop)
-    return false;
-  const auto result = m_reader.Read(address);
-  return result.valid && m_is_own_loop(address, result.hex);
+  m_is_own_loop = std::move(function);
+  m_own_loops_filter = 0;
+  for (const u32 instruction : first_instructions)
+    m_own_loops_filter |= 1U << GetFilterBit(instruction);
 }
 
 // Goes along the path without making a block of it. max_depth: how many calls inside of each other
@@ -1768,24 +1812,24 @@ PPCAnalyzer::UsualPath PPCAnalyzer::FindUsualPath(u32 start, u32 max_instruction
                                                   std::size_t max_depth) const
 {
   UsualPath path;
-  Common::SmallVector<u32, MAX_USUAL_PATH> addresses;
+  PathPieces pieces;
   ReturnTracker returns;
   InterruptSwitchFinder switches;
   u32 address = start;
   while (path.instructions < max_instructions)
   {
-    if (std::ranges::contains(addresses, address))
+    if (pieces.Find(address))
     {
       if (address == start)
         path.end = UsualPath::End::Loops;
       return path;
     }
-    if (address != start && StartsOwnLoop(address))
+    const auto result = m_reader.Read(address);
+    if (address != start && StartsOwnLoop(address, result))
       return path;
-    addresses.push_back(address);
+    pieces.Add(address);
     ++path.instructions;
 
-    const auto result = m_reader.Read(address);
     if (!result.valid || HLE::GetHookByAddress(address) != 0)
       return path;
     const UGeckoInstruction inst = result.hex;
@@ -1835,8 +1879,9 @@ PPCAnalyzer::UsualPath PPCAnalyzer::FindUsualPath(u32 start, u32 max_instruction
     }
     else
     {
-      UpdateReturns(&returns, rules, inst, opinfo);
-      switches.Update(inst, GetWrittenGPRs(inst, opinfo));
+      const u32 written_gprs = GetWrittenGPRs(inst, opinfo);
+      UpdateReturns(&returns, rules, inst, written_gprs);
+      switches.Update(inst, written_gprs);
     }
     address = next;
   }
@@ -1905,15 +1950,31 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
   InterruptSwitchFinder switches;
   InterruptSwitchFinder switches_without;  // if that skip's branch goes the other way
   // Which of the calls each instruction belongs to (0: none), and those that haven't returned yet.
-  Common::SmallVector<u8, MAX_USUAL_PATH + 2 * MAX_SKIPPED_INSTRUCTIONS + 1> call_of;
+  static_assert(MAX_PATH_INSTRUCTIONS == MAX_USUAL_PATH + 2 * MAX_SKIPPED_INSTRUCTIONS + 1);
+  Common::SmallVector<u8, MAX_PATH_INSTRUCTIONS> call_of;
   std::array<u8, ReturnTracker::MAX_DEPTH + 1> calls{};
   u8 last_call = 0;
+  PathPieces pieces;
 
   // Short loops can be found without a history.
   const LoopPath loop = FindLoopPath(address);
-  const UsualPath path = FindUsualPath(address, MAX_USUAL_PATH, rules, ReturnTracker::MAX_DEPTH);
-  const bool goes_around = !loop.addresses.empty() || path.end == UsualPath::End::Loops;
-  u32 rounds_left = GetRoundsPerBlock(path) - 1;
+  // For the others, it takes a look at the whole path. Most blocks never get to where that matters.
+  std::optional<UsualPath> usual_path;
+  const auto get_usual_path = [&] {
+    if (!usual_path)
+    {
+      usual_path = FindUsualPath(block->m_address, MAX_USUAL_PATH, rules, ReturnTracker::MAX_DEPTH);
+    }
+    return *usual_path;
+  };
+  const auto goes_around = [&] {
+    return !loop.addresses.empty() || get_usual_path().end == UsualPath::End::Loops;
+  };
+  // Of the rounds after the first one, how many the block already has.
+  u32 more_rounds = 0;
+  const auto has_rounds_left = [&] {
+    return more_rounds + 1 < GetRoundsPerBlock(get_usual_path());
+  };
   u32 round_start = 0;
   // Where another path that isn't rare may join. That ends the block, unless it goes around.
   Common::SmallVector<u32, MAX_JOINS> joins;
@@ -1928,9 +1989,10 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
   while (!found_exit && (count < MAX_USUAL_PATH || count < skip_end))
   {
     const u8 call = calls[returns.GetDepth()];
+    const auto result = m_reader.Read(address);
     if (count != 0 && count >= skip_end)
     {
-      if (StartsOwnLoop(address))
+      if (StartsOwnLoop(address, result))
         break;
       if (address == block->m_address && call == 0)
       {
@@ -1943,31 +2005,28 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
             break;
           }
         }
-        if (rounds_left == 0)
+        if (!has_rounds_left())
           break;
-        --rounds_left;
+        ++more_rounds;
         round_start = count;
       }
-      if (!goes_around && count >= m_join_threshold &&
+      if (count >= m_join_threshold &&
           (std::ranges::contains(joins, address) ||
-           (call == 0 && rules.other_starts.contains(address))))
+           (call == 0 && rules.other_starts.contains(address))) &&
+          !goes_around())
       {
         break;
       }
       // Another loop gets a block of its own. This one ends there, if that's worth a block.
-      const CodeOp* start = std::find_if(code + round_start, code + count, [&](const CodeOp& op) {
-        return op.address == address && call_of[&op - code] == call;
-      });
-      if (start != code + count)
+      if (const std::optional<u32> index = pieces.Find(address, call, round_start))
       {
-        start = FindStartOfPiece(code, start);
+        const CodeOp* const start = FindStartOfPiece(code, code + *index);
         if (start >= code + MIN_BLOCK_BEFORE_LOOP)
           end_before(static_cast<u32>(start - code));
         break;
       }
     }
 
-    const auto result = m_reader.Read(address);
     if (!result.valid)
     {
       if (count == 0)
@@ -1976,6 +2035,7 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
     }
     const u32 index = count++;
     call_of.push_back(call);
+    pieces.Add(address, call);
     CodeOp& op = code[index];
     const UGeckoInstruction inst = result.hex;
     AddInstruction(block, &op, address, inst);
@@ -2003,7 +2063,7 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
           is_call ? count < MAX_USUAL_PATH &&
                         GetCallLength(op.branchTo, address, MAX_USUAL_PATH - count, rules,
                                       ReturnTracker::MAX_DEPTH - returns.GetDepth()) :
-                    op.branchTo != block->m_address || (rounds_left != 0 && call == 0 && !is_idle);
+                    op.branchTo != block->m_address || (call == 0 && !is_idle && has_rounds_left());
       if (is_followed)
       {
         op.branchAction = BranchAction::Follow;
@@ -2053,7 +2113,7 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
           joins.push_back(op.branchTo);
         // After the last round, the JIT goes around from here. The block goes on where that ends.
         const bool is_followed =
-            is_taken && (op.branchTo != block->m_address || (rounds_left != 0 && call == 0));
+            is_taken && (op.branchTo != block->m_address || (call == 0 && has_rounds_left()));
         // (Leaving the block on two conditions at once isn't worth it.)
         if (is_followed && !(DecrementsCounter(inst) && ChecksCondition(inst)))
         {
@@ -2090,13 +2150,14 @@ u32 PPCAnalyzer::AnalyzeUsualPath(u32 address, CodeBlock* block, CodeBuffer* buf
     }
     else
     {
-      UpdateReturns(&returns, rules, inst, op.opinfo);
+      const u32 written_gprs = GetWrittenGPRs(inst, op.opinfo);
+      UpdateReturns(&returns, rules, inst, written_gprs);
       if (rules.passes_interrupt_switches && switches.IsSwitch(inst))
       {
         op.canEndBlock = false;
         op.turnsInterruptsOff = switches.TurnsOff(inst);
       }
-      switches.Update(inst, GetWrittenGPRs(inst, op.opinfo));
+      switches.Update(inst, written_gprs);
       found_exit = op.canEndBlock && !IsTrap(inst);
     }
     address = next;

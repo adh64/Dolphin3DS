@@ -83,6 +83,12 @@ public:
     return data()[i];
   }
 
+  value_type& back()
+  {
+    assert(m_size > 0);
+    return data()[m_size - 1];
+  }
+
   auto data() { return m_array.data()->Ptr(); }
   auto begin() { return data(); }
   auto end() { return data() + m_size; }

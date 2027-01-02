@@ -14,6 +14,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/Hash.h"
+#include "Common/SmallVector.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitArm11/JitArm11Context.h"
 #include "Core/PowerPC/JitArm11/JitArm11Offsets.h"
@@ -121,6 +122,20 @@ std::optional<u32> JitArm11::FindKnownLoop(u32 address, UGeckoInstruction first)
     }
   }
   return std::nullopt;
+}
+
+// Tells the analyzer about them, so that no other block goes on into one.
+void JitArm11::LookForKnownLoops()
+{
+  Common::SmallVector<u32, 16> first_instructions;
+  if (!m_is_compatible)
+  {
+    for (const KnownLoop& loop : GetKnownLoops())
+      first_instructions.push_back(loop.first_instruction);
+  }
+  analyzer.SetOwnLoops(first_instructions, [this](u32 address, UGeckoInstruction first) {
+    return FindKnownLoop(address, first).has_value();
+  });
 }
 
 // At the start of a round of a known loop. C++ says whether its own code can do this round and

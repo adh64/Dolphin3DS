@@ -343,6 +343,8 @@ struct HarnessAccess
     return JitArm11::GetHeader((u8*)code - sizeof(JitArm11::BlockHeader))->block;
   }
   static JitArm11BlockCache& Blocks(JitArm11& j) { return j.m_block_cache; }
+  // After a change of their list.
+  static void LookForKnownLoops(JitArm11& j) { j.LookForKnownLoops(); }
   // What it knows about a program's drawing code is for this one only.
   static void ResetSkipper(JitArm11& j)
   {

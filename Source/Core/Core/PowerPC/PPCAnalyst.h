@@ -220,7 +220,22 @@ public:
   // A return that's followed. Without a value, it's to whatever called the first function.
   std::optional<u32> Return();
   // Any other instruction, with the GPRs it writes.
-  void Update(UGeckoInstruction inst, u32 written_gprs);
+  void Update(UGeckoInstruction inst, u32 written_gprs)
+  {
+    switch (inst.OPCD)
+    {
+    case 16:  // bc
+    case 18:  // b
+    case 19:  // bclr, bcctr
+    case 31:  // mflr, mtlr
+    case 32:  // lwz
+      UpdateSpecial(inst, written_gprs);
+      break;
+    default:
+      m_saved_addresses &= ~written_gprs;
+      break;
+    }
+  }
   // Whether LR may have something other than a return address.
   bool IsLost() const { return m_is_lost; }
   void SetLost() { m_is_lost = true; }
@@ -231,6 +246,8 @@ public:
   static constexpr std::size_t MAX_DEPTH = 3;
 
 private:
+  void UpdateSpecial(UGeckoInstruction inst, u32 written_gprs);
+
   std::array<u32, MAX_DEPTH> m_addresses{};
   u8 m_count = 0;
   bool m_is_lost = false;
@@ -247,12 +264,19 @@ public:
   bool IsSwitch(UGeckoInstruction inst) const;
   // Of these: whether it turns interrupts off for sure.
   bool TurnsOff(UGeckoInstruction inst) const { return ((m_off >> inst.RS) & 1) != 0; }
-  // Any instruction, with the GPRs it writes.
-  void Update(UGeckoInstruction inst, u32 written_gprs);
+  // Any instruction, with the GPRs it writes. (Most code never reads the MSR.)
+  void Update(UGeckoInstruction inst, u32 written_gprs)
+  {
+    const bool is_mfmsr = inst.OPCD == 31 && inst.SUBOP10 == 83;
+    if (is_mfmsr || m_copies != 0)
+      UpdateCopies(inst, written_gprs);
+  }
   // The program may also have come here another way.
   void Join(const InterruptSwitchFinder& other);
 
 private:
+  void UpdateCopies(UGeckoInstruction inst, u32 written_gprs);
+
   // GPRs with a copy of the MSR, and those of them in which EE is 0.
   u32 m_copies = 0;
   u32 m_off = 0;
@@ -320,10 +344,10 @@ public:
   // Whether a whole loop may become one block.
   void SetLoops(bool enabled) { m_finds_loops = enabled; }
   // For JITs that have code of their own for some loops: says whether a round of one of them starts
-  // with this instruction. No block goes on in there from elsewhere. (Only for use with a join
-  // threshold.)
+  // with this instruction. No block goes on in there from elsewhere. It's only asked about the
+  // instructions in this list. (Only for use with a join threshold.)
   using IsOwnLoop = std::function<bool(u32 address, UGeckoInstruction first)>;
-  void SetOwnLoops(IsOwnLoop function) { m_is_own_loop = std::move(function); }
+  void SetOwnLoops(std::span<const u32> first_instructions, IsOwnLoop function);
   // For JITs that find out by themselves which registers and flags the instructions use, and don't
   // need to know anything about them but where they lead: that saves a good part of the time.
   void SetRegisterUse(bool enabled) { m_finds_register_use = enabled; }
@@ -435,7 +459,12 @@ private:
   };
   ShortSkip FindShortSkip(UGeckoInstruction inst, u32 address, u32 block_start) const;
   bool CanBeInLoop(u32 start) const;
-  bool StartsOwnLoop(u32 address) const;
+  // The instruction at this address, as it was read.
+  bool StartsOwnLoop(u32 address, const PowerPC::TryReadInstResult& first) const
+  {
+    return ((m_own_loops_filter >> GetFilterBit(first.hex)) & 1) != 0 && first.valid &&
+           m_is_own_loop(address, first.hex);
+  }
   LoopPath FindLoopPath(u32 start) const;
 
   // Options
@@ -449,6 +478,9 @@ private:
   CanRunConditionally m_can_run_conditionally = nullptr;
   bool m_finds_loops = true;
   IsOwnLoop m_is_own_loop;
+  // A bit for each instruction that such a loop may start with. (Others can have the same bit.)
+  u32 m_own_loops_filter = 0;
+  static u32 GetFilterBit(u32 instruction) { return (instruction * 0x9E3779B1) >> 27; }
   bool m_finds_register_use = true;
   bool m_passes_system_calls = false;
 

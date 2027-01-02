@@ -535,6 +535,7 @@ static Program* LoadProgram(const char* path)
   loop.cycles.inputs = program->cycles[2];
   loop.cycles.outputs = program->cycles[3];
   s_known_loops.push_back(loop);
+  HarnessAccess::LookForKnownLoops(*g_jit);
   if (getenv("SHOW"))
   {
     fmt::print("{}: loop at instruction {} of {}, checksum 0x{:08X}, cycles {} + {} + {} + {}\n",
