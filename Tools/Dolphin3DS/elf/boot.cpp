@@ -330,6 +330,12 @@ int main(int argc, char** argv)
               static_cast<unsigned long long>(machine.transfers),
               static_cast<unsigned long long>(machine.pictures[0]),
               static_cast<unsigned long long>(machine.pictures[1]));
+  if (machine.gpu_overlaps != 0)
+  {
+    std::printf("The GPU got something new %llu times before it was done with the last one.\n",
+                static_cast<unsigned long long>(machine.gpu_overlaps));
+    ok = false;
+  }
   // On a real 3DS, parts of the two pictures get mixed up if both are in main memory.
   const auto is_in_video_memory = [&machine](u32 display) {
     const u32 address =

@@ -76,6 +76,13 @@ each other's picture, or one colour. So `Graphics.cpp` keeps to these rules:
 
 `dolphin.log` has a line, `Screens:`, with the state of both controllers.
 
+## The GPU's queue
+
+Programs hand over up to three commands at once, such as "draw this list" and "copy the picture to the screen", and
+rely on the system to run them one after another. The hardware doesn't care: started together, the copy takes whatever
+has been drawn so far. So `Graphics.cpp` starts a command only when the GPU has finished everything before it. The
+simulated 3DS counts commands that come too early, and the `firm` test fails if there are any.
+
 ## Files that it writes
 
 Besides what [the CIA version](../../README.md#install) has on the SD card, and in the same folder:

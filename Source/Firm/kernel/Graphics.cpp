@@ -107,6 +107,53 @@ struct RequestedPicture
 };
 static RequestedPicture s_requested[2];
 
+// What the GPU still has to do. Programs hand over several commands at once and rely on the system
+// to run them one after another: a picture may only be copied to a screen's memory once everything
+// has been drawn.
+constexpr u32 COMMAND_SIZE = 8;
+constexpr u32 MAX_WAITING_COMMANDS = 32;
+struct WaitingCommands
+{
+  u32 commands[MAX_WAITING_COMMANDS][COMMAND_SIZE];
+  u32 first;
+  u32 count;
+  // One bit for each part of the GPU that is at work, by its interrupt.
+  u32 running;
+};
+static WaitingCommands s_waiting;
+static volatile u32 s_waiting_lock;
+
+// For a few instructions. Nobody may ask the other cores for anything while having it.
+class WaitingLock
+{
+public:
+  WaitingLock() : m_interrupt_state(DisableInterrupts())
+  {
+    while (AtomicExchange(&s_waiting_lock, 1) != 0)
+    {
+    }
+    MemoryBarrier();
+  }
+  ~WaitingLock()
+  {
+    MemoryBarrier();
+    s_waiting_lock = 0;
+    RestoreInterrupts(m_interrupt_state);
+  }
+  WaitingLock(const WaitingLock&) = delete;
+  WaitingLock& operator=(const WaitingLock&) = delete;
+
+private:
+  u32 m_interrupt_state;
+};
+
+static constexpr u32 GetUnit(u32 interrupt)
+{
+  return 1u << (interrupt - IRQ_PSC0);
+}
+
+static void StartCommands();
+
 // Interrupts for the frames only.
 constexpr u32 DISPLAY_ON = PDC_CNT_OUT_EN | PDC_CNT_NO_IRQ_ERR | PDC_CNT_NO_IRQ_H | PDC_CNT_EN;
 
@@ -346,11 +393,23 @@ static void OnGpu(u32 id)
     break;
   case IRQ_P3D:
     gx->p3d[GPUREG_IRQ_ACK] = 0;
+    // It takes a moment to arrive. Until then, the same interrupt would come again.
+    for (u32 i = 0; i < 10'000 && (gx->psc_irq_stat & IRQ_STAT_P3D) != 0; ++i)
+    {
+    }
     break;
   default:
     return;
   }
+  {
+    WaitingLock lock;
+    // Without this, a program would take it for the end of its next command.
+    if ((s_waiting.running & GetUnit(id)) == 0)
+      return;
+    s_waiting.running &= ~GetUnit(id);
+  }
   PushEvent(id - IRQ_PSC0);
+  StartCommands();
 }
 
 void StartGraphicsInterrupts()
@@ -380,34 +439,29 @@ u32 GetFrameCount()
   return s_frames;
 }
 
-static void Fill(PscFill& unit, u32 start, u32 end, u32 value, u32 control)
+// Returns whether there's something to do.
+static bool Fill(PscFill& unit, u32 start, u32 end, u32 value, u32 control)
 {
   if (start == 0)
-    return;
+    return false;
   const u32 physical = GetPhysicalAddress(start);
   unit.s_addr = physical >> 3;
   unit.e_addr = (physical + end - start) >> 3;
   unit.val = value;
   unit.cnt = control | PSC_FILL_EN;
+  return true;
 }
 
-static void RunCommand(const u32* command)
+// Returns which parts of the GPU are at work now.
+static u32 StartCommand(const u32* command)
 {
   GxRegs* const gx = getGxRegs();
   switch (command[0] & 0xFF)
   {
-  case 0:  // Copy memory. Nobody uses it often enough for a DMA controller.
-    __builtin_memcpy(reinterpret_cast<void*>(command[2]), reinterpret_cast<void*>(command[1]),
-                     command[3]);
-    CleanCaches(command[2], command[3]);
-    PushEvent(EVENT_DMA);
-    return;
   case 1:  // Run a list of GPU commands
   {
     const u32 address = command[1];
     const u32 size = command[2];
-    if (command[7] != 0)
-      CleanCaches(address, size);
     gx->p3d[GPUREG_IRQ_ACK] = 0;
     while ((gx->psc_irq_stat & IRQ_STAT_P3D) != 0)
     {
@@ -415,12 +469,14 @@ static void RunCommand(const u32* command)
     gx->p3d[GPUREG_CMDBUF_SIZE0] = size >> 3;
     gx->p3d[GPUREG_CMDBUF_ADDR0] = GetPhysicalAddress(address) >> 3;
     gx->p3d[GPUREG_CMDBUF_JUMP0] = 1;
-    return;
+    return GetUnit(IRQ_P3D);
   }
   case 2:  // Fill memory
-    Fill(gx->psc_fill0, command[1], command[3], command[2], command[7] & 0xFFFF);
-    Fill(gx->psc_fill1, command[4], command[6], command[5], command[7] >> 16);
-    return;
+  {
+    const bool first = Fill(gx->psc_fill0, command[1], command[3], command[2], command[7] & 0xFFFF);
+    const bool second = Fill(gx->psc_fill1, command[4], command[6], command[5], command[7] >> 16);
+    return (first ? GetUnit(IRQ_PSC0) : 0) | (second ? GetUnit(IRQ_PSC1) : 0);
+  }
   case 3:  // Copy a picture
     gx->ppf.in_addr = GetPhysicalAddress(command[1]) >> 3;
     gx->ppf.out_addr = GetPhysicalAddress(command[2]) >> 3;
@@ -429,7 +485,7 @@ static void RunCommand(const u32* command)
     gx->ppf.flags = command[5];
     gx->ppf.unk14 = 0;
     gx->ppf.cnt = PPF_EN;
-    return;
+    return GetUnit(IRQ_PPF);
   case 4:  // Copy a texture
     gx->ppf.in_addr = GetPhysicalAddress(command[1]) >> 3;
     gx->ppf.out_addr = GetPhysicalAddress(command[2]) >> 3;
@@ -438,7 +494,40 @@ static void RunCommand(const u32* command)
     gx->ppf.tc_outdim = command[5];
     gx->ppf.flags = command[6];
     gx->ppf.cnt = PPF_EN;
+    return GetUnit(IRQ_PPF);
+  default:
+    return 0;
+  }
+}
+
+// Gives the GPU something new if it's done with everything before that.
+static void StartCommands()
+{
+  WaitingLock lock;
+  while (s_waiting.running == 0 && s_waiting.count != 0)
+  {
+    const u32* const command = s_waiting.commands[s_waiting.first];
+    s_waiting.first = (s_waiting.first + 1) % MAX_WAITING_COMMANDS;
+    --s_waiting.count;
+    s_waiting.running = StartCommand(command);
+  }
+}
+
+// Does what the CPU has to do for a command, which can take a while. The rest waits for the GPU.
+static void TakeCommand(const u32* command)
+{
+  switch (command[0] & 0xFF)
+  {
+  case 0:  // Copy memory. Nobody uses it often enough for a DMA controller.
+    __builtin_memcpy(reinterpret_cast<void*>(command[2]), reinterpret_cast<void*>(command[1]),
+                     command[3]);
+    CleanCaches(command[2], command[3]);
+    PushEvent(EVENT_DMA);
     return;
+  case 1:
+    if (command[7] != 0)
+      CleanCaches(command[1], command[2]);
+    break;
   case 5:  // Write back caches
     for (u32 i = 0; i < 3; ++i)
     {
@@ -447,14 +536,21 @@ static void RunCommand(const u32* command)
     }
     return;
   default:
-    return;
+    break;
   }
+  WaitingLock lock;
+  u32* const waiting =
+      s_waiting.commands[(s_waiting.first + s_waiting.count) % MAX_WAITING_COMMANDS];
+  for (u32 i = 0; i < COMMAND_SIZE; ++i)
+    waiting[i] = command[i];
+  ++s_waiting.count;
 }
 
 static void RunCommands()
 {
   CommandQueue& queue = s_shared.commands;
-  while (true)
+  // What has no room stays in the program's queue until it asks the next time.
+  while (s_waiting.count < MAX_WAITING_COMMANDS)
   {
     const u32 old = LoadExclusive(&queue.header);
     const u32 current = old & 0xFF;
@@ -462,17 +558,18 @@ static void RunCommands()
     if (count == 0)
     {
       __asm__ volatile("clrex" : : : "memory");
-      return;
+      break;
     }
     MemoryBarrier();
-    u32 command[8];
-    for (u32 i = 0; i < 8; ++i)
+    u32 command[COMMAND_SIZE];
+    for (u32 i = 0; i < COMMAND_SIZE; ++i)
       command[i] = queue.commands[current][i];
     const u32 next = (old & 0xFFFF0000) | (count - 1) << 8 | (current + 1) % 15;
     if (StoreExclusive(&queue.header, next) != 0)
       continue;
-    RunCommand(command);
+    TakeCommand(command);
   }
+  StartCommands();
 }
 
 static bool AreRegisters(u32 offset, u32 size)

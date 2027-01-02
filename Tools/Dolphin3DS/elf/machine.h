@@ -229,6 +229,9 @@ public:
   u64 sectors_read = 0, sectors_written = 0, card_requests = 0;
   // What the GPU was asked to do, and how often a screen got another picture.
   u64 command_lists = 0, fills = 0, transfers = 0, pictures[2]{};
+  // How often the GPU got something new before it was done with what came before. Programs rely on
+  // the system for that: otherwise, half-drawn pictures are copied to the screen.
+  u64 gpu_overlaps = 0;
 
   bool IsReadable(u32 address) { return (m_rights[0][address >> 12] & 1) != 0 || Use(address); }
   bool IsRunning(u32 core) const { return (m_running >> core & 1) != 0; }
@@ -677,6 +680,19 @@ private:
   std::vector<Event> m_events;
   u64 m_next_frame = TICKS_PER_LINE * PICTURE_END;
   void RaiseLater(u32 interrupt, u64 ticks) { m_events.push_back({now + ticks, interrupt}); }
+  // Interrupts 40, 41, 44 and 45 are the ends of two fills, a transfer and a command list. Two
+  // fills may run at the same time.
+  void StartGpuUnit(u32 interrupt, u64 ticks)
+  {
+    const bool is_fill = interrupt < 42;
+    for (const Event& event : m_events)
+    {
+      const bool is_gpu = event.interrupt >= 40 && event.interrupt <= 45;
+      if (is_gpu && !(is_fill && event.interrupt < 42 && event.interrupt != interrupt))
+        ++gpu_overlaps;
+    }
+    RaiseLater(interrupt, ticks);
+  }
 
   u64 GetNextEvent() const
   {
@@ -861,7 +877,7 @@ private:
       {
         ++fills;
         reg = (reg & ~1u) | 2;
-        RaiseLater(offset == 0x40001C ? 40 : 41, 20000);
+        StartGpuUnit(offset == 0x40001C ? 40 : 41, 20000);
       }
       return;
     case 0x400C18:
@@ -869,7 +885,7 @@ private:
       {
         ++transfers;
         reg = 0x100;
-        RaiseLater(44, 30000);
+        StartGpuUnit(44, 30000);
       }
       return;
     case 0x401000:
@@ -880,7 +896,7 @@ private:
       if ((value & 1) != 0)
       {
         ++command_lists;
-        RaiseLater(45, 50000);
+        StartGpuUnit(45, 50000);
       }
       return;
     case 0x400478:
