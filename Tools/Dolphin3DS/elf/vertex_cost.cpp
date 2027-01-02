@@ -6,7 +6,7 @@
 //
 //   env $(./vertex-offsets.sh) vertex-cost ELF [LOG] [ROWS]
 //
-// Hold SELECT in a game until it stops, and the log has its materials. The last picture in it is
+// Stop a game with HOME, and the log has its materials. The last picture in it is
 // taken. Without a log, there are a few of Super Mario Galaxy 2's. ROWS is how many functions are
 // listed for each material. CONVERT=1 does all draws one by one, with the slower code for vertices
 // that can't just be copied. LINES=n lists the n slowest instructions, ONLY=n does one material.

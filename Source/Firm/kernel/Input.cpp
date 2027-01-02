@@ -23,6 +23,9 @@ constexpr int INPUT_PRIORITY = 0x10;
 constexpr u32 INPUT_INTERVAL_US = 4000;
 constexpr u32 HEADPHONES_EVERY = 4;
 constexpr u32 BATTERY_EVERY = 2500;
+constexpr u32 EVENTS_EVERY = 5;
+// Programs look at the buttons 60 times a second, and should see every press of HOME.
+constexpr u64 MIN_HOME_TIME = 50 * TICKS_PER_MILLISECOND;
 
 // What programs expect from a stick that's pushed all the way.
 constexpr s32 STICK_RANGE = 0x9C;
@@ -31,6 +34,7 @@ constexpr u32 PAD_ENTRIES = 8;
 
 // The bits of the buttons in a program's own numbering.
 constexpr u32 BUTTONS = 0xFFF;
+constexpr u32 BUTTON_HOME = 1u << 13;  // Common::CTR::Firm::KEY_HOME
 constexpr u32 BUTTON_ZL = 1u << 14;
 constexpr u32 BUTTON_ZR = 1u << 15;
 constexpr u32 STICK_RIGHT = 1u << 28;
@@ -180,13 +184,24 @@ static void ReadBattery()
   s_battery = std::min<u32>(percent / 20 + 1, 5);
 }
 
-static void CheckPower()
+// The power chip (MCU) tells about the POWER and HOME buttons. Reading its events clears them.
+static void ReadEvents(bool* home, u64* home_since)
 {
-  const u32 events = MCU_getIrqs(MCU_IRQ_POWER_PRESS | MCU_IRQ_POWER_HELD);
-  if (events == 0)
+  u32 events = 0;
+  if (!MCU_readRegArray(MCU_REG_IRQ, &events, sizeof(events)))
     return;
-  CloseAllFiles();
-  PowerOff();
+  if ((events & (MCU_IRQ_POWER_PRESS | MCU_IRQ_POWER_HELD)) != 0)
+  {
+    CloseAllFiles();
+    PowerOff();
+  }
+  if ((events & MCU_IRQ_HOME_PRESS) != 0)
+  {
+    *home = true;
+    *home_since = GetTicks();
+  }
+  if ((events & MCU_IRQ_HOME_RELEASE) != 0)
+    *home = false;
 }
 
 static void RunInput(void*)
@@ -202,6 +217,8 @@ static void RunInput(void*)
   bool touched = false;
   u32 held = 0;
   u32 right_held = 0;
+  bool home = false;
+  u64 home_since = 0;
   u64 time = GetTicks();
   for (u32 round = 0;; ++round)
   {
@@ -209,8 +226,13 @@ static void RunInput(void*)
     ReadPadAndTouch(&pad, &touch, &touched);
     ReadRightStick(&right_stick, &right_buttons);
 
+    if (round % EVENTS_EVERY == 0)
+      ReadEvents(&home, &home_since);
+    const bool shows_home = home || (home_since != 0 && GetTicks() - home_since < MIN_HOME_TIME);
+
     u32 index;
-    const u32 new_held = (static_cast<u32>(REG_HID_PAD) & BUTTONS) | GetDirections(pad);
+    const u32 new_held = (static_cast<u32>(REG_HID_PAD) & BUTTONS) | GetDirections(pad) |
+                         (shows_home ? BUTTON_HOME : 0);
     u32* entry = NextEntry(s_page, PAD_FIRST, 4, &index);
     entry[0] = new_held;
     entry[1] = new_held & ~held;
@@ -240,7 +262,6 @@ static void RunInput(void*)
       CODEC_runHeadphoneDetection();
     if (round % BATTERY_EVERY == 0)
       ReadBattery();
-    CheckPower();
 
     time += static_cast<u64>(INPUT_INTERVAL_US) * TICKS_PER_SECOND / 1'000'000;
     const u64 now = GetTicks();

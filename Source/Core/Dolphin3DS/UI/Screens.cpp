@@ -436,7 +436,7 @@ BoostText DescribeBoost(const GameStatus& status)
   switch (status.boost)
   {
   case Boost::Off:
-    return {"Off", Theme::TEXT_SOFT, "Tap SELECT to make the game faster."};
+    return {"Off", Theme::TEXT_SOFT, "Tap HOME to make the game faster."};
   case Boost::Watching:
     return {"Learning", Theme::WARNING, "The game stands still for some seconds."};
   case Boost::On:
@@ -461,7 +461,7 @@ struct ButtonPlace
 };
 constexpr std::array WII_BUTTONS{
     ButtonPlace{12, 0, {"X", "1"}},           ButtonPlace{12, 1, {"Y", "2"}},
-    ButtonPlace{54, 0, {"START", "+"}},       ButtonPlace{54, 1, {"ZL", "–"}},
+    ButtonPlace{54, 0, {"START", "+"}},       ButtonPlace{54, 1, {"SELECT", "–"}},
     ButtonPlace{128, 0, {"L", "Z"}},          ButtonPlace{128, 1, {"R", "C"}},
     ButtonPlace{172, 0, {"ZR", "HOME"}},      ButtonPlace{172, 1, {"C-Stick", "Shake"}},
     ButtonPlace{12, 2, {"Touch", "Pointer"}}, ButtonPlace{128, 2, {"Circle Pad", "Nunchuk"}},
@@ -478,11 +478,11 @@ void DrawHeader(Canvas& canvas, const GameStatus& status)
                     Font::Strong, Theme::TEXT);
 }
 
-void DrawGameButtons(Canvas& canvas)
+void DrawGameButtons(Canvas& canvas, const GameStatus& status)
 {
-  constexpr std::array BUTTONS{ButtonName{"SELECT", "Boost on or off"},
-                               ButtonName{"Hold SELECT", "Stop"}};
-  DrawFooter(canvas, BUTTONS);
+  const std::array buttons{ButtonName{"HOME", "Boost on or off"},
+                           ButtonName{status.can_hold_home ? "Hold HOME" : "HOME twice", "Stop"}};
+  DrawFooter(canvas, buttons);
 }
 }  // namespace
 
@@ -548,7 +548,7 @@ void DrawGameStatus(Canvas& canvas, const GameStatus& status)
     DrawButtonName(canvas, LOWER.x + 108, LOWER.y + 41, {"Circle Pad", "Control Stick"},
                    Theme::TEXT);
   }
-  DrawGameButtons(canvas);
+  DrawGameButtons(canvas, status);
 }
 
 void DrawGameDetails(Canvas& canvas, const GameStatus& status, std::span<const std::string> numbers,
@@ -596,7 +596,7 @@ void DrawGameDetails(Canvas& canvas, const GameStatus& status, std::span<const s
                          color);
   }
   canvas.ResetClip();
-  DrawGameButtons(canvas);
+  DrawGameButtons(canvas, status);
 }
 
 // --- Messages ---

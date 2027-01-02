@@ -102,6 +102,9 @@ struct GameStatus
   Boost boost = Boost::Off;
   int boost_percent = 0;
 
+  // Whether the game stops when HOME is held down, and not when it's pressed twice.
+  bool can_hold_home = false;
+
   // The last thing that went wrong, if it's worth a look.
   std::string warning;
 };

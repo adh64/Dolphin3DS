@@ -91,14 +91,17 @@ void AppendWord(std::string* text, u32 word)
     *text += "0123456789abcdef"[(word >> shift) & 0xF];
 }
 
-std::string GetDetailName(CpuProfile::Activity activity, u32 detail)
+// The samples are taken on another core while this one goes from one activity to the next. So a
+// detail can belong to the activity before or after, and mustn't be trusted to be a pointer.
+std::string GetDetailName(const CoreTiming::CoreTimingManager& core_timing,
+                          CpuProfile::Activity activity, u32 detail)
 {
   switch (activity)
   {
   case CpuProfile::Activity::Interpreter:
     return PPCTables::GetInstructionName(UGeckoInstruction(detail), 0);
   case CpuProfile::Activity::Events:
-    return detail != 0 ? *reinterpret_cast<const CoreTiming::EventType*>(detail)->name : "timing";
+    return std::string(core_timing.GetEventName(detail));
   case CpuProfile::Activity::Fifo:
     return detail == CpuProfile::COPYING ? "copying" : "the rest";
   case CpuProfile::Activity::Audio:
@@ -152,7 +155,10 @@ std::string JitArm11::DescribeActivities()
     u32& reported = m_reported_details[{static_cast<u32>(detail.activity), detail.detail}];
     const u32 count = detail.samples - std::exchange(reported, detail.samples);
     if (count != 0)
-      named[{detail.activity, GetDetailName(detail.activity, detail.detail)}] += count;
+    {
+      named[{detail.activity,
+             GetDetailName(m_system.GetCoreTiming(), detail.activity, detail.detail)}] += count;
+    }
   }
   for (const auto activity :
        {CpuProfile::Activity::Interpreter, CpuProfile::Activity::Memory, CpuProfile::Activity::Fifo,

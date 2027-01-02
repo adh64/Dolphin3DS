@@ -1,7 +1,7 @@
 // Copyright 2026 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// The materials of a real game: takes the "Picture:" lines of a dolphin.log (SELECT writes them),
+// The materials of a real game: takes the "Picture:" lines of a dolphin.log (stopping a game writes them),
 // and compares the colours of flat quads as the pixel test does, with random texels and vertex
 // colours. It shows which of the game's materials look different from Dolphin, and by how much.
 //

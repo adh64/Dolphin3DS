@@ -15,6 +15,10 @@ namespace Common::CTR::Firm
 {
 bool IsBareMetal();
 
+// The HOME button, as one of the buttons that hidKeysHeld() tells about. Only on bare metal: the
+// 3DS's own system keeps it for itself.
+constexpr u32 KEY_HOME = 1u << 13;
+
 // The registers of both display controllers, for the log.
 std::string DescribeDisplays();
 // How long the 3DS's two kinds of memory take, for the log.

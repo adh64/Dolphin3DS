@@ -21,6 +21,7 @@
 #include "Common/Logging/Log.h"
 #include "Core/System.h"
 #include "VideoBackends/Software/CTRGPU.h"
+#include "VideoCommon/BPFunctions.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/FrameSkip.h"
 #include "VideoCommon/PixelShaderManager.h"
@@ -59,6 +60,7 @@ u32 s_num_unseen = 0;
 
 // Numbers of materials (with how often they are used in a row), EFB copies and clears.
 std::string s_order;
+std::string s_last_area;
 size_t s_last_material = 0;
 u32 s_repeats = 0;
 
@@ -74,6 +76,24 @@ void AddToOrder(const std::string& text)
   EndRepeats();
   if (s_order.size() < MAX_ORDER_LENGTH)
     s_order += text;
+}
+
+// Where the game's draws are cut off, if that has changed: at the scissor rectangle and at the
+// edges of the viewport, which can be elsewhere.
+void ReportArea()
+{
+  const BPFunctions::ScissorResult scissors = BPFunctions::ComputeScissorRects(
+      bpmem.scissorTL, bpmem.scissorBR, bpmem.scissorOffset, xfmem.viewport);
+  const BPFunctions::ScissorRect best = scissors.Best();
+  std::string area =
+      fmt::format(" area({},{}-{},{} view {:.0f},{:.0f}-{:.0f},{:.0f})", best.rect.left,
+                  best.rect.top, best.rect.right, best.rect.bottom,
+                  scissors.viewport_left - best.x_off, scissors.viewport_top - best.y_off,
+                  scissors.viewport_right - best.x_off, scissors.viewport_bottom - best.y_off);
+  if (area == s_last_area)
+    return;
+  AddToOrder(area);
+  s_last_area = std::move(area);
 }
 
 std::string DescribeSettings(const ReportedDraw& draw)
@@ -209,6 +229,7 @@ void Start()
 {
   s_materials.clear();
   s_order.clear();
+  s_last_area.clear();
   s_num_draws = s_num_unseen = s_repeats = 0;
   g_is_reporting = true;
 }
@@ -260,6 +281,7 @@ void ReportDraw(const ReportedDraw& draw)
     return;
   }
 
+  ReportArea();
   std::string settings = DescribeSettings(draw);
   size_t index = 0;
   while (index < s_materials.size() && s_materials[index].settings != settings)

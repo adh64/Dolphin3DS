@@ -6,7 +6,8 @@
 //
 // boot FIRM BUILD_FOLDER [OUT_FOLDER] [SECONDS] [BUTTONS] [GAME]
 //
-// Buttons are presses of 0.2 seconds, such as 3:A,4.5:START. The game is a .dol or .elf file.
+// Buttons are presses of 0.2 seconds, such as 3:A,4.5:START, or longer ones, such as 6:HOME:1. The
+// game is a .dol or .elf file.
 //
 // The build folder has the system's arm9.elf and arm11.elf, whose symbols tell where things are.
 // The out folder gets pictures of both screens and the files that are on the card at the end.
@@ -125,21 +126,30 @@ struct Press
 {
   double time;
   u32 button;
+  double length;
 };
+// The others have a bit each in the register for the buttons.
+constexpr u32 HOME = 12;
 
 static std::vector<Press> ReadPresses(const std::string& text)
 {
-  static constexpr const char* NAMES[] = {"A",  "B",    "SELECT", "START", "RIGHT", "LEFT",
-                                          "UP", "DOWN", "R",      "L",     "X",     "Y"};
+  static constexpr const char* NAMES[] = {"A",    "B", "SELECT", "START", "RIGHT", "LEFT", "UP",
+                                          "DOWN", "R", "L",      "X",     "Y",     "HOME"};
   std::vector<Press> presses;
   std::stringstream stream(text);
   for (std::string item; std::getline(stream, item, ',');)
   {
     const size_t colon = item.find(':');
-    for (u32 i = 0; i < 12; ++i)
+    double length = 0.2;
+    if (const size_t second = item.find(':', colon + 1); second != std::string::npos)
+    {
+      length = std::atof(item.c_str() + second + 1);
+      item.resize(second);
+    }
+    for (u32 i = 0; i < std::size(NAMES); ++i)
     {
       if (colon != std::string::npos && item.substr(colon + 1) == NAMES[i])
-        presses.push_back({std::atof(item.c_str()), i});
+        presses.push_back({std::atof(item.c_str()), i, length});
     }
   }
   return presses;
@@ -200,12 +210,18 @@ int main(int argc, char** argv)
   while (ok && !machine.restarted && machine.now < u64(seconds * SECOND))
   {
     machine.pad = 0xFFF;
+    bool home = false;
     for (const Press& press : presses)
     {
       const double passed = double(machine.now) / SECOND - press.time;
-      if (passed >= 0 && passed < 0.2)
+      if (passed < 0 || passed >= press.length)
+        continue;
+      if (press.button == HOME)
+        home = true;
+      else
         machine.pad &= ~(1u << press.button);
     }
+    machine.SetHomeButton(home);
     const bool is_crashing = crash_time != 0 && machine.now > u64(crash_time * SECOND);
     if (is_crashing && machine.cores[0]->mode == Arm::SYSTEM)
     {

@@ -456,34 +456,65 @@ private:
   std::string m_speeds;  // since the last report
 };
 
-// SELECT while a game runs: a tap makes the game faster, holding it down stops the game.
-class SelectButton
+// The HOME button while a game runs: a tap switches Boost on or off. Holding it down stops the
+// game. The 3DS's own system only tells that HOME was pressed, but not for how long, so there,
+// pressing it twice stops the game.
+class HomeButton
 {
 public:
   enum class Action
   {
     None,
-    Tap,
-    Hold,
+    Boost,
+    Stop,
   };
 
-  // After hidScanInput().
-  Action Update(u64 now)
+  HomeButton()
   {
+    aptSetHomeAllowed(false);
+    aptCheckHomePressRejected();  // forgets older ones
+  }
+  ~HomeButton() { aptSetHomeAllowed(true); }
+  HomeButton(const HomeButton&) = delete;
+  HomeButton& operator=(const HomeButton&) = delete;
+
+  static bool CanBeHeld() { return Common::CTR::Firm::IsBareMetal(); }
+
+  // After hidScanInput().
+  Action Update(u64 now) { return CanBeHeld() ? UpdateHeld(now) : UpdatePressed(now); }
+
+private:
+  Action UpdateHeld(u64 now)
+  {
+    using Common::CTR::Firm::KEY_HOME;
     constexpr u64 HOLD_TIME_MS = 800;
-    if ((hidKeysDown() & KEY_SELECT) != 0)
+    if ((hidKeysDown() & KEY_HOME) != 0)
       m_pressed_at = now;
     if (!m_pressed_at)
       return Action::None;
-    if ((hidKeysHeld() & KEY_SELECT) == 0)
+    if ((hidKeysHeld() & KEY_HOME) == 0)
     {
       m_pressed_at.reset();
-      return Action::Tap;
+      return Action::Boost;
     }
-    return now - *m_pressed_at >= HOLD_TIME_MS ? Action::Hold : Action::None;
+    return now - *m_pressed_at >= HOLD_TIME_MS ? Action::Stop : Action::None;
   }
 
-private:
+  Action UpdatePressed(u64 now)
+  {
+    constexpr u64 MAX_TIME_BETWEEN_MS = 600;
+    if (aptCheckHomePressRejected())
+    {
+      if (m_pressed_at)
+        return Action::Stop;
+      m_pressed_at = now;
+    }
+    if (!m_pressed_at || now - *m_pressed_at < MAX_TIME_BETWEEN_MS)
+      return Action::None;
+    m_pressed_at.reset();
+    return Action::Boost;
+  }
+
   std::optional<u64> m_pressed_at;
 };
 
@@ -527,6 +558,7 @@ public:
   {
     m_status.title = game.title;
     m_status.platform = game.platform;
+    m_status.can_hold_home = HomeButton::CanBeHeld();
     ShowActivity("Starting…");
   }
 
@@ -602,9 +634,9 @@ private:
     const u64 time = GetTimeWithoutFrame();
     if (time < MAX_TIME_WITHOUT_FRAME_MS)
       return {};
-    return fmt::format("The game hasn't shown a new picture for {} seconds. If it's frozen, hold "
-                       "SELECT to stop it. The file dolphin.log then says where it got stuck.",
-                       time / 1000);
+    return fmt::format("The game hasn't shown a new picture for {} seconds. If it's frozen, {} to "
+                       "stop it. The file dolphin.log then says where it got stuck.",
+                       time / 1000, HomeButton::CanBeHeld() ? "hold HOME" : "press HOME twice");
   }
 
   Core::System& m_system;
@@ -760,7 +792,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   u64 next_profile = osGetTime() + FIRST_PROFILE_MS;
   u64 last_tick = osGetTime();
   LoadReport load_report(get_progress());
-  SelectButton select_button;
+  auto home_button = std::make_optional<HomeButton>();
   const auto log_profile = [&](size_t num_trace_entries) {
     const auto trace = Dolphin3DS::TraceReport::Take(num_trace_entries);
     JitArm11::RequestProfile();
@@ -783,12 +815,12 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       continue;
     }
     hidScanInput();
-    const SelectButton::Action select = select_button.Update(osGetTime());
-    if (select == SelectButton::Action::Hold)
+    const HomeButton::Action home = home_button->Update(osGetTime());
+    if (home == HomeButton::Action::Stop)
       s_stop_requested = true;
     if (s_stop_requested)
       break;
-    if (select == SelectButton::Action::Tap && IsJitRunning(system) &&
+    if (home == HomeButton::Action::Boost && IsJitRunning(system) &&
         DrawCode::Skipper::GetState() != DrawCode::State::Recording)
     {
       // First, a report about the time before that, to compare it with the next one.
@@ -851,6 +883,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   Common::CTR::BackgroundLog::Stop();
   FrameSkip::s_max_skip = 0;
   monitor.reset();
+  home_button.reset();
   Dolphin3DS::Present::LeaveEmulationMode();
 
   if (const std::string problem = Dolphin3DS::Messages::GetNewestProblem();

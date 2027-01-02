@@ -56,7 +56,7 @@ missing.) Besides Dolphin's warnings and errors, it has these lines:
 | `Boost:` | When and why Boost watched the game, and how much that has helped |
 | `Drawing code:` | What it found each time. For the first few times, there are also the functions that can be left out, and everything it has seen in a compact form (`Tools/Dolphin3DS/draw-code.py` reads that) |
 | `Trace:` | What both of them did in the last few frames, with the time of each step |
-| `Picture:` | What was on the screen when you held SELECT to stop: what the game drew, in which order, and with which colours, lights, textures and blending |
+| `Picture:` | What was on the screen when you stopped the game: what the game drew, in which order, and with which colours, lights, textures and blending |
 | `Approximate colours:` | Effects that the 3DS GPU can't do exactly |
 | `EFB copy to` | A copy of the picture that the game needs in its memory. The game has to wait for the video core before each of these |
 | `Invalid read`, `Invalid write` | The game used an address where there's nothing, so the emulator has probably made a mistake somewhere before. With the place in the game's code, the CPU's registers, the functions that led there, their code and the memory around it |

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -965,6 +966,21 @@ const PixelProgram& GetPixelProgram()
   return entry.program;
 }
 
+// The columns (or rows) of the target whose centres are inside the viewport. Each of them stands
+// for two of the EFB's.
+static std::pair<int, int> GetVisiblePart(float start, float end)
+{
+  constexpr float SIZE = TARGET_SIZE * 2;
+  const auto round = [](float position) {
+    // (Zero for what isn't a number.)
+    return static_cast<int>(std::ceil((std::fmin(std::fmax(position, 0.0f), SIZE) - 1) / 2));
+  };
+  return {round(start), round(end)};
+}
+
+// The scissor rectangle and the viewport in one. Triangles end at the edge of the viewport, which
+// some games rely on: Sonic Adventure 2 draws shadows into a corner of the EFB, copies it, and only
+// clears that corner.
 DrawArea GetDrawArea()
 {
   DrawArea area;
@@ -973,10 +989,14 @@ DrawArea GetDrawArea()
   if (scissors.rectangles.empty())
     return area;
   const BPFunctions::ScissorRect best = scissors.Best();
-  const int x0 = std::clamp(best.rect.left / 2, 0, TARGET_SIZE);
-  const int x1 = std::clamp((best.rect.right + 1) / 2, 0, TARGET_SIZE);
-  const int y0 = std::clamp(best.rect.top / 2, 0, TARGET_SIZE);
-  const int y1 = std::clamp((best.rect.bottom + 1) / 2, 0, TARGET_SIZE);
+  const auto [left, right] =
+      GetVisiblePart(scissors.viewport_left - best.x_off, scissors.viewport_right - best.x_off);
+  const auto [top, bottom] =
+      GetVisiblePart(scissors.viewport_top - best.y_off, scissors.viewport_bottom - best.y_off);
+  const int x0 = std::clamp(best.rect.left / 2, left, TARGET_SIZE);
+  const int x1 = std::clamp((best.rect.right + 1) / 2, 0, right);
+  const int y0 = std::clamp(best.rect.top / 2, top, TARGET_SIZE);
+  const int y1 = std::clamp((best.rect.bottom + 1) / 2, 0, bottom);
   if (x1 <= x0 || y1 <= y0)
     return area;
   area.visible = true;

@@ -125,7 +125,7 @@ If it stops during the start or shows a crash screen, take a photo of the top sc
 ## Boost
 
 A game prepares every frame down to the last polygon, also those that Dolphin3DS doesn't show. Boost saves
-that work. To switch it on, **tap SELECT** while a game runs:
+that work. To switch it on, **tap HOME** while a game runs:
 
 1. The game stands still for some seconds, while Dolphin3DS watches what each of its functions does.
 2. After that, the functions that only draw are left out in every frame that isn't shown.
@@ -134,7 +134,7 @@ Each part of a game has drawing code of its own, so Boost watches again when it 
 why the game stands still a few more times at first. Boost remembers what it has learned about each game, and
 that it's on.
 
-If something goes wrong with it, tap SELECT again to switch it off.
+If something goes wrong with it, tap HOME again to switch it off.
 
 ## Controls
 
@@ -147,17 +147,18 @@ If something goes wrong with it, tap SELECT again to switch it off.
 | L | L | Z |
 | R | R | C |
 | ZL | Z | − |
+| SELECT | | − |
 | ZR | Z | HOME |
 | START | START | + |
 | D-Pad | D-Pad | D-Pad |
 | Circle Pad | Control Stick | Nunchuk stick |
 | C-Stick | C-Stick | Flick it to shake |
 | Touch screen | | Pointer |
-| **SELECT, a tap** | **[Boost](#boost)** | **[Boost](#boost)** |
-| **SELECT, held** | **Back to the game list** | **Back to the game list** |
+| **HOME, a tap** | **[Boost](#boost)** | **[Boost](#boost)** |
+| **HOME, held** (`.firm`) or **pressed twice** (`.cia`) | **Back to the game list** | **Back to the game list** |
 
-Hold SELECT before you turn the console off: that's when the game's compiled code goes to the SD card, which
-can take a few seconds.
+Go back to the game list before you turn the console off: that's when the game's compiled code goes to the SD
+card, which can take a few seconds. In the game list of the `.cia`, HOME opens the HOME Menu as usual.
 
 You can change the controls in `Config/GCPadNew.ini` and `Config/WiimoteNew.ini`.
 
@@ -192,7 +193,7 @@ Press **X** in the game list. Dolphin3DS remembers your choices.
 
 | Problem | What to try |
 | --- | --- |
-| Something goes wrong with Boost | Tap **SELECT** again to switch it off. If the game doesn't get that far any more, delete the folder `sdmc:/3ds/Dolphin/Cache/Boost/`. |
+| Something goes wrong with Boost | Tap **HOME** again to switch it off. If the game doesn't get that far any more, delete the folder `sdmc:/3ds/Dolphin/Cache/Boost/`. |
 | A game crashes, freezes or behaves strangely | Set **Game code** to `JIT, compatible` in the [settings](#settings). |
 | A game goes wrong every time, but it didn't before | Delete the folder `sdmc:/3ds/Dolphin/Cache/JIT/`. Dolphin3DS compiles the game's code again. |
 | Something looks wrong | Set **Graphics** to `3DS GPU, compatible`. If it's still wrong, `Software` shows whether the 3DS GPU is to blame. |
@@ -201,7 +202,7 @@ Press **X** in the game list. Dolphin3DS remembers your choices.
 | A button press gets lost | Hold it a little longer. A quick tap can fall between two of the game's looks at the controller. |
 | It says that there isn't enough memory | It only runs on a **New** 3DS, New 3DS XL or New 2DS XL. |
 
-**Reporting a problem:** hold SELECT while you can see it. That stops the game and writes a report
+**Reporting a problem:** stop the game with [HOME](#controls) while you can see it. That also writes a report
 into `sdmc:/3ds/Dolphin/Cache/Logs/dolphin.log`: what the game and the 3DS were doing, what Boost
 found, and, after a crash or a freeze, in which piece of the game's code it happened. Copy that file
 before you open Dolphin3DS again, because each start deletes the old one. Then open an

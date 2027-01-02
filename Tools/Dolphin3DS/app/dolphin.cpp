@@ -485,7 +485,17 @@ int GetSoundCore()
 
 bool Firm::IsBareMetal()
 {
-  return false;
+  return Console::IsBareMetal();
+}
+
+std::string Firm::DescribeDisplays()
+{
+  return "none";
+}
+
+std::string Firm::DescribeMemory()
+{
+  return "none";
 }
 
 size_t GetLargeBlockTotal()

@@ -134,8 +134,8 @@ static void WriteControllerProfile(const std::string& path, const std::string& s
     ERROR_LOG_FMT(COMMON, "Dolphin3DS: could not write {}", path);
 }
 
-// Maps the 3DS controls (InputCommon/ControllerInterface/CTR) to GameCube controller 1. SELECT is
-// kept free for Dolphin3DS itself.
+// Maps the 3DS controls (InputCommon/ControllerInterface/CTR) to GameCube controller 1. HOME
+// is kept free for Dolphin3DS itself.
 static void WriteDefaultGCPadProfile()
 {
   WriteControllerProfile(File::GetUserPath(F_GCPADCONFIG_IDX), "GCPad1",
@@ -168,8 +168,11 @@ static void WriteDefaultGCPadProfile()
                          });
 }
 
+// (Until version 2 of the defaults, it was only ZL.)
+constexpr const char* MINUS_BUTTONS = "Select | ZL";
+
 // Emulated Wii Remote 1 with a Nunchuk. The touch screen is the pointer, the C-Stick (New 3DS nub)
-// shakes the remote. SELECT is kept free for Dolphin3DS itself.
+// shakes the remote. HOME is kept free for Dolphin3DS itself.
 static void WriteDefaultWiimoteProfile()
 {
   WriteControllerProfile(File::GetUserPath(F_WIIPADCONFIG_IDX), "Wiimote1",
@@ -180,7 +183,7 @@ static void WriteDefaultWiimoteProfile()
                              {"Buttons/B", "B"},
                              {"Buttons/1", "X"},
                              {"Buttons/2", "Y"},
-                             {"Buttons/-", "ZL"},
+                             {"Buttons/-", MINUS_BUTTONS},
                              {"Buttons/+", "Start"},
                              {"Buttons/Home", "ZR"},
                              {"D-Pad/Up", "`D-Pad Up`"},
@@ -215,6 +218,19 @@ static void WriteMissingControls()
     WriteDefaultGCPadProfile();
   if (!settings->Exists({Config::System::WiiPad, "Wiimote1", "Device"}))
     WriteDefaultWiimoteProfile();
+}
+
+// Takes the minus button over into the controls of earlier builds, if it hasn't been changed.
+static void UpdateMinusButton()
+{
+  const std::string path = File::GetUserPath(F_WIIPADCONFIG_IDX);
+  Common::IniFile ini;
+  std::string buttons;
+  if (!ini.Load(path) || !ini.GetIfExists("Wiimote1", "Buttons/-", &buttons) || buttons != "ZL")
+    return;
+  ini.GetOrCreateSection("Wiimote1")->Set("Buttons/-", std::string(MINUS_BUTTONS));
+  if (!ini.Save(path))
+    ERROR_LOG_FMT(COMMON, "Dolphin3DS: could not write {}", path);
 }
 
 static void SetDefaults()
@@ -270,22 +286,27 @@ static void SetDefaults()
 void ApplyDefaultsOnce()
 {
   // Another one if existing settings have to change, too.
-  constexpr int CURRENT_VERSION = 1;
+  constexpr int CURRENT_VERSION = 2;
   // These files said so in earlier builds: one for each time that defaults were added.
   constexpr const char* OLD_MARKERS[] = {"Dolphin3DS.defaults-v2", "Dolphin3DS.speed-v1",
                                          "Dolphin3DS.speed-v2", "Dolphin3DS.jit-v1",
                                          "Dolphin3DS.input-v3"};
-  if (Config::Get(DEFAULTS_VERSION) == CURRENT_VERSION)
+  const int version = Config::Get(DEFAULTS_VERSION);
+  if (version == CURRENT_VERSION)
   {
     WriteMissingControls();
     return;
   }
 
-  const bool has_settings = std::ranges::all_of(
-      OLD_MARKERS, [](const char* name) { return File::Exists(ConfigDir() + name); });
+  const bool has_markers = version == 0 && std::ranges::all_of(OLD_MARKERS, [](const char* name) {
+                             return File::Exists(ConfigDir() + name);
+                           });
+  const bool has_settings = version != 0 || has_markers;
   if (has_settings)
   {
-    if (!Config::Get(Config::MAIN_JIT_CALLING_CONVENTION))  // the compatible JIT of old builds
+    UpdateMinusButton();
+    if (has_markers &&
+        !Config::Get(Config::MAIN_JIT_CALLING_CONVENTION))  // the compatible JIT of old builds
       SetGameCode(GameCode::CompatibleJit);
     WriteMissingControls();
   }

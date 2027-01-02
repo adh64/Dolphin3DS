@@ -1195,8 +1195,23 @@ static int TestCompare(u32 cases, u32 seed, u32 show)
         p[5] = -0.8f;
       }
     }
-    // Dolphin's software renderer cuts triangles off at the edge of the viewport. The GameCube
-    // doesn't, and neither does the new code: games set the scissor for that.
+    // Triangles are cut off at the edge of the viewport. Where that is in the middle of a pixel,
+    // the two renderers may differ, so either there are only whole ones, or the scissor is inside.
+    if (c.primitive < Primitive::GX_DRAW_LINES && R(2) == 0)
+    {
+      auto& vp = xfmem.viewport;
+      const auto round_edges = [](float* center, float* half_size, float offset) {
+        const float half = std::max(std::round(std::fabs(*half_size) / 2), 1.0f) * 2;
+        *center = std::round((*center - offset - half) / 2) * 2 + offset + half;
+        *half_size = std::copysign(half, *half_size);
+      };
+      round_edges(&vp.xOrig, &vp.wd, 342);
+      round_edges(&vp.yOrig, &vp.ht, 342);
+      bpmem.scissorTL.x = bpmem.scissorTL.y = 342;
+      bpmem.scissorBR.x = 342 + EFB_WIDTH - 1;
+      bpmem.scissorBR.y = 342 + EFB_HEIGHT - 1;
+    }
+    else
     {
       const auto& vp = xfmem.viewport;
       // It cuts lines off before it makes them wider.

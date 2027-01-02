@@ -109,6 +109,11 @@ def has_room_for_code(card):
     return size is not None and int(size[1]) >= 16 * 1024
 
 
+def has_used_home(card):
+    log = next(card.rglob("DOLPHIN.LOG"), None)
+    return log is not None and b"Boost" in log.read_bytes()
+
+
 def has_crashed(output):
     return re.search(r"3ds/dolphin/crash\.txt", output, re.IGNORECASE) is not None
 
@@ -189,6 +194,15 @@ def tests(programs, guests, elf, scale, seed):
         program("jit", "loops", str(seed + 1000 * i), count(250), path, settings=settings)
         for path in loops
         for i, settings in enumerate(LOOPS_SETTINGS)
+    ]
+
+    # The report about what has taken the time.
+    report = programs.parent / "report.txt"
+    yield "jit-report", [
+        program(
+            "jit", systems[0], settings=limits | {"TIERS": "1", "REPORT": str(report)},
+            check=lambda output: "events: timing" in report.read_text(),
+        )
     ]
 
     yield "jit-time", [program("jit", "time", count(20000), seeds[0])]
@@ -287,6 +301,11 @@ def tests(programs, guests, elf, scale, seed):
             )
             for i in range(4)
         ],
+        # HOME switches Boost on, and then stops the game.
+        program(
+            "boot", firm, firm_build, out / "home", "12", "2.5:A,4:HOME,5.5:HOME:1.2,11:START",
+            screen, check=lambda output: has_left(output) and has_used_home(out / "home"),
+        ),
         program(
             "boot", firm, firm_build, out / "crash", "4.5", "2.5:A", screen,
             settings={"CRASH": "3.5"},

@@ -28,12 +28,18 @@ void Start(std::function<void()> script);
 
 // These are for the script.
 
+// Goes on as if the app ran without the 3DS's own system. (The screens stay as they are.)
+void SetBareMetal(bool is_bare_metal);
+bool IsBareMetal();
+
 // Lets the app go on for some frames with these buttons held down.
 void Hold(u32 keys, int frames);
 void Wait(int frames);
 // Presses buttons for a moment, or touches the bottom screen.
 void Press(u32 keys);
 void Touch(int x, int y);
+// The HOME button: goes to the HOME Menu, unless the app has it for itself.
+void PressHome(int frames = 3);
 // Goes to the HOME Menu and back, which leaves nothing on the screens.
 void GoHome();
 // Closes the app in the HOME Menu.

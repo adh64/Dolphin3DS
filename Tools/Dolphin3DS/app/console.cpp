@@ -17,6 +17,8 @@
 #include <thread>
 #include <utility>
 
+#include "Common/CTR/Firm.h"
+
 namespace Console
 {
 namespace
@@ -54,6 +56,9 @@ std::thread s_script;
 
 std::atomic<bool> s_is_closed = false;
 aptHookCookie* s_apt_hook = nullptr;
+std::atomic<bool> s_is_home_allowed{true};
+std::atomic<bool> s_is_home_rejected{false};
+std::atomic<bool> s_is_bare_metal{false};
 
 // Milliseconds.
 std::atomic<u64> s_time = 3'900'000'000'000;
@@ -150,6 +155,33 @@ void Touch(int x, int y)
   s_touch.px = x;
   s_touch.py = y;
   Press(KEY_TOUCH);
+}
+
+void SetBareMetal(bool is_bare_metal)
+{
+  s_is_bare_metal = is_bare_metal;
+}
+
+bool IsBareMetal()
+{
+  return s_is_bare_metal;
+}
+
+void PressHome(int frames)
+{
+  if (s_is_bare_metal)
+  {
+    Hold(Common::CTR::Firm::KEY_HOME, frames);
+    Wait(2);
+    return;
+  }
+  if (!s_is_home_allowed)
+  {
+    s_is_home_rejected = true;
+    Wait(frames);
+    return;
+  }
+  GoHome();
 }
 
 void GoHome()
@@ -392,6 +424,16 @@ void hidTouchRead(touchPosition* touch)
 bool aptMainLoop()
 {
   return !s_is_closed;
+}
+
+void aptSetHomeAllowed(bool allowed)
+{
+  s_is_home_allowed = allowed;
+}
+
+bool aptCheckHomePressRejected()
+{
+  return s_is_home_rejected.exchange(false);
 }
 
 bool aptShouldClose()

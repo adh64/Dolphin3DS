@@ -745,6 +745,16 @@ std::string CoreTimingManager::DescribeEventCounts()
     fmt::format_to(std::back_inserter(text), " {} {}", name, count);
   return text;
 }
+
+std::string_view CoreTimingManager::GetEventName(u32 address) const
+{
+  for (const auto& [name, type] : m_event_types)
+  {
+    if (static_cast<u32>(reinterpret_cast<uintptr_t>(&type)) == address)
+      return name;
+  }
+  return "timing";
+}
 #endif
 
 std::string CoreTimingManager::GetScheduledEventsSummary() const

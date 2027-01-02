@@ -115,8 +115,8 @@ Three others aren't part of `run-tests.py`, as there's no simple right or wrong 
 
 - `gpu pixels CASES SEED` compares the colours of random materials with Dolphin's. The 3DS GPU can't do all
   that a GameCube can, so a few of them are only close.
-- `gpu materials 300 < dolphin.log` does that with the materials of a real game. Hold SELECT in the game until
-  it stops, and the log has them.
+- `gpu materials 300 < dolphin.log` does that with the materials of a real game. Stop the game with HOME,
+  and the log has them.
 - `frameskip` shows what the automatic frame skipping does with different loads.
 
 ## How fast is it?

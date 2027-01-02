@@ -168,6 +168,8 @@ public:
 #ifdef __3DS__
   // How often each event has happened since the last call of this, the most frequent ones first.
   std::string DescribeEventCounts();
+  // The name of the event type at an address, or "timing" if there is none.
+  std::string_view GetEventName(u32 address) const;
 #endif
 
   void AdjustEventQueueTimes(u32 new_ppc_clock, u32 old_ppc_clock);

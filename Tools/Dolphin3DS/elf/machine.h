@@ -44,6 +44,12 @@ public:
   // Of the system, the ARM9's with "9:" in front, and Dolphin's with "D:".
   std::map<std::string, u32> symbols;
   u32 pad = 0xFFF;  // Low bits are pressed buttons.
+  void SetHomeButton(bool is_pressed)
+  {
+    if (is_pressed != m_is_home_pressed)
+      m_power_events |= is_pressed ? 1u << 2 : 1u << 3;
+    m_is_home_pressed = is_pressed;
+  }
   bool restarted = false;
   std::string failure;
   std::vector<Arm*> cores;  // The last one is the ARM9.
@@ -1047,6 +1053,9 @@ private:
     u32 count = 0;
   };
   I2cBus m_i2c[3];
+  // The power chip's events, which are gone once they have been read.
+  u32 m_power_events = 0;
+  bool m_is_home_pressed = false;
   static u32 GetBus(u32 offset) { return offset == 0x161000 ? 0 : offset == 0x144000 ? 1 : 2; }
   u32 ReadI2c(u32 offset) { return Reg(offset); }
   void RunI2c(u32 offset, u32& reg)
@@ -1094,6 +1103,13 @@ private:
       static constexpr u8 CLOCK[] = {0x12, 0x34, 0x09, 0x05, 0x01, 0x01, 0x27};
       if (bus.position >= 0x30 && bus.position < 0x37)
         return CLOCK[bus.position - 0x30];
+      if (bus.position >= 0x10 && bus.position < 0x14)
+      {
+        const u32 shift = (bus.position - 0x10) * 8;
+        const u8 events = u8(m_power_events >> shift);
+        m_power_events &= ~(0xFFu << shift);
+        return events;
+      }
       if (bus.position == 0x0B)
         return 80;  // Battery
       if (bus.position == 0x7F)

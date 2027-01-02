@@ -326,9 +326,10 @@ std::array<u32, Common::CTR::CpuProfile::NUM_ACTIVITIES> Common::CTR::CpuProfile
   return {1};
 }
 
+// A sample can have the detail of another activity, so this isn't the address of an event.
 std::vector<Common::CTR::CpuProfile::Detail> Common::CTR::CpuProfile::GetDetails()
 {
-  return {};
+  return {{Activity::Events, 0x10, 1}};
 }
 
 std::string Common::CTR::CpuProfile::DescribeEvents(Core)

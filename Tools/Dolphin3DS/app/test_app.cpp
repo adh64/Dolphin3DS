@@ -152,9 +152,17 @@ void StartGame(int from, int to)
 
 void StopGame()
 {
-  Hold(KEY_SELECT, 60);
+  if (Console::IsBareMetal())
+  {
+    PressHome(60);
+  }
+  else
+  {
+    PressHome(10);
+    PressHome(10);
+  }
   Wait(5);
-  Check(!Emulator::IsRunning(), "Holding SELECT has to stop the game");
+  Check(!Emulator::IsRunning(), "HOME has to stop the game");
 }
 
 void CheckHomeMenu()
@@ -186,7 +194,7 @@ void TestFirstStart()
     Press(KEY_START);
   });
   const std::string ini = Read(ROOT + "Config/Dolphin.ini");
-  Check(ini.contains("CPUThread = True") && ini.contains("DefaultsVersion = 1"),
+  Check(ini.contains("CPUThread = True") && ini.contains("DefaultsVersion = 2"),
         "The first start has to write the defaults into Dolphin.ini");
   Check(Read(ROOT + "Config/GCPadNew.ini").contains("Buttons/A = A\n") &&
             Read(ROOT + "Config/WiimoteNew.ini").contains("Nunchuk/Buttons/C = R\n"),
@@ -418,31 +426,33 @@ void TestSettings()
   });
 }
 
-void TestPlaying()
+void TestPlaying(bool is_bare_metal)
 {
-  Run("Playing", [] {
+  Run(is_bare_metal ? "Playing on bare metal" : "Playing", [is_bare_metal] {
     using DrawCode::Skipper;
     using DrawCode::State;
     Wait(2);
+    Console::SetBareMetal(is_bare_metal);
     StartGame(0, SONIC_ADVENTURE);
     Check(Emulator::IsRunning() && Emulator::GetGame().ends_with("sonic.iso"),
           "A has to start the selected game");
     SavePicture("playing-start");
     Wait(400);
     SavePicture("playing");
-    Press(KEY_SELECT);
+    PressHome();
     Wait(60);
-    Check(Skipper::GetState() == State::Recording, "SELECT has to switch Boost on");
+    Check(Skipper::GetState() == State::Recording, "HOME has to switch Boost on");
     SavePicture("playing-learning");
     Wait(300);
     Check(Skipper::GetState() == State::On, "Boost has to be on");
     SavePicture("playing-boost");
-    Press(KEY_SELECT);
+    PressHome();
     Wait(60);
-    Check(Skipper::GetState() == State::Off, "SELECT has to switch Boost off");
+    Check(Skipper::GetState() == State::Off, "HOME has to switch Boost off");
     // Other buttons are for the game.
-    Hold(KEY_START | KEY_A | KEY_B | KEY_X, 100);
-    Check(Emulator::IsRunning(), "Only SELECT may stop the game");
+    Hold(KEY_START | KEY_A | KEY_B | KEY_X | KEY_SELECT, 100);
+    Check(Emulator::IsRunning() && Skipper::GetState() == State::Off,
+          "Only HOME may stop the game");
     const std::vector<u32> top = GetPixels(GFX_TOP);
     GoHome();
     Check(top == GetPixels(GFX_TOP), "The top screen has to be the game's again");
@@ -594,6 +604,30 @@ void TestOldSdCard()
         "Settings that Dolphin3DS doesn't know have to stay");
 }
 
+// Since version 2 of the defaults, SELECT is the Wii Remote's minus button, too.
+void TestMinusButton()
+{
+  const std::string dolphin_ini = "[Core]\nCPUThread = True\nFastDiscSpeed = False\n"
+                                  "[Dolphin3DS]\nDefaultsVersion = 1\n";
+  for (const auto& [before, after] :
+       {std::pair{"Buttons/- = ZL", "Buttons/- = Select | ZL"}, {"Buttons/- = X", "Buttons/- = X"}})
+  {
+    Write(ROOT + "Config/Dolphin.ini", dolphin_ini);
+    Write(ROOT + "Config/WiimoteNew.ini",
+          fmt::format("[Wiimote1]\nDevice = CTR/0/Nintendo 3DS\nButtons/A = B\n{}\n", before));
+    Run("Controls of an earlier build", [] {
+      Wait(2);
+      Check(!Config::Get(Config::MAIN_FAST_DISC_SPEED), "The settings have to stay");
+      Press(KEY_START);
+    });
+    const std::string controls = Read(ROOT + "Config/WiimoteNew.ini");
+    Check(controls.contains(after) && controls.contains("Buttons/A = B"),
+          "The minus button has to be updated, and nothing else");
+    Check(Read(ROOT + "Config/Dolphin.ini").contains("DefaultsVersion = 2"),
+          "The new version has to be in Dolphin.ini");
+  }
+}
+
 // The SD card as the very first builds have left it.
 void TestVeryOldSdCard()
 {
@@ -648,9 +682,11 @@ int main(int argc, char** argv)
   TestGameList();
   TestLog();
   TestSettings();
-  TestPlaying();
+  TestPlaying(false);
+  TestPlaying(true);
   TestProblems();
   TestOldSdCard();
+  TestMinusButton();
   TestVeryOldSdCard();
   std::printf("%d failures\n", GetNumFailures());
   return GetNumFailures() == 0 ? 0 : 1;
