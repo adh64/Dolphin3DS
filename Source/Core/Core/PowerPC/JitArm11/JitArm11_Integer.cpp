@@ -302,7 +302,46 @@ void JitArm11::FinishSum(u32 rd, bool is_address, const LazyValue& a, const Oper
     m_regs.offset[rd] = kept_offset;
 }
 
-// d = a * value
+// d = a * b, or the high word of that. Changes R2, R3, s0 and the flags.
+//
+// A New 3DS loses the result of a multiplication now and then: the register keeps what it had
+// before. That happens shortly after an instruction that has to wait for memory, which Cemu3DS's
+// tests on a New 3DS have shown. So everything is multiplied twice, and once more if the results
+// differ. (Other calculations aren't affected, and neither are those of the FPU.)
+void JitArm11::EmitProduct(Product product, Reg d, Reg a, Reg b)
+{
+  const auto multiply = [&](Reg result, Cond cond = CC_AL) {
+    if (product == Product::Low)
+      MUL(result, a, b, cond);
+    else if (product == Product::SignedHigh)
+      SMULL(R2, result, a, b, cond);
+    else
+      UMULL(R2, result, a, b, cond);
+  };
+  const bool is_separate = d != a && d != b;
+  if (is_separate || product == Product::Low)
+  {
+    const Reg first = product == Product::Low ? R2 : R3;
+    const Reg second = is_separate ? d : R3;
+    multiply(first);
+    multiply(second);
+    TEQ(first, Op(second));
+    multiply(second, CC_NE);
+    if (second != d)
+      MOV(d, Op(second));
+    return;
+  }
+  // Both words need a register, and a and b have to stay until the end.
+  multiply(R3);
+  VMOV_R_to_S(0, R3);
+  multiply(R3);
+  VMOV_S_to_R(R2, 0);
+  TEQ(R2, Op(R3));
+  multiply(R3, CC_NE);
+  MOV(d, Op(R3));
+}
+
+// d = a * value. Changes R1, and what EmitProduct() does.
 void JitArm11::EmitMultiply(Reg d, Reg a, u32 value)
 {
   if (value == 0)
@@ -325,7 +364,7 @@ void JitArm11::EmitMultiply(Reg d, Reg a, u32 value)
   else
   {
     MOVI2R(R1, value);
-    MUL(d, a, R1);
+    EmitProduct(Product::Low, d, a, R1);
     return;
   }
   if (shift != 0)
@@ -582,12 +621,10 @@ bool JitArm11::CompileInteger(UGeckoInstruction inst)
     const Reg a = ReadGuest(inst.RA, R0);
     const Reg b = ReadGuest(inst.RB, R1);
     const Reg d = DestGuest(inst.RD, R0);
-    if (inst.SUBOP10 == 235)
-      MUL(d, a, b);
-    else if (inst.SUBOP10 == 75)
-      SMULL(R2, d, a, b);
-    else
-      UMULL(R2, d, a, b);
+    EmitProduct(inst.SUBOP10 == 235 ? Product::Low :
+                inst.SUBOP10 == 75  ? Product::SignedHigh :
+                                      Product::UnsignedHigh,
+                d, a, b);
     FinishResult(inst.RD, d, inst.Rc);
     return true;
   }
@@ -736,12 +773,12 @@ bool JitArm11::CompileInteger(UGeckoInstruction inst)
 
 // --- Short skips ---
 
+// (Multiplications can't, as EmitProduct() changes the flags.)
 bool JitArm11::CanRunConditionally(UGeckoInstruction inst)
 {
   u32 dest = inst.RA;
   switch (inst.OPCD)
   {
-  case 7:   // mulli
   case 14:  // addi
   case 15:  // addis
     dest = inst.RD;
@@ -763,7 +800,6 @@ bool JitArm11::CanRunConditionally(UGeckoInstruction inst)
     {
     case 40:   // subf
     case 104:  // neg
-    case 235:  // mullw
     case 266:  // add
       dest = inst.RD;
       break;

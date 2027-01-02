@@ -425,6 +425,7 @@ FrameStart WaitForGpu()
   if (aptShouldClose() || s_num_parts == 0)
     return FrameStart::Dead;
 
+  ++g_num_gpu_resets;
   ERROR_LOG_FMT(VIDEO, "The 3DS GPU got stuck. Starting it again...");
   const bool is_drawing = IsDrawing();
   const u32 part = GetCurrentPart();

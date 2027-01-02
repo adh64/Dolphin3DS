@@ -58,6 +58,16 @@ static __attribute__((noinline, target("arm"))) u32 FlushLinesCallback(const New
   return 0;
 }
 
+// Runs in supervisor mode: the first half of FlushLinesCallback().
+static __attribute__((noinline, target("arm"))) u32 CleanLinesCallback(const NewCode* code)
+{
+  const u32 zero = 0;
+  for (u32 line = code->begin; line < code->end; line += LINE_SIZE)
+    asm volatile("mcr p15, 0, %0, c7, c10, 1" : : "r"(line) : "memory");
+  asm volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(zero) : "memory");
+  return 0;
+}
+
 // Runs in supervisor mode: drain the write buffer, invalidate the whole instruction cache and the
 // branch target cache, then flush the prefetch buffer. (The same sequence ctr64 uses on hardware.)
 static __attribute__((noinline, target("arm"))) u32 InvalidateICacheCallback(void*)
@@ -85,6 +95,23 @@ static void InvalidateICacheRange(u32 address, u32 size)
   register u32 r0 asm("r0") = address;
   register u32 r1 asm("r1") = size;
   asm volatile("svc 0x93" : "+r"(r0) : "r"(r1) : "r2", "r3", "r12", "memory");
+}
+
+void CleanCode(const void* begin, const void* end)
+{
+  const u32 start = reinterpret_cast<u32>(begin) & ~(LINE_SIZE - 1);
+  const u32 stop = (reinterpret_cast<u32>(end) + LINE_SIZE - 1) & ~(LINE_SIZE - 1);
+  if (stop <= start)
+    return;
+  if (s_flushes_lines)
+  {
+    const NewCode code{start, stop, {}};
+    CallSupervisor(&CleanLinesCallback, &code);
+  }
+  else
+  {
+    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, start, stop - start);
+  }
 }
 
 void FlushCode(const void* begin, const void* end, std::span<u8* const> patches)

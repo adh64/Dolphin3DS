@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -19,8 +20,11 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include "Common/Assert.h"
+#include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
+#include "Core/Config/GraphicsSettings.h"
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
 #include "VideoBackends/Software/CTRGPU.h"
@@ -1214,7 +1218,8 @@ std::array<float, NUM_MATRIX_ROWS * 4> MakeTestMatrices()
   return matrices;
 }
 
-void DrawTestShape(const TestShape& shape, const float* matrices)
+// Sets everything for a shape but its vertices.
+void PrepareTestShape(const TestShape& shape, const float* matrices)
 {
   FragmentOps ops;
   ops.depth_test = true;
@@ -1257,6 +1262,11 @@ void DrawTestShape(const TestShape& shape, const float* matrices)
   if (shape.layout.matrix_indices)
     SetMatrixRows(matrices, 0);
   FlushPendingDraws();
+}
+
+void DrawTestShape(const TestShape& shape, const float* matrices)
+{
+  PrepareTestShape(shape, matrices);
 
   constexpr int CORNERS[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
   u8* out = g_draw_memory.vertices + g_draw_memory.vertex_pos;
@@ -1384,7 +1394,145 @@ bool RunTest(DrawProgram program)
   return ok;
 }
 
+// ---- How the GPU reads vertices ----
+
+// The lowest byte of GPUREG_POST_VERTEX_CACHE_NUM decides how it does that. It isn't documented.
+// The GPU starts with 4, and with 16 it reads vertices in main memory faster, which is known from
+// Cemu3DS's tests on a New 3DS. So this tries it, and only uses it if that's true here, too.
+enum class VertexReading : u8
+{
+  Normal = 4,
+  Fast = 16,
+};
+
+void WriteVertexReading(VertexReading reading)
+{
+  CommandWriter().Write(GPUREG_POST_VERTEX_CACHE_NUM, u32(reading), 1);
+}
+
+// A grid of points, each with a colour of its own. In one of them, neighbours follow each other in
+// memory, like in most models, and in the other one they are far apart.
+constexpr u32 GRID_SIZE = 48;
+constexpr u32 NUM_GRID_POINTS = GRID_SIZE * GRID_SIZE;
+constexpr u32 NUM_GRID_INDICES = (GRID_SIZE - 1) * (GRID_SIZE - 1) * 6;
+constexpr u32 GRID_STEPS[] = {1, 1009};  // Nothing that NUM_GRID_POINTS can be divided by.
+constexpr u32 GRID_ROUNDS = 4;
+
+void DrawTestGrid(u32 step)
+{
+  constexpr TestShape SHAPE{.name = "grid",
+                            .cell = 0,
+                            .layout = SHORT_LAYOUT,
+                            .source = GPU_PRIMARY_COLOR,
+                            .cull = GPU_CULL_NONE,
+                            .depth = 0.5f,
+                            .w = 1.0f,
+                            .set_up = [](VertexUniforms* uniforms, VertexShading*) {
+                              // The whole grid is as large as two cells.
+                              for (int row = 0; row < 2; ++row)
+                                uniforms->transform[row][row] *= 20.0f / (GRID_SIZE - 1);
+                            }};
+  PrepareTestShape(SHAPE, nullptr);
+
+  struct Point
+  {
+    s16 position[4];
+    u8 color[4];
+  };
+  Point* const points = reinterpret_cast<Point*>(g_draw_memory.vertices + g_draw_memory.vertex_pos);
+  ASSERT(s_stride == sizeof(Point));
+  const auto place = [step](u32 x, u32 y) { return (y * GRID_SIZE + x) * step % NUM_GRID_POINTS; };
+  for (u32 y = 0; y < GRID_SIZE; ++y)
+  {
+    for (u32 x = 0; x < GRID_SIZE; ++x)
+      points[place(x, y)] = {{s16(x), s16(y), 0, 1}, {u8(x * 5), u8(y * 5), u8(x * y), 255}};
+  }
+  g_draw_memory.vertex_pos += NUM_GRID_POINTS * sizeof(Point);
+  const u32 first_index = g_draw_memory.index_pos;
+  const u32 first_point = s_num_vertices;
+  for (u32 y = 0; y + 1 < GRID_SIZE; ++y)
+  {
+    for (u32 x = 0; x + 1 < GRID_SIZE; ++x)
+    {
+      const u32 corners[] = {place(x, y), place(x + 1, y), place(x + 1, y + 1), place(x, y + 1)};
+      for (const u32 corner : {0, 1, 2, 0, 2, 3})
+        g_draw_memory.indices[g_draw_memory.index_pos++] = u16(first_point + corners[corner]);
+    }
+  }
+  s_num_vertices += NUM_GRID_POINTS;
+  for (u32 round = 0; round < GRID_ROUNDS; ++round)
+  {
+    DrawTriangles(g_draw_memory.vertices + s_base, g_draw_memory.indices + first_index,
+                  NUM_GRID_INDICES);
+  }
+}
+
+struct ReadingResult
+{
+  u64 ticks = std::numeric_limits<u64>::max();
+  std::array<u32, std::size(GRID_STEPS)> pictures{};  // checksums
+};
+
+// How long the grids take. Interrupts only make it longer, so the shortest time counts.
+ReadingResult MeasureVertexReading(VertexReading reading)
+{
+  ReadingResult result;
+  constexpr int TURNS = 3;
+  for (int turn = 0; turn < TURNS; ++turn)
+  {
+    u64 ticks = 0;
+    for (size_t i = 0; i < std::size(GRID_STEPS); ++i)
+    {
+      // The GPU must have nothing else to do when this changes.
+      SyncGpu();
+      WriteVertexReading(reading);
+      ReserveQuads(1);
+      SetTarget(Target::Efb);
+      SetScissor(nullptr);
+      DrawTestGrid(GRID_STEPS[i]);
+      const u64 start = svcGetSystemTick();
+      SyncGpu();
+      ticks += svcGetSystemTick() - start;
+
+      constexpr u32 SIZE = 2 * CELL_SIZE * TARGET_SIZE * sizeof(u32);
+      const void* const pixels = GetEfbTexture().data;
+      GSPGPU_InvalidateDataCache(pixels, SIZE);
+      const u32 picture = HashMemory(static_cast<const u8*>(pixels), SIZE);
+      if (turn == 0)
+        result.pictures[i] = picture;
+      else if (picture != result.pictures[i])
+        return {};  // It isn't even the same each time.
+    }
+    result.ticks = std::min(result.ticks, ticks);
+  }
+  return result;
+}
+
+// Returns whether the faster way draws the same and is worth it.
+bool IsFastReadingBetter(DrawProgram program)
+{
+  const ReadingResult normal = MeasureVertexReading(VertexReading::Normal);
+  const u32 resets = g_num_gpu_resets;
+  const ReadingResult fast = MeasureVertexReading(VertexReading::Fast);
+  const bool is_right =
+      fast.pictures == normal.pictures && RunTest(program) && resets == g_num_gpu_resets;
+  // A little less could be chance.
+  const bool is_better = is_right && fast.ticks < normal.ticks / 100 * 97;
+  const auto to_us = [](u64 ticks) { return ticks * 1'000'000 / SYSCLOCK_ARM11; };
+  NOTICE_LOG_FMT(VIDEO,
+                 "Reading vertices: {} us in the usual way, {} us in the faster way{}. It uses the "
+                 "{} one",
+                 to_us(normal.ticks), to_us(fast.ticks), is_right ? "" : ", which draws mistakes",
+                 is_better ? "faster" : "usual");
+  return is_better;
+}
+
 // This file is there while a test runs. If the GPU hangs, so does the program, and it stays.
+std::string GetReadingTestFile()
+{
+  return File::GetUserPath(D_CONFIG_IDX) + "Dolphin3DS.gpu-reading";
+}
+
 std::string GetTestFile(DrawProgram program)
 {
   static constexpr const char* NAMES[] = {"Dolphin3DS.gpu-test", "Dolphin3DS.gpu-lights",
@@ -1413,6 +1561,34 @@ bool TestProgram(DrawProgram program, std::string_view purpose)
 }
 }  // namespace
 
+void UseUsualVertexReading()
+{
+  WriteVertexReading(VertexReading::Normal);
+}
+
+void ChooseVertexReading(DrawProgram program)
+{
+  // What the GPU has been told stays until the app ends.
+  static bool s_was_tried = false;
+  const bool is_allowed = Config::Get(Config::GFX_SW_GPU_FAST_READING);
+  if (std::exchange(s_was_tried, is_allowed) == is_allowed)
+    return;
+  const std::string test_file = GetReadingTestFile();
+  bool is_better = false;
+  if (is_allowed && File::Exists(test_file))
+  {
+    ERROR_LOG_FMT(VIDEO, "The test of the faster way to read vertices didn't finish last time");
+  }
+  else if (is_allowed)
+  {
+    File::CreateEmptyFile(test_file);
+    is_better = IsFastReadingBetter(program);
+    File::Delete(test_file);
+  }
+  SyncGpu();
+  WriteVertexReading(is_better ? VertexReading::Fast : VertexReading::Normal);
+}
+
 bool TestDraws()
 {
   if (!TestProgram(DrawProgram::Plain, "vertices"))
@@ -1428,6 +1604,7 @@ bool TestDraws()
   s_converter.SetShaderCanShade(s_gpu_shades);
   s_converter.SetShaderCanSkin(program == DrawProgram::Skin);
   s_converter.SetMemoryEnd(GetMemoryEnd());
+  ChooseVertexReading(program);
   return true;
 }
 
@@ -1435,6 +1612,7 @@ void AllowGpuVertexTest()
 {
   for (const DrawProgram program : {DrawProgram::Plain, DrawProgram::Shade, DrawProgram::Skin})
     File::Delete(GetTestFile(program), File::IfAbsentBehavior::NoConsoleWarning);
+  File::Delete(GetReadingTestFile(), File::IfAbsentBehavior::NoConsoleWarning);
 }
 
 void DrawVertices(const VertexLoaderBase& loader, const TVtxDesc& desc, const VAT& vat,

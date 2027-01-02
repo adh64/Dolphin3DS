@@ -1142,7 +1142,7 @@ void JitArm11::EmitSpeculationExit(const RegState& regs, const Compares& compare
   EmitPendingCompares(compares, regs);
   EmitExitStores(regs, LIVE_ALL);
   u32 cycles = resume.cycles;
-  if ((m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0 && cycles != 0)
+  if ((m_guest.feature_flags & FEATURE_FLAG_PERFMON) != 0 && cycles != 0)
     EmitSubtractCycles(std::exchange(cycles, 0));
   BL(m_speculation_failed);
   static_assert(sizeof(SpeculationExit) == 4 * sizeof(u32));
@@ -1302,6 +1302,8 @@ JitArm11::Target JitArm11::FindTarget(UGeckoInstruction inst, u32 ra_value, u32 
 
 void JitArm11::OnSpeculationFailed(const SpeculationExit& exit)
 {
+  CompleteJob();
+  ReadGuestState();
   constexpr size_t MAX_NOTES = 8192;
   switch (static_cast<Speculation>(exit.cycles_and_speculation & 0xFF))
   {
@@ -1443,6 +1445,8 @@ void JitArm11::UpdateSteadyGuests()
   if (!ram.usable)
   {
     // (All code has to go for this reason already.)
+    if (m_steady != 0)
+      DropJob();
     m_assumptions_changed |= std::exchange(m_steady, 0) != 0;
     return;
   }
@@ -1463,6 +1467,7 @@ void JitArm11::UpdateSteadyGuests()
     }
     if (is_steady == ((m_steady & bit) != 0))
       continue;
+    CompleteJob();
     if (!is_steady)
     {
       ++m_steady_losses[index];

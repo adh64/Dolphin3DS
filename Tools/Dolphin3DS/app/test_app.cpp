@@ -150,19 +150,30 @@ void StartGame(int from, int to)
   Press(KEY_A);
 }
 
+// The rows of the menu that HOME opens.
+enum GameMenuRow
+{
+  CONTINUE,
+  BOOST,
+  DETAILS,
+  CLOSE,
+};
+
+// Opens the menu, and chooses a row.
+void ChooseInGame(GameMenuRow row)
+{
+  PressHome();
+  Wait(5);
+  for (int i = 0; i < row; ++i)
+    Press(KEY_DOWN);
+  Press(KEY_A);
+}
+
 void StopGame()
 {
-  if (Console::IsBareMetal())
-  {
-    PressHome(60);
-  }
-  else
-  {
-    PressHome(10);
-    PressHome(10);
-  }
+  ChooseInGame(CLOSE);
   Wait(5);
-  Check(!Emulator::IsRunning(), "HOME has to stop the game");
+  Check(!Emulator::IsRunning(), "The menu has to close the game");
 }
 
 void CheckHomeMenu()
@@ -249,7 +260,6 @@ void TestGameList()
     Press(KEY_A);
     SavePicture("unreadable");
     Check(!Emulator::IsRunning() && Emulator::GetNumStarts() == 0, "The broken file can't start");
-    Press(KEY_B);
     // By touch: the third row in view, once to select it, once more to start it.
     Press(KEY_L);
     Press(KEY_L);
@@ -260,14 +270,14 @@ void TestGameList()
     SavePicture("no-start");
     Check(Emulator::GetNumStarts() == 1 && Emulator::GetGame().ends_with("no start.dol"),
           "The second touch has to start it");
-    Press(KEY_B);
+    Press(KEY_A);
     // The file is gone by now.
     fs::rename(ROOT + "Games/freezes.elf", "freezes.elf");
     Press(KEY_UP);
     Press(KEY_A);
     SavePicture("gone");
     Check(Emulator::GetNumStarts() == 1, "A file that's gone can't start");
-    Press(KEY_B);
+    Press(KEY_A);
     fs::rename("freezes.elf", ROOT + "Games/freezes.elf");
     Press(KEY_START);
   });
@@ -391,7 +401,11 @@ void TestSettings()
     SavePicture("settings-changed");
     Press(KEY_DOWN);
     Press(KEY_A);
-    Check(Settings::ShowsDetails(), "Details by button");
+    Check(!Settings::ReadsVerticesFaster(), "Reading vertices by button");
+    SavePicture("settings-vertices");
+    Press(KEY_DOWN);
+    Touch(60, 220);
+    Check(Settings::ShowsDetails(), "Details by touch");
     Check(!Read(ROOT + "Config/Dolphin.ini").contains("ShowDetails = True"),
           "The settings are only saved at the end");
     Press(KEY_B);
@@ -403,7 +417,8 @@ void TestSettings()
     Wait(2);
     Check(Settings::GetGameCode() == Settings::GameCode::CompatibleJit &&
               Settings::GetGraphics() == Settings::Graphics::Software &&
-              Settings::GetTwoCores() == Settings::TwoCores::InStep && Settings::ShowsDetails(),
+              Settings::GetTwoCores() == Settings::TwoCores::InStep &&
+              !Settings::ReadsVerticesFaster() && Settings::ShowsDetails(),
           "The settings have to be the same again");
     Press(KEY_X);
     Press(KEY_UP);
@@ -419,7 +434,8 @@ void TestSettings()
     Press(KEY_A);
     Check(Settings::GetGameCode() == Settings::GameCode::Jit &&
               Settings::GetGraphics() == Settings::Graphics::Gpu &&
-              Settings::GetTwoCores() == Settings::TwoCores::Always && !Settings::ShowsDetails(),
+              Settings::GetTwoCores() == Settings::TwoCores::Always &&
+              Settings::ReadsVerticesFaster() && !Settings::ShowsDetails(),
           "The settings have to be the defaults again");
     Press(KEY_B);
     Close();
@@ -440,19 +456,41 @@ void TestPlaying(bool is_bare_metal)
     Wait(400);
     SavePicture("playing");
     PressHome();
+    Wait(5);
+    Check(Emulator::IsPaused(), "HOME has to pause the game");
+    SavePicture("home-menu");
+    Press(KEY_DOWN);
+    Press(KEY_A);
+    SavePicture("home-menu-boost");
+    Check(Emulator::IsPaused() && Skipper::GetState() == State::Off,
+          "Boost only changes when the game goes on");
+    PressHome();
     Wait(60);
-    Check(Skipper::GetState() == State::Recording, "HOME has to switch Boost on");
+    Check(!Emulator::IsPaused() && Skipper::GetState() == State::Recording,
+          "The menu has to switch Boost on");
     SavePicture("playing-learning");
+    ChooseInGame(CONTINUE);
+    Check(!Emulator::IsPaused() && Skipper::GetState() == State::Recording,
+          "Looking at the menu doesn't change Boost");
     Wait(300);
     Check(Skipper::GetState() == State::On, "Boost has to be on");
     SavePicture("playing-boost");
-    PressHome();
+    ChooseInGame(BOOST);
+    Press(KEY_B);
     Wait(60);
-    Check(Skipper::GetState() == State::Off, "HOME has to switch Boost off");
+    Check(!Emulator::IsPaused() && Skipper::GetState() == State::Off,
+          "The menu has to switch Boost off");
+    ChooseInGame(DETAILS);
+    Touch(240, 220);
+    Wait(70);
+    Check(!Emulator::IsPaused(), "The touch screen has to work in the menu");
+    SavePicture("playing-lines");
+    ChooseInGame(DETAILS);
+    Press(KEY_B);
     // Other buttons are for the game.
     Hold(KEY_START | KEY_A | KEY_B | KEY_X | KEY_SELECT, 100);
     Check(Emulator::IsRunning() && Skipper::GetState() == State::Off,
-          "Only HOME may stop the game");
+          "Other buttons are for the game");
     const std::vector<u32> top = GetPixels(GFX_TOP);
     GoHome();
     Check(top == GetPixels(GFX_TOP), "The top screen has to be the game's again");
@@ -477,7 +515,7 @@ void TestPlaying(bool is_bare_metal)
   Run("Playing with details", [] {
     Wait(2);
     Press(KEY_X);
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
       Press(KEY_DOWN);
     Press(KEY_A);
     Press(KEY_X);
@@ -486,7 +524,7 @@ void TestPlaying(bool is_bare_metal)
     SavePicture("playing-details");
     StopGame();
     Press(KEY_X);
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
       Press(KEY_DOWN);
     Press(KEY_A);
     Press(KEY_B);
@@ -502,7 +540,7 @@ void TestProblems()
     StartGame(0, SONIC_ADVENTURE);
     SavePicture("no-bundled-files");
     Check(Emulator::GetNumStarts() == 0, "No game can start without Dolphin's own files");
-    Press(KEY_B);
+    Press(KEY_A);
     Press(KEY_START);
   });
   SetBundledFiles(true);
@@ -513,7 +551,7 @@ void TestProblems()
     StartGame(0, STOPS);
     Wait(300);
     SavePicture("stopped");
-    Press(KEY_B);
+    Press(KEY_A);
     SavePicture("after-stopped");
     Press(KEY_START);
   });

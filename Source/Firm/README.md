@@ -13,7 +13,7 @@ instead of the 3DS's own system, so Dolphin gets everything that the system keep
 Nothing in here can write to the 3DS's internal memory (NAND): there's no driver for it. It only uses the SD
 card.
 
-[The main readme](../../README.md#the-firm-version) says how to start it.
+[The main readme](../../README.md#install) says how to start it.
 
 ## How it works
 
@@ -24,6 +24,7 @@ That's why one build is enough for both, and why an improvement of one is there 
 A few places in Dolphin do ask, with `Common::CTR::Firm::IsBareMetal()`:
 
 - Which core the sound gets, and which sound output there is.
+- Who compiles the game's code: here, the fourth core does most of that, while the game goes on.
 - How much memory there is for compiled code. Its file in `Cache/JIT-firm` is a separate one, as it only fits this.
 - Where the compiled code that runs most is. The New 3DS has 4 MB of extra memory next to the CPU's own, which its
   system uses to find the player's face. Nothing else reads from there, not even the GPU or the screens. The start

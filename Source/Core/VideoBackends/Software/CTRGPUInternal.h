@@ -279,6 +279,8 @@ void DrawVertices(const VertexLoaderBase& loader, const TVtxDesc& desc, const VA
                   const DirectDraw::Draws& draws);
 // Draws a few small shapes in that way and looks at the pixels. Returns false if they aren't right.
 bool TestDraws();
+// The GPU is told to read vertices as it usually does. To be called at the start of a frame.
+void UseUsualVertexReading();
 // Sends the draws that are waiting for more of the same kind.
 void FlushPendingDraws();
 // Something else has used the GPU: the next draw sets everything again.
@@ -377,6 +379,8 @@ enum class FrameStart
   // release something.
   Dead,
 };
+// How often it has got stuck.
+inline u32 g_num_gpu_resets = 0;
 // Waits for the GPU and starts a frame, like C3D_FrameBegin(0).
 FrameStart BeginFrame();
 // Whether it's done with everything that it has got so far.

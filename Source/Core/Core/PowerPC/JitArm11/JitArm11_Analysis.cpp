@@ -590,7 +590,7 @@ bool JitArm11::NeedsAlignment(UGeckoInstruction inst) const
   if (const int gqr = UsedGQR(inst); gqr >= 0)
   {
     // Only those that don't convert from or to integers.
-    const UGQR value(m_ppc_state.spr[SPR_GQR0 + gqr]);
+    const UGQR value(m_guest.gqrs[gqr]);
     const bool store = op == 60 || op == 61 || (op == 4 && (inst.SUBOP6 & 1) != 0);
     return (store ? value.st_type : value.ld_type) == QUANTIZE_FLOAT;
   }
@@ -937,6 +937,18 @@ bool JitArm11::IsWayBackUsual(const PPCAnalyst::CodeOp& op) const
   return (op.branchTo <= op.address) != is_reversed;
 }
 
+// Comes before the block is analyzed, while nothing adds to what's known about branches.
+void JitArm11::FindUnusualWaysBack()
+{
+  m_unusual_ways_back.clear();
+  for (u32 i = 0; i < code_block.m_num_instructions; ++i)
+  {
+    const PPCAnalyst::CodeOp& op = m_code_buffer[i];
+    if (op.inst.OPCD == 16 && op.branchTo == code_block.m_address && !IsWayBackUsual(op))
+      m_unusual_ways_back.push_back(op.address);
+  }
+}
+
 void JitArm11::AnalyzeLoop(u32 next_pc)
 {
   m_loop_end = NO_LOOP;
@@ -956,8 +968,11 @@ void JitArm11::AnalyzeLoop(u32 next_pc)
     }
     m_op_info[i].loops = true;
     m_loop_end = i;
-    if (m_round_end == NO_LOOP && !m_is_compatible && IsWayBackUsual(op))
+    if (m_round_end == NO_LOOP && !m_is_compatible &&
+        !std::ranges::contains(m_unusual_ways_back, op.address))
+    {
       m_round_end = i;
+    }
   }
   const u32 last = code_block.m_num_instructions - 1;
   if (next_pc == code_block.m_address && m_call_at_end == NO_CALL && !m_op_info[last].always_leaves)
@@ -1087,7 +1102,7 @@ void JitArm11::AnalyzeBases()
   std::array<u16, 32> region_of{};
   std::array<u16, 32> first_access_done{};
   ValueHints hints;
-  std::copy_n(m_ppc_state.gpr, hints.value.size(), hints.value.begin());
+  hints.value = m_guest.gprs;
   hints.known = 0xFFFFFFFF;
   for (u32 i = 0; i < code_block.m_num_instructions; ++i)
   {

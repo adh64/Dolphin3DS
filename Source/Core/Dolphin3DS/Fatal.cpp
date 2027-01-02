@@ -26,7 +26,6 @@
 #include "Dolphin3DS/Messages.h"
 #include "Dolphin3DS/Storage.h"
 #include "Dolphin3DS/UI/Screens.h"
-#include "Dolphin3DS/UI/Theme.h"
 
 extern "C" {
 // libctru internals used by its own __libctru_exit (libctru/source/system/ctru_exit.c).
@@ -66,15 +65,15 @@ bool AlertHandler(const char* caption, const char* text, bool yes_no, Common::Ms
 
 [[noreturn]] void ShowPageAndExit(std::string_view text, std::string_view details)
 {
-  constexpr UI::ButtonName BUTTON{"START", "Exit"};
+  constexpr UI::Button BUTTON{110, 100, "START Exit"};
   Display::TakeOver();
-  UI::DrawMessage(Display::Picture(Display::Screen::Bottom).GetCanvas(),
-                  {.icon = UI::Icon::Warning,
-                   .color = UI::Theme::BAD,
-                   .title = "Dolphin3DS had to stop",
-                   .text = text,
-                   .details = details,
-                   .buttons = {&BUTTON, 1}});
+  {
+    // (A game may still draw on the top screen.)
+    Display::Picture picture(Display::Screen::Bottom);
+    UI::DrawMessage(picture.GetCanvas(),
+                    {.title = "Dolphin3DS stopped", .text = text, .details = details});
+    UI::DrawButtonsBelow(picture.GetCanvas(), {&BUTTON, 1});
+  }
 
   // Other threads may also be scanning input, so wait for START to be held, not for a press.
   while (true)
@@ -139,7 +138,8 @@ bool AlertHandler(const char* caption, const char* text, bool yes_no, Common::Ms
   std::string text(reason);
   if (const std::string& log = File::GetUserPath(F_MAINLOG_IDX); !log.empty())
   {
-    text += fmt::format("\nTo report it, copy {} before you start Dolphin3DS again.",
+    text += fmt::format("\n\nThe details are in {} on the SD card. Copy it before you start "
+                        "Dolphin3DS again, as that begins a new one.",
                         Storage::GetVisiblePath(log));
   }
   ShowPageAndExit(text, details);

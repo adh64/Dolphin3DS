@@ -10,6 +10,7 @@
 
 #include "Common/CTR/CTRInclude.h"
 #include "Common/Event.h"
+#include "Dolphin3DS/GameMenu.h"
 #include "Dolphin3DS/UI/Screens.h"
 
 namespace Dolphin3DS
@@ -24,6 +25,8 @@ public:
     UI::GameStatus status;
     // What takes the time, for UI::DrawGameDetails(). The simple page is shown if there's nothing.
     std::vector<std::string> numbers;
+    // The menu that HOME opens, if it's open.
+    std::optional<GameMenu> menu;
   };
 
   GameScreen();

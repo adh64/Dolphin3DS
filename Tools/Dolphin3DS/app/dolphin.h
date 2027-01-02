@@ -22,5 +22,6 @@ constexpr char RUNS_OUT_OF_MEMORY[] = "out of memory";
 // The path of the game that's running, or that ran last.
 std::string GetGame();
 bool IsRunning();
+bool IsPaused();
 int GetNumStarts();
 }  // namespace Emulator

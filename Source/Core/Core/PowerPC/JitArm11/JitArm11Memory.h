@@ -21,6 +21,9 @@ u8* GetCodeRegion(size_t* size, size_t* hot_size);
 // on the current core.
 void FlushCode(const void* begin, const void* end, std::span<u8* const> patches = {});
 
+// For code that another core is going to run: see Common::CTR::CleanCode.
+void CleanCode(const void* begin, const void* end);
+
 // Zeroed memory for a big table that's read all over the place. It comes in large pages if
 // possible, as the CPU only remembers where a few dozens of pages are. Null if there's none left.
 void* AllocateTable(size_t size);

@@ -77,6 +77,7 @@
 #include <vector>
 
 #include "Common/CTR/CpuProfile.h"
+#include "Common/CTR/Worker.h"
 #include "Common/CodeBlock.h"
 #include "Common/CommonTypes.h"
 #include "Common/FlatRangeSet.h"
@@ -212,6 +213,7 @@ public:
   static constexpr u32 REPORTING = 4;
   static constexpr u32 REVIVING = 5;
   static constexpr u32 LEARNING = 6;
+  static constexpr u32 WAITING = 7;
   // Asks for a report in dolphin.log of what the CPU thread spends its time on, and of the game's
   // busiest code. There's one at the end, too.
   static void RequestProfile() { s_profile_requested.store(true, std::memory_order_relaxed); }
@@ -410,7 +412,49 @@ private:
     }
   }
   bool MakeRoom(CodeRing* ring, size_t size);
+  // Measures how long this thread compiles.
+  class CompileScope
+  {
+  public:
+    CompileScope();
+    ~CompileScope();
+    CompileScope(const CompileScope&) = delete;
+    CompileScope& operator=(const CompileScope&) = delete;
+
+  private:
+    const Common::CTR::CpuProfile::Scope m_scope;
+    const u64 m_start_time;
+  };
+  enum class Preparation
+  {
+    Done,
+    NoRoom,
+    Unreadable,  // there's no code at the address
+  };
+  CodeRing* BeginBlock(u32 address);
   bool CompileBlock(u32 address, CodeRing* ring, size_t room);
+  void ReadGuestState();
+  Preparation PrepareBlock(u32 address, CodeRing* ring, size_t room, bool is_in_background);
+  void FinishBlock();
+
+  // On another core.
+  void StartWorker();
+  bool CanCompileInBackground() const;
+  bool StartJob(u32 address);
+  void DoJob();
+  void FinishJob();
+  void WaitForJob();
+  void CompleteJob();  // waits for the block that's being compiled, if there's one
+  void DropJob();      // does so, too, but there will be no block
+  void CompileAhead(u32 address);
+  void CompileOrInterpret(u32 address);
+
+  // The physical address of code that the block depends on.
+  PowerPC::TranslateResult TranslateCode(u32 address) const
+  {
+    return m_is_in_background ? m_mmu.TranslateCodeWithBats(address) :
+                                m_mmu.JitCache_TranslateAddress(address);
+  }
 
   // Much of a game's code runs only a few times, above all while it's loading. Compiling a block
   // takes as long as some dozens of runs in the interpreter, so that's where the first runs go.
@@ -646,6 +690,7 @@ private:
   void FindCRBitRead(u32 index);
   bool IsReadAfter(u32 index, u32 guest) const;
   bool IsWayBackUsual(const PPCAnalyst::CodeOp& op) const;
+  void FindUnusualWaysBack();
   void AnalyzeLoop(u32 next_pc);
   static u32 ExitAddress(const PPCAnalyst::CodeOp& op);
   void AnalyzeBases();
@@ -1358,6 +1403,13 @@ private:
   void LoadCarry(Reg scratch);   // host C flag = XER[CA]
   void StoreCarry(Reg scratch);  // XER[CA] = host C flag, if anything reads it
   bool MoveBaseWithGuest(u32 rd, u32 ra, u32 value);
+  enum class Product
+  {
+    Low,
+    SignedHigh,
+    UnsignedHigh,
+  };
+  void EmitProduct(Product product, Reg d, Reg a, Reg b);
   void EmitMultiply(Reg d, Reg a, u32 value);
   void EmitRotateAndMask(Reg d, Reg s, u32 shift, u32 mask);
 
@@ -1954,6 +2006,44 @@ private:
   // Where the last ones started. In the log of a frozen game, that's what it did before it froze.
   std::array<u32, 0x2000> m_interpreted_blocks{};
   u32 m_num_interpreted = 0;
+
+  // The block that's being compiled.
+  struct Job
+  {
+    bool is_active = false;  // on the other core, or done there, but not finished here
+    bool is_complete = false;
+    CodeRing* ring = nullptr;
+    u8* begin = nullptr;
+    u32 next_pc = 0;
+    u64 time = 0;  // in microseconds
+    JitBlock block{false};
+  };
+  Job m_job;
+  Common::CTR::Worker m_worker;
+  bool m_is_in_background = false;  // the block that's being compiled is one for the other core
+  u32 m_runs_meanwhile = 0;  // in the interpreter, of blocks that should have been compiled by then
+  u32 m_block_for_here = 0;  // its address, if it couldn't be compiled on the other core
+  u32 m_background_blocks = 0;  // since the last report
+  u64 m_background_time = 0;
+
+  // The state of the program at the start of the block that's being compiled.
+  struct GuestState
+  {
+    std::array<u32, 32> gprs{};
+    std::array<u32, 8> gqrs{};
+    UReg_MSR msr;
+    CPUEmuFeatureFlags feature_flags{};
+    bool has_quantized_access = false;  // HID2[LSQE]
+    bool has_data_cache = false;        // it's emulated
+    PowerPC::PairedSingles ps;          // only for the other core
+    // What's noted about the block's FPRs: see FormatNotes.
+    u32 mixed_fprs = 0;
+    u32 given_up_fprs = 0;
+  };
+  GuestState m_guest;
+  std::vector<u32> m_unusual_ways_back;  // branches to the block's start that are seldom taken
+  // For code that's looked at while a block may be compiled. (The analyzer belongs to that then.)
+  mutable PPCAnalyst::InstructionReader m_code_reader;
 
   CodeRing m_usual_code;
   CodeRing m_hot_code;

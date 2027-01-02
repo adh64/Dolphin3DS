@@ -233,6 +233,13 @@ public:
   // line's first instruction.
   TryReadInstResult TryReadInstructionLine(u32 address, std::span<u32, 8> instructions);
 
+  // These work while the emulated CPU runs on another thread. They only know about memory that
+  // programs usually run in, as the instruction BATs map it, and take it that the emulated CPU uses
+  // those and has no instruction cache. What they return may be out of date afterwards.
+  TranslateResult TranslateCodeWithBats(u32 address) const;
+  TryReadInstResult TryReadInstructionLineWithBats(u32 address,
+                                                   std::span<u32, 8> instructions) const;
+
   template <std::unsigned_integral T>
   T Read(u32 address);
 
@@ -273,6 +280,8 @@ public:
   std::optional<u32> GetTranslatedAddress(u32 address);
 
   BatTable& GetIBATTable() { return m_ibat_table; }
+  // The same as IsOptimizableGatherPipeWrite() if the emulated CPU translates data addresses.
+  bool IsGatherPipeMapped(u32 address) const;
   BatTable& GetDBATTable() { return m_dbat_table; }
 
 #ifdef __3DS__

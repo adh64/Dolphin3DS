@@ -2483,6 +2483,7 @@ int FuzzMain(int argc, char** argv)
       freopen("/dev/null", "w", stderr);
       const int compiled_before = shared[4];
       const int revived_before = shared[5];
+      const int jobs_before = shared[6];
       for (u32 s = seed; s < first + count; ++s)
       {
         shared[0] = s;
@@ -2492,6 +2493,7 @@ int FuzzMain(int argc, char** argv)
         const auto [compiled, revived] = HarnessAccess::GetBlockCounts(*g_jit);
         shared[4] = compiled_before + g_old_blocks.first + compiled;
         shared[5] = revived_before + g_old_blocks.second + revived;
+        shared[6] = jobs_before + g_jobs;
         if (!diff.empty())
         {
           printf("in case %u, %s", s, diff.c_str());
@@ -2530,6 +2532,12 @@ int FuzzMain(int argc, char** argv)
          failures, shared[2]);
   if (shared[3] != 0)
     printf(", %d programs with wrong addresses left out", shared[3]);
-  printf("; %d blocks compiled, %d used again\n", shared[4], shared[5]);
+  printf("; %d blocks compiled, %d of them on the other core, %d used again\n", shared[4],
+         shared[6], shared[5]);
+  if (HarnessAccess::HasWorker(*g_jit) && count >= 50 && shared[6] == 0)
+  {
+    printf("The other core had nothing to do\n");
+    return 1;
+  }
   return failures != 0;
 }

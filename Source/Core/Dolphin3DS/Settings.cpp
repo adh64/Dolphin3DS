@@ -238,6 +238,7 @@ static void SetDefaults()
   SetGameCode(GameCode::Jit);
   SetGraphics(Graphics::Gpu);
   SetTwoCores(TwoCores::Always);
+  SetReadsVerticesFaster(true);
   SetShowsDetails(false);
 
   // The emulated CPU runs on one core of the 3DS, and video on another one.
@@ -387,6 +388,17 @@ void SetTwoCores(TwoCores two_cores)
 {
   Config::SetBase(Config::MAIN_ALWAYS_DUAL_CORE, two_cores != TwoCores::IfStable);
   Config::SetBase(Config::MAIN_GAME_AHEAD_OF_VIDEO, two_cores == TwoCores::Always);
+}
+
+bool ReadsVerticesFaster()
+{
+  return Config::Get(Config::GFX_SW_GPU_FAST_READING);
+}
+
+void SetReadsVerticesFaster(bool reads_faster)
+{
+  Config::SetBase(Config::GFX_SW_GPU_FAST_READING, reads_faster);
+  SW::CTRGPU::AllowGpuVertexTest();
 }
 
 bool ShowsDetails()

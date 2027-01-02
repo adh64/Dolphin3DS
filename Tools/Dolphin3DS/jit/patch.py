@@ -67,6 +67,11 @@ def patch_timers(source):
     source.replace("cpu_ticks(tb_ticks * TIMER_RATIO)", "cpu_ticks(tb_ticks * 12)")
 
 
+def patch_worker(source):
+    """The test program says when the other core is done."""
+    source.replace("bool IsDone() const {", "bool m_is_waiting = false;\n  bool IsDone();\n  bool HasFinished() const {")
+
+
 def patch_core_timing(source):
     """How long a time slice can be if there's no event is a variable, so that slices end anywhere."""
     source.replace(
@@ -187,6 +192,7 @@ PATCHES = {
     "Interpreter_FloatingPoint.cpp": patch_floating_point,
     "Memmap.cpp": patch_memmap,
     "MMU.cpp": patch_mmu,
+    "Worker.h": patch_worker,
 }
 
 

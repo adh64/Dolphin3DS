@@ -413,7 +413,8 @@ Result RunApp(const char* elf, const char* cia, const std::string& sd_card, cons
   });
 
   // What the app does.
-  for (const char* const name : {"Dolphin3DS::UI::DrawGameList(", "Dolphin3DS::UI::DrawNoGames("})
+  for (const char* const name :
+       {"Dolphin3DS::UI::DrawGameList(", "Dolphin3DS::UI::DrawNoGamesPage("})
   {
     kernel.Watch(g.Find(name), [&](Arm&) {
       if (!result.list)
@@ -422,7 +423,7 @@ Result RunApp(const char* elf, const char* cia, const std::string& sd_card, cons
   }
   kernel.Watch(g.Find("Dolphin3DS::CodeInfo::DescribeCalls"),
                [&](Arm&) { result.has_shown_details = true; });
-  kernel.Watch(g.Find("Dolphin3DS::Menu::ShowError("), [&](Arm& a) {
+  kernel.Watch(g.Find("Dolphin3DS::Menu::ShowMessage("), [&](Arm& a) {
     // The title, a std::string_view.
     result.errors.emplace_back(reinterpret_cast<const char*>(a.mem + a.r[1]), a.r[0]);
   });

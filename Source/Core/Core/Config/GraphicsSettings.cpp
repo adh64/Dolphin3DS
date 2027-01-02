@@ -137,6 +137,8 @@ const Info<bool> GFX_SW_USE_GPU{{System::GFX, "Settings", "SWUseGPU"}, false};
 #endif
 // Whether that GPU also transforms the vertices, instead of getting finished triangles.
 const Info<bool> GFX_SW_GPU_VERTICES{{System::GFX, "Settings", "SWGpuVertices"}, true};
+// Whether it may read them in its faster way, if a test finds that this works.
+const Info<bool> GFX_SW_GPU_FAST_READING{{System::GFX, "Settings", "SWGpuFastReading"}, true};
 const Info<bool> GFX_SW_DUMP_TEV_STAGES{{System::GFX, "Settings", "SWDumpTevStages"}, false};
 const Info<bool> GFX_SW_DUMP_TEV_TEX_FETCHES{{System::GFX, "Settings", "SWDumpTevTexFetches"},
                                              false};

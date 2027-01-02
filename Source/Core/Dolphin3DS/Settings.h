@@ -75,6 +75,10 @@ enum class TwoCores
 TwoCores GetTwoCores();
 void SetTwoCores(TwoCores two_cores);
 
+// Whether the GPU may read vertices in a way that's faster if this console's GPU can do it.
+bool ReadsVerticesFaster();
+void SetReadsVerticesFaster(bool reads_faster);
+
 // Whether the bottom screen says what takes the time while a game runs.
 bool ShowsDetails();
 void SetShowsDetails(bool shows_details);

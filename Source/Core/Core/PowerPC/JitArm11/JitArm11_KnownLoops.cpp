@@ -52,7 +52,7 @@ std::optional<u32> JitArm11::GetLinkedBase(UGeckoInstruction before, UGeckoInstr
   if (!HasDisplacement(inst))
     return std::nullopt;
   if (inst.RA == CONSTANTS_GUEST || inst.RA == VARIABLES_GUEST)
-    return m_ppc_state.gpr[inst.RA];
+    return m_guest.gprs[inst.RA];
   if (IsUpperHalf(before) && before.RD == inst.RA)
     return before.UIMM << 16;
   return std::nullopt;
@@ -154,8 +154,8 @@ void JitArm11::CompileKnownLoop()
   // If something else comes to the place of the loop, the block has to go.
   const u32 size = loop.num_instructions * sizeof(u32);
   const u32 function = js.blockStart - loop.first_index * sizeof(u32);
-  const auto begin = m_mmu.JitCache_TranslateAddress(function);
-  const auto last = m_mmu.JitCache_TranslateAddress(function + size - sizeof(u32));
+  const auto begin = TranslateCode(function);
+  const auto last = TranslateCode(function + size - sizeof(u32));
   if (!begin.valid || !last.valid || last.address - begin.address != size - sizeof(u32))
     return;
   code_block.m_physical_addresses.insert(begin.address, begin.address + size);

@@ -76,10 +76,12 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `start` | The 3DS build from its first instruction to the list of games, through what it does before the first Wii game starts, and out again, with stand-ins for the parts of the 3DS's system that it uses: threads on four cores, memory, time and files. The SD card is empty, used, slow, damaged, write-protected, full, or stops answering. The app has to get to the list in time, and with few requests to the SD card. Until then, something has to move on the screen, and if it takes long, the app has to say what it's waiting for |
 | `firm` | The [`.firm` version](../../Source/Firm/README.md) from its first instruction on: the whole system with four ARM11 cores, the ARM9, page tables, interrupts, timers and an SD card, and Dolphin in it. It has to get to the list of games and out again, run a small game with pictures and sound, also when the cores run at changing speeds, and show a crash |
 
-The JIT's tests run in six ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
-compiled again along the usual path, as `compatible`, like the app's `JIT, compatible`, with `sessions`: the
+The JIT's tests run in eight ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
+compiled again along the usual path, as `compatible`, like the app's `careful`, with `sessions`: the
 programs run again with the compiled code that the JIT has kept in a file, and with `first-runs`: as on a
-3DS, the interpreter runs each piece of code a few times before it gets compiled along the way that it took.
+3DS, the interpreter runs each piece of code a few times before it gets compiled along the way that it took,
+and another core does that while the program goes on. The test makes up when. With `threads`, it's a real thread,
+and with `one-core`, there's no other core, as in the CIA.
 
 ## When a test fails
 
@@ -110,6 +112,11 @@ test finds out where that value came from, puts a better one there, and starts a
 only that function, `CASES=n` is how many calls there are for each seed, and `UNTESTED=1` lists the functions
 that never got to their end. With `TIERS=1`, `FIRSTRUNS=1`, `ABI=1` and `IRQ=n`, the JIT does what it does on
 a 3DS.
+
+With `FIRSTRUNS=1`, blocks are compiled as the `.firm` does it: on another core, while the program goes on in
+the interpreter. To get the same result each time, the test makes up when the other core does its part.
+`BACKGROUND=threads` uses a real thread instead, and with `BACKGROUND=0`, it's all done by one core, as in the
+CIA.
 
 Three others aren't part of `run-tests.py`, as there's no simple right or wrong for them:
 

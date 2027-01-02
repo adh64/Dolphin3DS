@@ -24,7 +24,8 @@ TIME_LIMIT = 900
 # How the compiled programs run on the JIT. The first is what compilers and games do, and the others
 # add interrupts at odd times, recompiled hot blocks, or turn the newer parts of the JIT off. With
 # sessions, a program runs once more with the code that the JIT has kept in a file. With first-runs,
-# it's all as on a 3DS: code only gets compiled after the interpreter has run it a few times.
+# it's all as on a 3DS: code only gets compiled after the interpreter has run it a few times, and
+# another core does it meanwhile. With threads, that's a real thread. With one-core, it's as in the CIA.
 JIT_SETTINGS = {
     "usual": {"ABI": "1"},
     "interrupts": {"IRQ": "997", "SAMPLES": "1200"},
@@ -32,6 +33,8 @@ JIT_SETTINGS = {
     "compatible": {"COMPAT": "1", "TIERS": "1"},
     "sessions": {"SESSIONS": "1", "TIERS": "1", "HISTORY": "100", "ABI": "1"},
     "first-runs": {"FIRSTRUNS": "1", "TIERS": "1", "ABI": "1", "IRQ": "2503"},
+    "threads": {"FIRSTRUNS": "1", "TIERS": "1", "ABI": "1", "IRQ": "3001", "BACKGROUND": "threads"},
+    "one-core": {"FIRSTRUNS": "1", "TIERS": "1", "ABI": "1", "IRQ": "1999", "BACKGROUND": "0"},
 }
 
 # What there's more of in random programs, in percent: accesses to arrays and loops with pointers,
@@ -115,9 +118,16 @@ def has_used_home(card):
 
 
 def has_used_fourth_core(card):
-    # It converts parts of the game's textures.
+    # It converts parts of the game's textures, and compiles the game's code.
     log = next(card.rglob("DOLPHIN.LOG"), None)
-    return log is not None and re.search(rb"tiles, [1-9]\d* by the other core", log.read_bytes())
+    text = log.read_bytes() if log else b""
+    return all(
+        re.search(pattern, text)
+        for pattern in (
+            rb"tiles, [1-9]\d* by the other core",
+            rb"[1-9]\d* of those blocks came from the other core",
+        )
+    )
 
 
 def has_crashed(output):
@@ -310,9 +320,10 @@ def tests(programs, guests, elf, scale, seed):
             )
             for i in range(4)
         ],
-        # HOME switches Boost on, and then stops the game.
+        # The menu on HOME switches Boost on, and then closes the game.
         program(
-            "boot", firm, firm_build, out / "home", "12", "2.5:A,4:HOME,5.5:HOME:1.2,11:START",
+            "boot", firm, firm_build, out / "home", "12",
+            "2.5:A,4:HOME,4.4:DOWN,4.8:A,5.2:B,7:HOME,7.4:UP,7.8:A,11:START",
             screen, check=lambda output: has_left(output)
             and has_used_home(out / "home") and has_used_fourth_core(out / "home"),
         ),

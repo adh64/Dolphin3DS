@@ -126,17 +126,17 @@ void JitArm11::InitFPRCache()
   m_fpr_cache_locked = 0;
   m_gqr_checked = 0;
   m_checked_fprs = 0;
-  const auto it = m_format_notes.find(js.blockStart);
-  const FormatNotes notes = it != m_format_notes.end() ? it->second : FormatNotes{};
-  m_mixed_fprs = notes.mixed;
+  m_mixed_fprs = m_guest.mixed_fprs;
 
   FindSingleOperands();
-  auto& ps = m_ppc_state.ps;
-  if (m_ppc_state.msr.FP)
+  // (In the background, the block's check makes them singles when it runs.)
+  auto& ps = m_is_in_background ? m_guest.ps : m_ppc_state.ps;
+  if (m_guest.msr.FP)
   {
     // If one of these is a double now, it's most likely something unusual that the interpreter has
     // just left there.
-    for (u32 rest = m_single_operands & ps.doubles & ~notes.given_up; rest != 0; rest &= rest - 1)
+    for (u32 rest = m_single_operands & ps.doubles & ~m_guest.given_up_fprs; rest != 0;
+         rest &= rest - 1)
       MakeSingle(&ps, static_cast<u32>(std::countr_zero(rest)), m_exact_operands);
   }
   m_entry_doubles = ps.doubles;
@@ -612,7 +612,6 @@ void JitArm11::EmitEntry(JitBlock* b)
   b->single_operands = m_checked_fprs & m_single_operands & ~m_entry_doubles;
   b->double_operands = m_single_operands & (b->double_fprs | m_mixed_fprs);
   b->exact_operands = m_exact_operands;
-  NoteDoubles(js.blockStart, b->double_operands | m_mixed_fprs);
   b->loops = m_loop_end != NO_LOOP;
   for (const ExitFormats& formats : m_exit_formats)
     b->linkData[formats.link].known_fprs &= ~formats.unchanged_fprs | m_checked_fprs;

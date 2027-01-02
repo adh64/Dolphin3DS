@@ -182,6 +182,12 @@ public:
   std::size_t GetBlockCount() const { return block_map.size(); }
 
   JitBlock* AllocateBlock(u32 em_address);
+#ifdef __3DS__
+  // For a block that was compiled before it got its place here, with its addresses and feature
+  // flags. FinalizeBlock() comes next.
+  JitBlock* AddBlock(JitBlock&& block);
+  bool HasBlock(u32 physical_address, u32 em_address, CPUEmuFeatureFlags feature_flags) const;
+#endif
   void FinalizeBlock(JitBlock& block, bool block_link, const PPCAnalyst::CodeBlock& code_block,
                      const PPCAnalyst::CodeBuffer& code_buffer);
 

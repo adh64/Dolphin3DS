@@ -155,6 +155,23 @@ JitBlock* JitBaseBlockCache::AllocateBlock(u32 em_address)
   return &b;
 }
 
+#ifdef __3DS__
+JitBlock* JitBaseBlockCache::AddBlock(JitBlock&& block)
+{
+  return &block_map.emplace(block.physicalAddress, std::move(block))->second;
+}
+
+bool JitBaseBlockCache::HasBlock(u32 physical_address, u32 em_address,
+                                 CPUEmuFeatureFlags feature_flags) const
+{
+  const auto [begin, end] = block_map.equal_range(physical_address);
+  return std::any_of(begin, end, [&](const auto& entry) {
+    return entry.second.effectiveAddress == em_address &&
+           entry.second.feature_flags == feature_flags;
+  });
+}
+#endif
+
 void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
                                       const PPCAnalyst::CodeBlock& code_block,
                                       const PPCAnalyst::CodeBuffer& code_buffer)

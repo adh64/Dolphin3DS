@@ -4,7 +4,6 @@
 #include "Dolphin3DS/Menu.h"
 
 #include <array>
-#include <ctime>
 #include <utility>
 #include <vector>
 
@@ -20,7 +19,6 @@
 #include "Dolphin3DS/Settings.h"
 #include "Dolphin3DS/Storage.h"
 #include "Dolphin3DS/UI/ScrollList.h"
-#include "Dolphin3DS/UI/Theme.h"
 
 namespace Dolphin3DS::Menu
 {
@@ -31,90 +29,90 @@ using Display::Screen;
 // The path of the game that was started last, to select it again.
 std::string s_last_game;
 
-// The user's settings, in the order of the list.
-enum class Row
+constexpr std::array GAME_BUTTONS{UI::Button{6, 66, "A Start"}, UI::Button{78, 78, "X Settings"},
+                                  UI::Button{162, 66, "Y Search"},
+                                  UI::Button{234, 80, "START Exit"}};
+constexpr std::array SETTING_BUTTONS{UI::Button{6, 148, "A Change"},
+                                     UI::Button{166, 148, "B Back"}};
+constexpr std::array OK_BUTTON{UI::Button{110, 100, "A OK"}};
+
+// A row of the settings.
+struct Option
 {
-  GameCode,
-  Graphics,
-  TwoCores,
-  Details,
-  Defaults,
-  About,
+  std::string_view name;
+  std::string_view help;
+  // What it can be, in the order of the setting's enum. None for a row that does something else.
+  std::vector<std::string_view> values;
+  size_t (*get)() = nullptr;
+  void (*set)(size_t value) = nullptr;
+};
+
+constexpr std::string_view RESET = "Reset the settings";
+constexpr std::string_view ABOUT = "About Dolphin3DS";
+
+const std::vector<Option> OPTIONS{
+    {"Translate PowerPC code",
+     "Turns the code of a game into code for the CPU of the 3DS. This is many times faster than "
+     "working through it step by step. \"careful\" is a little slower. Use it if a game freezes or "
+     "crashes. \"cached\" and \"off\" do without the translation, to find out if a problem comes "
+     "from it. It counts from the next game on.",
+     {"on", "careful", "cached", "off"},
+     [] { return static_cast<size_t>(Settings::GetGameCode()); },
+     [](size_t value) { Settings::SetGameCode(static_cast<Settings::GameCode>(value)); }},
+    {"Draw with the graphics chip",
+     "The graphics chip of the 3DS draws the picture of a game. With \"careful\" the CPU works out "
+     "where the corners of all models are, which takes longer. Use it if models look wrong. With "
+     "\"off\" the CPU draws everything, which is very slow. It counts from the next game on.",
+     {"on", "careful", "off"},
+     [] { return static_cast<size_t>(Settings::GetGraphics()); },
+     [](size_t value) { Settings::SetGraphics(static_cast<Settings::Graphics>(value)); }},
+    {"Draw on the second core",
+     "One core of the processor runs the game while another one draws for it. With \"in step\" the "
+     "game waits for the drawing at the end of each picture. Use it if the picture flickers or a "
+     "game hangs. \"known games\" only does it for games that Dolphin knows to work that way. It "
+     "counts from the next game on.",
+     {"on", "in step", "known games"},
+     [] { return static_cast<size_t>(Settings::GetTwoCores()); },
+     [](size_t value) { Settings::SetTwoCores(static_cast<Settings::TwoCores>(value)); }},
+    {"Read vertices faster",
+     "The graphics chip has a hidden setting for how it reads the corners of models. Dolphin3DS "
+     "tries it before the first game and only uses it if that takes less time and the pictures "
+     "stay "
+     "the same. Switch it off if models flicker or have holes. It counts from the next game on.",
+     {"off", "on"},
+     [] { return static_cast<size_t>(Settings::ReadsVerticesFaster()); },
+     [](size_t value) { Settings::SetReadsVerticesFaster(value != 0); }},
+    {"Speed and memory lines",
+     "Shows what takes the time while a game runs, how the memory is used, and the newest lines of "
+     "the log on the bottom screen. The HOME menu can switch it on and off as well.",
+     {"off", "on"},
+     [] { return static_cast<size_t>(Settings::ShowsDetails()); },
+     [](size_t value) { Settings::SetShowsDetails(value != 0); }},
+    {RESET,
+     "All settings and the controls go back to how they were at first. Your games and saves "
+     "stay.",
+     {}},
+    {ABOUT, {}, {}},
 };
 
 std::string DescribeBuild()
 {
-  return fmt::format("GameCube and Wii games on the New 3DS, made from the emulator Dolphin.\n\n"
-                     "Build {:08x}\n{} MB of memory\n\ngithub.com/adh64/Dolphin3DS\n"
-                     "discord.gg/BSwpVhjmMV",
-                     CodeInfo::GetChecksum(), MemoryMode::Query().app_region_size >> 20);
+  return fmt::format(
+      "GameCube and Wii emulator for the New 3DS, made from Dolphin. It has {} MB of "
+      "memory here.\n\nSource code: github.com/adh64/Dolphin3DS\n"
+      "Discord: discord.gg/BSwpVhjmMV\n\nBuild {:08x}",
+      MemoryMode::Query().app_region_size >> 20, CodeInfo::GetChecksum());
 }
 
-std::vector<UI::Setting> MakeSettings()
+std::vector<UI::Row> GetRows()
 {
-  return {
-      {.icon = UI::Icon::Cpu,
-       .name = "Game code",
-       .description = "How Dolphin runs the code of a game.",
-       .choices = {{"JIT", "Fastest"},
-                   {"JIT, compatible", "If a game freezes or crashes"},
-                   {"Cached interpreter", "Very slow"},
-                   {"Interpreter", "Slowest, only for tests"}},
-       .current = static_cast<size_t>(Settings::GetGameCode())},
-      {.icon = UI::Icon::Monitor,
-       .name = "Graphics",
-       .description = "What draws the picture of a game.",
-       .choices = {{"3DS GPU", "Fastest"},
-                   {"3DS GPU, compatible", "If models look wrong"},
-                   {"Software", "Very slow"}},
-       .current = static_cast<size_t>(Settings::GetGraphics())},
-      {.icon = UI::Icon::Columns,
-       .name = "Two cores",
-       .description = "Whether a game and its graphics run at the same time.",
-       .choices = {{"Always", "Fastest"},
-                   {"Always, in step", "If the picture flickers or a game hangs"},
-                   {"If stable", "Only games that Dolphin knows to work"}},
-       .current = static_cast<size_t>(Settings::GetTwoCores())},
-      {.icon = UI::Icon::Gauge,
-       .name = "Details in games",
-       .description = "Shows what takes the time while you play, and Dolphin's messages.",
-       .choices = {{"Off", ""}, {"On", ""}},
-       .current = Settings::ShowsDetails() ? size_t{1} : size_t{0}},
-      {.icon = UI::Icon::Reset,
-       .name = "Default settings",
-       .description = "Resets all settings and the controls. Your games and saves stay.",
-       .action = "Reset"},
-      {.icon = UI::Icon::Info,
-       .name = "About Dolphin3DS",
-       .description = DescribeBuild(),
-       .action = ""},
-  };
-}
-
-void Apply(Row row, size_t choice)
-{
-  switch (row)
+  std::vector<UI::Row> rows;
+  for (const Option& option : OPTIONS)
   {
-  case Row::GameCode:
-    return Settings::SetGameCode(static_cast<Settings::GameCode>(choice));
-  case Row::Graphics:
-    return Settings::SetGraphics(static_cast<Settings::Graphics>(choice));
-  case Row::TwoCores:
-    return Settings::SetTwoCores(static_cast<Settings::TwoCores>(choice));
-  case Row::Details:
-    return Settings::SetShowsDetails(choice != 0);
-  case Row::Defaults:
-  case Row::About:
-    return;
+    rows.push_back({std::string(option.name),
+                    std::string(option.get ? option.values[option.get()] : std::string_view())});
   }
-}
-
-// The time of day. The 3DS's clock runs in local time.
-std::string GetClock()
-{
-  const std::time_t now = std::time(nullptr);
-  const std::tm* const time = std::gmtime(&now);
-  return time ? fmt::format("{}:{:02}", time->tm_hour, time->tm_min) : std::string();
+  return rows;
 }
 
 std::optional<UI::Input::Point> GetTouch()
@@ -126,16 +124,10 @@ std::optional<UI::Input::Point> GetTouch()
   return UI::Input::Point{touch.px, touch.py};
 }
 
-UI::Input GetListInput()
+std::optional<size_t> GetTappedButton(std::span<const UI::Button> buttons)
 {
-  const u32 keys = hidKeysDownRepeat();
-  return {.up = (keys & KEY_UP) != 0,
-          .down = (keys & KEY_DOWN) != 0,
-          .is_held = (hidKeysDown() & (KEY_UP | KEY_DOWN)) == 0,
-          .page_up = (keys & KEY_L) != 0,
-          .page_down = (keys & KEY_R) != 0,
-          .choose = (hidKeysDown() & KEY_A) != 0,
-          .touch = GetTouch()};
+  const std::optional<UI::Input::Point> tap = GetTap();
+  return tap ? UI::FindButton(buttons, tap->x, tap->y) : std::nullopt;
 }
 
 // Waits for the next frame, and reads the buttons. Returns false if Dolphin3DS has to end.
@@ -157,9 +149,9 @@ class MainMenu
 {
 public:
   MainMenu()
-      : m_game_list(UI::LIST_AREA, UI::GAME_ROW_HEIGHT),
-        m_setting_list(UI::LIST_AREA, UI::SETTING_ROW_HEIGHT)
+      : m_game_list(UI::LIST_AREA, UI::ROW_HEIGHT), m_option_list(UI::LIST_AREA, UI::ROW_HEIGHT)
   {
+    m_option_list.SetSize(OPTIONS.size());
   }
 
   std::optional<GameList::Entry> Run()
@@ -173,12 +165,6 @@ public:
     LogFile::DeleteOldFile();
     while (WaitForInput())
     {
-      if (std::string clock = GetClock(); clock != m_clock)
-      {
-        m_clock = std::move(clock);
-        m_top_changed = true;
-      }
-
       switch (m_page == Page::Games ? UpdateGames() : UpdateSettings())
       {
       case Result::Start:
@@ -229,57 +215,34 @@ private:
   Result UpdateGames()
   {
     const u32 keys = hidKeysDown();
-    std::optional<UI::ListButton> button;
-    if ((keys & KEY_X) != 0)
-      button = UI::ListButton::Settings;
-    else if ((keys & KEY_Y) != 0)
-      button = UI::ListButton::LookAgain;
-    else if ((keys & KEY_START) != 0)
-      button = UI::ListButton::Exit;
-    else if ((keys & KEY_TOUCH) != 0 && m_games.empty())
-      button = UI::FindNoGamesButton(GetTouch()->x, GetTouch()->y);
-    else if ((keys & KEY_TOUCH) != 0)
-      button = UI::FindGameListButton(GetTouch()->x, GetTouch()->y);
-
-    if (button == UI::ListButton::Settings)
+    const std::optional<size_t> button = GetTappedButton(GAME_BUTTONS);
+    if ((keys & KEY_X) != 0 || button == size_t{1})
     {
-      m_settings = MakeSettings();
-      m_setting_list.SetSize(m_settings.size());
       m_page = Page::Settings;
       m_top_changed = m_bottom_changed = true;
       return Result::Continue;
     }
-    if (button == UI::ListButton::LookAgain)
+    if ((keys & KEY_Y) != 0 || button == size_t{2})
     {
       FindGames();
       return Result::Continue;
     }
-    if (button == UI::ListButton::Exit)
+    if ((keys & KEY_START) != 0 || button == size_t{3})
       return Result::Exit;
 
     const UI::ScrollList::Event event = UpdateList(&m_game_list);
-    if (m_games.empty())
-      return Result::Continue;
-    if (button != UI::ListButton::Start && event != UI::ScrollList::Event::Chosen)
-      return Result::Continue;
-    if (m_games[m_game_list.GetSelected()].platform != "?")
-      return Result::Start;
-    ShowError("This file can't be read",
-              "Dolphin doesn't know its format, or a part of it is missing.", {"B", "Back"}, KEY_B);
-    m_bottom_changed = true;
-    return Result::Continue;
+    const bool is_chosen = button == size_t{0} || event == UI::ScrollList::Event::Chosen;
+    // (The top screen says what's wrong with a file that can't be read.)
+    return is_chosen && !m_games.empty() && m_games[m_game_list.GetSelected()].platform != "?" ?
+               Result::Start :
+               Result::Continue;
   }
 
   Result UpdateSettings()
   {
     const u32 keys = hidKeysDown();
-    std::optional<UI::ListButton> button;
-    if ((keys & (KEY_B | KEY_X)) != 0)
-      button = UI::ListButton::Back;
-    else if ((keys & KEY_TOUCH) != 0)
-      button = UI::FindSettingsButton(m_settings[m_setting_list.GetSelected()], GetTouch()->x,
-                                      GetTouch()->y);
-    if (button == UI::ListButton::Back)
+    const std::optional<size_t> button = GetTappedButton(SETTING_BUTTONS);
+    if ((keys & (KEY_B | KEY_X)) != 0 || button == size_t{1})
     {
       if (std::exchange(m_settings_changed, false))
         Settings::Save();
@@ -288,50 +251,42 @@ private:
       return Result::Continue;
     }
 
-    const UI::ScrollList::Event event = UpdateList(&m_setting_list);
-    const Row row = static_cast<Row>(m_setting_list.GetSelected());
-    UI::Setting& setting = m_settings[m_setting_list.GetSelected()];
-    const bool is_chosen =
-        button == UI::ListButton::Change || event == UI::ScrollList::Event::Chosen;
-    if (is_chosen && row == Row::Defaults)
-      return AskForDefaults();
-    if (setting.choices.empty())
+    const UI::ScrollList::Event event = UpdateList(&m_option_list);
+    const Option& option = OPTIONS[m_option_list.GetSelected()];
+    const bool is_chosen = button == size_t{0} || event == UI::ScrollList::Event::Chosen;
+    if (is_chosen && option.name == RESET)
+      AskForReset();
+    if (!option.set)
       return Result::Continue;
 
     const u32 repeated_keys = hidKeysDownRepeat();
-    size_t choice = setting.current;
+    size_t step = 0;
     if (is_chosen || (repeated_keys & KEY_RIGHT) != 0)
-      choice = (choice + 1) % setting.choices.size();
+      step = 1;
     else if ((repeated_keys & KEY_LEFT) != 0)
-      choice = (choice + setting.choices.size() - 1) % setting.choices.size();
-    if (choice != setting.current)
+      step = option.values.size() - 1;
+    if (step != 0)
     {
-      setting.current = choice;
-      Apply(row, choice);
-      m_settings_changed = m_top_changed = m_bottom_changed = true;
+      option.set((option.get() + step) % option.values.size());
+      m_settings_changed = m_bottom_changed = true;
     }
     return Result::Continue;
   }
 
-  Result AskForDefaults()
+  void AskForReset()
   {
-    constexpr std::array BUTTONS{UI::ButtonName{"A", "Reset"}, UI::ButtonName{"B", "Back"}};
+    constexpr std::array BUTTONS{UI::Button{6, 100, "A Reset"}, UI::Button{214, 100, "B Back"}};
     constexpr std::array<u32, 2> KEYS{KEY_A, KEY_B};
-    if (Ask({.icon = UI::Icon::Reset,
-             .color = UI::Theme::ACCENT,
-             .title = "Reset the settings?",
+    if (Ask({.title = "Reset the settings?",
              .text = "All settings and the controls go back to how they were at first. Your games "
                      "and saves stay.",
-             .details = {},
-             .buttons = BUTTONS},
-            KEYS) == size_t{0})
+             .details = {}},
+            BUTTONS, KEYS) == size_t{0})
     {
-      const BusyScreen screen("Resetting the settings");
+      const BusyScreen screen("Resetting ...");
       Settings::RestoreDefaults();
-      m_settings = MakeSettings();
     }
     m_top_changed = m_bottom_changed = true;
-    return Result::Continue;
   }
 
   // Finds out what has to be drawn again, too.
@@ -350,31 +305,46 @@ private:
     {
       Display::Picture picture(Screen::Bottom);
       if (m_page == Page::Settings)
-        UI::DrawSettings(picture.GetCanvas(), m_settings, m_setting_list);
-      else if (m_games.empty())
-        UI::DrawNoGames(picture.GetCanvas(), Storage::GetVisiblePath(m_games_folder));
+      {
+        UI::DrawRows(picture.GetCanvas(),
+                     {.title = "Settings", .note = {}, .buttons = SETTING_BUTTONS}, GetRows(),
+                     m_option_list);
+      }
       else
-        UI::DrawGameList(picture.GetCanvas(), m_games, m_game_list);
+      {
+        const std::string note = fmt::format("{} found", m_games.size());
+        UI::DrawGameList(picture.GetCanvas(),
+                         {.title = "Games", .note = note, .buttons = GAME_BUTTONS}, m_games,
+                         m_game_list);
+      }
     }
     if (std::exchange(m_top_changed, false))
     {
       Display::Picture picture(Screen::Top);
+      const Option& option = OPTIONS[m_option_list.GetSelected()];
       if (m_page == Page::Settings)
-        UI::DrawSettingPage(picture.GetCanvas(), m_settings[m_setting_list.GetSelected()]);
+      {
+        UI::DrawSettingPage(picture.GetCanvas(), option.name,
+                            option.name == ABOUT ? DescribeBuild() : std::string(option.help),
+                            Storage::GetVisiblePath(Settings::ConfigDir()));
+      }
       else if (m_games.empty())
-        UI::DrawWelcome(picture.GetCanvas(), m_clock);
+      {
+        UI::DrawNoGamesPage(picture.GetCanvas(), Storage::GetVisiblePath(m_games_folder));
+      }
       else
-        UI::DrawGamePage(picture.GetCanvas(), m_games[m_game_list.GetSelected()], m_clock);
+      {
+        const GameList::Entry& game = m_games[m_game_list.GetSelected()];
+        UI::DrawGamePage(picture.GetCanvas(), game, Storage::GetVisiblePath(game.path));
+      }
     }
   }
 
   std::string m_games_folder = Settings::GamesDir();
   Page m_page = Page::Games;
   std::vector<GameList::Entry> m_games;
-  std::vector<UI::Setting> m_settings;
   UI::ScrollList m_game_list;
-  UI::ScrollList m_setting_list;
-  std::string m_clock;
+  UI::ScrollList m_option_list;
   bool m_settings_changed = false;
   bool m_top_changed = true;
   bool m_bottom_changed = true;
@@ -388,17 +358,22 @@ std::optional<GameList::Entry> ChooseGame()
 
 void ShowWelcome()
 {
-  UI::DrawWelcome(Display::Picture(Screen::Top).GetCanvas(), GetClock());
+  UI::DrawWelcome(Display::Picture(Screen::Top).GetCanvas());
 }
 
 void ShowGame(const GameList::Entry& game)
 {
-  UI::DrawGamePage(Display::Picture(Screen::Top).GetCanvas(), game, GetClock());
+  UI::DrawGamePage(Display::Picture(Screen::Top).GetCanvas(), game,
+                   Storage::GetVisiblePath(game.path));
 }
 
-std::optional<size_t> Ask(const UI::Message& message, std::span<const u32> keys)
+std::optional<size_t> Ask(const UI::Message& message, std::span<const UI::Button> buttons,
+                          std::span<const u32> keys)
 {
-  UI::DrawMessage(Display::Picture(Screen::Bottom).GetCanvas(), message);
+  UI::DrawMessage(Display::Picture(Screen::Top).GetCanvas(), message);
+  UI::DrawButtons(Display::Picture(Screen::Bottom).GetCanvas(), buttons,
+                  buttons.size() == 1 ? "Press A or tap the button to go on." :
+                                        "Press a button or tap it.");
   while (WaitForInput())
   {
     const u32 keys_down = hidKeysDown();
@@ -407,23 +382,37 @@ std::optional<size_t> Ask(const UI::Message& message, std::span<const u32> keys)
       if ((keys_down & keys[i]) != 0)
         return i;
     }
-    if ((keys_down & KEY_TOUCH) == 0)
-      continue;
-    const UI::Input::Point touch = *GetTouch();
-    if (const std::optional<size_t> button = UI::FindMessageButton(message, touch.x, touch.y))
+    if (const std::optional<size_t> button = GetTappedButton(buttons))
       return button;
   }
   return std::nullopt;
 }
 
-void ShowError(std::string_view title, std::string_view text, UI::ButtonName button, u32 key)
+void ShowMessage(std::string_view title, std::string_view text)
 {
-  Ask({.icon = UI::Icon::Warning,
-       .color = UI::Theme::WARNING,
-       .title = title,
-       .text = text,
-       .details = {},
-       .buttons = {&button, 1}},
-      {&key, 1});
+  constexpr std::array<u32, 1> KEYS{KEY_A};
+  Ask({.title = title, .text = text, .details = {}}, OK_BUTTON, KEYS);
+}
+
+UI::Input GetListInput()
+{
+  const u32 keys = hidKeysDownRepeat();
+  return {.up = (keys & KEY_UP) != 0,
+          .down = (keys & KEY_DOWN) != 0,
+          .is_held = (hidKeysDown() & (KEY_UP | KEY_DOWN)) == 0,
+          .page_up = (keys & KEY_L) != 0,
+          .page_down = (keys & KEY_R) != 0,
+          .choose = (hidKeysDown() & KEY_A) != 0,
+          .touch = GetTouch()};
+}
+
+std::optional<UI::Input::Point> GetTap()
+{
+  return (hidKeysDown() & KEY_TOUCH) != 0 ? GetTouch() : std::nullopt;
+}
+
+std::string_view OnOff(bool is_on)
+{
+  return is_on ? "on" : "off";
 }
 }  // namespace Dolphin3DS::Menu

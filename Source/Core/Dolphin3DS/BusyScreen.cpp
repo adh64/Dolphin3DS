@@ -15,7 +15,6 @@
 #include "Dolphin3DS/Messages.h"
 #include "Dolphin3DS/Storage.h"
 #include "Dolphin3DS/UI/Screens.h"
-#include "Dolphin3DS/UI/Theme.h"
 
 namespace Dolphin3DS
 {
@@ -107,12 +106,6 @@ void BusyScreen::Draw()
     details = DescribeMainThread(now) + Messages::GetAlerts();
   }
   UI::DrawBusyMessage(Display::Picture(Display::Screen::Bottom).GetCanvas(),
-                      {.icon = UI::Icon::Wait,
-                       .color = UI::Theme::ACCENT,
-                       .title = m_title,
-                       .text = text,
-                       .details = details,
-                       .buttons = {}},
-                      now);
+                      {.title = m_title, .text = text, .details = details}, now);
 }
 }  // namespace Dolphin3DS

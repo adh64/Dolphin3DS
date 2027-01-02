@@ -113,6 +113,7 @@ std::string GetDetailName(const CoreTiming::CoreTimingManager& core_timing,
            detail == JitArm11::REPORTING    ? "this report" :
            detail == JitArm11::REVIVING     ? "using blocks again" :
            detail == JitArm11::LEARNING     ? "Boost" :
+           detail == JitArm11::WAITING      ? "waiting for the other core" :
                                               "between blocks";
   case CpuProfile::Activity::Wait:
     if (detail == CpuProfile::FOR_DISC)
@@ -411,6 +412,12 @@ void JitArm11::LogProfile()
       std::exchange(m_revived_blocks, 0), m_block_cache.GetBlockCount(),
       m_block_cache.GetKeptBlockCount(),
       (m_usual_code.GetSize() - m_usual_code.GetFreeSpace()) / 1024));
+  if (m_worker.IsStarted())
+  {
+    LogReport(fmt::format("{} of those blocks came from the other core, which took {} ms",
+                          std::exchange(m_background_blocks, 0),
+                          std::exchange(m_background_time, 0) / 1000));
+  }
   if (m_num_known_loops != 0)
   {
     LogReport(fmt::format("came to known loops {} times, and its own code did {} of their rounds",

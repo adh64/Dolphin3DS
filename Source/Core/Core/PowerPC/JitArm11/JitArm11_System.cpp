@@ -84,7 +84,7 @@ void MSRUpdatedHelper(PowerPC::PowerPCManager* power_pc)
 // leave supervisor mode, so generated code only checks when compiling.
 bool JitArm11::IsSupervisorMode() const
 {
-  return m_ppc_state.msr.PR == 0;
+  return m_guest.msr.PR == 0;
 }
 
 // --- Special purpose registers ---
@@ -296,7 +296,7 @@ bool JitArm11::CompileMtmsr(UGeckoInstruction inst)
   TST(value, Operand2::Imm(MSR_FP));
   const SlowBranch switches_fpu = BranchToSlow(IsFPUOn() ? CC_EQ : CC_NE);
   AddFarCode(switches_fpu.branch, [this, regs = switches_fpu.regs, next_pc, cycles,
-                                   flags = m_ppc_state.feature_flags ^ FEATURE_FLAG_MSR_FP] {
+                                   flags = m_guest.feature_flags ^ FEATURE_FLAG_MSR_FP] {
     EmitExitStores(regs, LIVE_ALL);
     MOV(R0, Operand2::Imm(static_cast<u32>(flags)));
     STRB(R0, PPC_REG, PPCSTATE_OFF(feature_flags));
@@ -524,6 +524,7 @@ void JitArm11::UpdateTimeBase()
   const CoreTiming::Globals& timing = m_system.GetCoreTiming().GetGlobals();
   if (timing.last_OC_factor_inverted != m_clock_factor)
   {
+    DropJob();
     m_clock_factor = timing.last_OC_factor_inverted;
     m_clear_requested = true;
   }

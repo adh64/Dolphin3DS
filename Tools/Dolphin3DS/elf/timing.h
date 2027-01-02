@@ -7,6 +7,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 #include <vector>
 
@@ -17,6 +18,15 @@ struct Cache
   uint32_t sets;
   uint64_t misses = 0;
   explicit Cache(uint32_t size) : tags(size / 32, 0xFFFFFFFF), next(size / 128), sets(size / 128) {}
+  // With RANDOM_WAYS=1, a new line replaces any of the four, as in the .firm.
+  static inline const bool s_is_random = std::getenv("RANDOM_WAYS") != nullptr;
+  static uint32_t GetRandom()
+  {
+    static uint32_t s_last = 1;
+    s_last = s_last * 1664525 + 1013904223;
+    return s_last >> 24;
+  }
+
   bool Access(uint32_t a)
   {
     const uint32_t line = a >> 5, set = line % sets;
@@ -26,7 +36,7 @@ struct Cache
         return true;
     ++misses;
     t[next[set]] = line;
-    next[set] = (next[set] + 1) & 3;
+    next[set] = (s_is_random ? GetRandom() : next[set] + 1) & 3;
     return false;
   }
 };

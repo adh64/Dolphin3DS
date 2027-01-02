@@ -521,7 +521,7 @@ bool JitArm11::PrepareGQR(u32 index, u32 pc)
     return false;
   }
   // Programs set most GQRs up once, and the others to the same values over and over.
-  const u32 value = m_ppc_state.spr[SPR_GQR0 + index];
+  const u32 value = m_guest.gqrs[index];
   LDR(R2, PPC_REG, SPROffset(SPR_GQR0 + index));
   CMPI2R(R2, Common::swap32(value), R3);
   AddSpeculationExit(BranchToSlow(CC_NE), Speculation::GQR, pc);
@@ -596,7 +596,7 @@ bool JitArm11::CompilePairedLoadStore(UGeckoInstruction inst)
 {
   // Without LSQE these raise a program exception: that's left to the interpreter. (Games set it
   // once, when they start.)
-  if (bJITLoadStorePairedOff || !HID2(m_ppc_state).LSQE)
+  if (bJITLoadStorePairedOff || !m_guest.has_quantized_access)
     return false;
 
   bool store = false;

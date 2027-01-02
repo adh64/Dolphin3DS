@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <initializer_list>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -16,142 +16,55 @@ namespace Dolphin3DS::UI
 {
 namespace
 {
-constexpr int MARGIN = 12;
-constexpr int RADIUS = 8;
-constexpr int FOOTER_HEIGHT = 28;
-constexpr Rect FOOTER{0, SCREEN_HEIGHT - FOOTER_HEIGHT, BOTTOM_WIDTH, FOOTER_HEIGHT};
+constexpr int HEADER_HEIGHT = 24;
+constexpr int MARGIN = 24;
+constexpr int RADIUS = 4;
+constexpr int TEXT_LINE = 14;
+constexpr int BIG_LINE = 26;
+constexpr Rect FOOTER{0, 208, BOTTOM_WIDTH, 26};
 
-// --- Buttons and their names ---
-
-constexpr int BUTTON_HEIGHT = 16;
-constexpr int BUTTON_GAP = 5;  // between a button and its name
-
-int GetButtonWidth(std::string_view button)
-{
-  return std::max(GetTextWidth(button, Font::Small) + 10, BUTTON_HEIGHT);
-}
-
-int GetButtonNameWidth(const ButtonName& name)
-{
-  return GetButtonWidth(name.button) + BUTTON_GAP + GetTextWidth(name.name, Font::Small);
-}
-
-void DrawButton(Canvas& canvas, int x, int center_y, std::string_view button)
-{
-  const Rect rect{x, center_y - BUTTON_HEIGHT / 2, GetButtonWidth(button), BUTTON_HEIGHT};
-  canvas.FillRoundedRect(rect, BUTTON_HEIGHT / 2, Theme::TEXT);
-  canvas.DrawTextIn(rect, button, Font::Small, Theme::BACKGROUND, Align::Center);
-}
-
-void DrawButtonName(Canvas& canvas, int x, int center_y, const ButtonName& name, Color color)
-{
-  DrawButton(canvas, x, center_y, name.button);
-  canvas.DrawTextIn({x + GetButtonWidth(name.button) + BUTTON_GAP, center_y, 0, 0}, name.name,
-                    Font::Small, color);
-}
-
-// Where the names of buttons are in the bottom line: spread over its whole width. A button without
-// a name is left out, and the others stay where they are.
-template <typename F>
-void ForEachFooterButton(std::span<const ButtonName> names, F f)
-{
-  int free = FOOTER.width - 2 * MARGIN;
-  for (const ButtonName& name : names)
-    free -= GetButtonNameWidth(name);
-  int x = FOOTER.x + MARGIN;
-  for (size_t i = 0; i < names.size(); ++i)
-  {
-    if (!names[i].name.empty())
-      f(i, x);
-    x += GetButtonNameWidth(names[i]);
-    if (names.size() > 1)
-      x += free / static_cast<int>(names.size() - 1);
-  }
-}
-
-void DrawFooter(Canvas& canvas, std::span<const ButtonName> names)
-{
-  canvas.FillRect(FOOTER, Theme::PANEL);
-  ForEachFooterButton(names, [&](size_t i, int x) {
-    DrawButtonName(canvas, x, FOOTER.CenterY(), names[i], Theme::TEXT);
-  });
-}
-
-struct ListButtonName
-{
-  ButtonName name;
-  ListButton button;
-};
-constexpr std::array GAME_LIST_BUTTONS{
-    ListButtonName{{"A", "Start"}, ListButton::Start},
-    ListButtonName{{"X", "Settings"}, ListButton::Settings},
-    ListButtonName{{"START", "Exit"}, ListButton::Exit},
-};
-constexpr std::array NO_GAMES_BUTTONS{
-    ListButtonName{{"Y", "Look again"}, ListButton::LookAgain},
-    ListButtonName{{"X", "Settings"}, ListButton::Settings},
-    ListButtonName{{"START", "Exit"}, ListButton::Exit},
-};
-std::array<ListButtonName, 2> GetSettingsButtons(const Setting& selected)
-{
-  return {ListButtonName{{"A", selected.action}, ListButton::Change},
-          ListButtonName{{"B", "Back"}, ListButton::Back}};
-}
-
-template <size_t N>
-std::array<ButtonName, N> GetNames(const std::array<ListButtonName, N>& buttons)
-{
-  std::array<ButtonName, N> names;
-  std::ranges::transform(buttons, names.begin(), &ListButtonName::name);
-  return names;
-}
-
-std::optional<size_t> FindFooterButton(std::span<const ButtonName> names, int x, int y)
-{
-  if (!FOOTER.Contains(x, y))
-    return std::nullopt;
-  std::optional<size_t> result;
-  ForEachFooterButton(names, [&](size_t i, int button_x) {
-    if (x >= button_x - MARGIN && x < button_x + GetButtonNameWidth(names[i]) + MARGIN)
-      result = i;
-  });
-  return result;
-}
-
-template <size_t N>
-std::optional<ListButton> FindListButton(const std::array<ListButtonName, N>& buttons, int x, int y)
-{
-  const std::optional<size_t> index = FindFooterButton(GetNames(buttons), x, y);
-  return index ? std::optional(buttons[*index].button) : std::nullopt;
-}
+constexpr std::string_view APP_NAME = "Dolphin3DS";
+constexpr std::string_view APP_DESCRIPTION = "GameCube and Wii emulator for the New 3DS";
 
 // --- Parts of the screens ---
 
-Rect GetBounds(const Canvas& canvas)
+void Clear(Canvas& canvas)
 {
-  return {0, 0, canvas.GetWidth(), canvas.GetHeight()};
+  canvas.FillRect({0, 0, canvas.GetWidth(), canvas.GetHeight()}, Theme::BACKGROUND);
 }
 
-// The top screen's background, and its first line.
-void DrawSea(Canvas& canvas, std::string_view title, std::string_view note)
+// Starts a page with the line at its top.
+void DrawHeader(Canvas& canvas, std::string_view title, std::string_view note)
 {
-  canvas.FillGradient(GetBounds(canvas), Theme::SKY, Theme::SEA);
-  for (int x = 0; x < canvas.GetWidth(); ++x)
-  {
-    const auto draw_wave = [&](float middle, float height, float speed, float start) {
-      canvas.FillColumn(x, middle + height * std::sin(x * speed + start), canvas.GetHeight(),
-                        Theme::WAVE.Fade(22));
-    };
-    draw_wave(180, 9, 0.0157f, 0.4f);
-    draw_wave(197, 7, 0.0204f, 2.9f);
-    draw_wave(214, 5, 0.0251f, 5.1f);
-  }
+  Clear(canvas);
+  const int width = canvas.GetWidth();
+  canvas.FillRect({0, 0, width, HEADER_HEIGHT}, Theme::PANEL);
+  canvas.FillRect({0, HEADER_HEIGHT, width, 1}, Theme::ACCENT);
+  const Rect line{8, 0, width - 16, HEADER_HEIGHT};
+  canvas.DrawTextIn(line, title, Font::Text, Theme::ACCENT);
+  canvas.DrawTextIn(line, note, Font::Text, Theme::DIM, Align::Right);
+}
 
-  constexpr int CENTER_Y = 19;
-  canvas.DrawLogo(29, CENTER_Y, LogoSize::Small, Theme::WHITE);
-  canvas.DrawTextIn({51, CENTER_Y, 0, 0}, title, Font::Strong, Theme::WHITE);
-  canvas.DrawTextIn({canvas.GetWidth() - MARGIN, CENTER_Y, 0, 0}, note, Font::Body,
-                    Theme::WHITE.Fade(85), Align::Right);
+void DrawPanel(Canvas& canvas, const Rect& rect)
+{
+  canvas.FillRoundedRect(rect, RADIUS, Theme::PANEL);
+}
+
+void DrawFooter(Canvas& canvas, std::span<const Button> buttons)
+{
+  for (const Button& button : buttons)
+  {
+    const Rect rect{button.x, FOOTER.y, button.width, FOOTER.height};
+    DrawPanel(canvas, rect);
+    canvas.DrawTextIn(rect, button.text, Font::Text, Theme::TEXT, Align::Center);
+  }
+}
+
+// A text of any length between the margins, in one color. Returns where it ends.
+int DrawText(Canvas& canvas, int y, std::string_view text, Font font, Color color)
+{
+  const Rect rect{MARGIN, y, canvas.GetWidth() - 2 * MARGIN, canvas.GetHeight() - y};
+  return y + canvas.DrawParagraph(rect, text, font, color);
 }
 
 void DrawScrollBar(Canvas& canvas, const ScrollList& list)
@@ -159,32 +72,30 @@ void DrawScrollBar(Canvas& canvas, const ScrollList& list)
   const std::optional<ScrollList::Handle> handle = list.GetHandle();
   if (!handle)
     return;
-  constexpr int WIDTH = 3;
   const Rect& area = list.GetArea();
-  canvas.FillRoundedRect({area.Right() - WIDTH - 2,
-                          area.y + static_cast<int>(handle->position * area.height), WIDTH,
-                          static_cast<int>(handle->length * area.height)},
-                         WIDTH / 2, Theme::PANEL_BRIGHT);
+  const Rect bar{area.Right() - 5, area.y, 3, area.height};
+  canvas.FillRect(bar, Theme::PANEL);
+  canvas.FillRect({bar.x, bar.y + static_cast<int>(handle->position * bar.height), bar.width,
+                   std::max(static_cast<int>(handle->length * bar.height), 6)},
+                  Theme::ACCENT);
 }
 
-// Calls a function for each row that can be seen, with the rectangle for what's in it.
+// Draws the page, and calls a function for what's in each row that can be seen.
 template <typename F>
-void DrawRows(Canvas& canvas, const ScrollList& list, F draw_row)
+void DrawList(Canvas& canvas, const ListPage& page, const ScrollList& list, F draw_row)
 {
+  DrawHeader(canvas, page.title, page.note);
   canvas.SetClip(list.GetArea());
   for (size_t i = list.GetFirstVisible(); i < list.GetVisibleEnd(); ++i)
   {
-    const Rect card = list.GetRow(i).Shrink(8, 2);
-    const bool is_selected = i == list.GetSelected();
-    if (is_selected)
-    {
-      canvas.FillRoundedRect(card, RADIUS, Theme::ACCENT.Fade(25));
-      canvas.DrawRoundedFrame(card, RADIUS, 1, Theme::ACCENT);
-    }
-    draw_row(i, card, is_selected);
+    const Rect row = list.GetRow(i);
+    const Rect card{row.x + 6, row.y + 1, 304, row.height - 3};
+    canvas.FillRoundedRect(card, RADIUS, i == list.GetSelected() ? Theme::SELECTED : Theme::PANEL);
+    draw_row(i, card);
   }
   canvas.ResetClip();
   DrawScrollBar(canvas, list);
+  DrawFooter(canvas, page.buttons);
 }
 
 std::string_view GetPlatformName(std::string_view platform)
@@ -193,24 +104,12 @@ std::string_view GetPlatformName(std::string_view platform)
     return "GameCube";
   if (platform == "DOL")
     return "Homebrew";
-  if (platform == "?")
-    return "Can't be read";
   return platform;
 }
 
-// "GameCube  •  USA  •  1.3 GB"
-std::string Join(std::initializer_list<std::string_view> parts)
+bool CanBeRead(const GameList::Entry& game)
 {
-  std::string text;
-  for (const std::string_view part : parts)
-  {
-    if (part.empty())
-      continue;
-    if (!text.empty())
-      text += "  •  ";
-    text += part;
-  }
-  return text;
+  return game.platform != "?";
 }
 
 std::string DescribeSize(u64 size)
@@ -229,170 +128,180 @@ std::string DescribeTime(int minutes)
     return fmt::format("{} min", minutes);
   return fmt::format("{} h {} min", minutes / 60, minutes % 60);
 }
-
-// A game's own picture, or the name of its console if it has none.
-void DrawBanner(Canvas& canvas, const Rect& rect, int radius, const Image& banner,
-                std::string_view platform, Font font, Color background)
-{
-  canvas.FillRoundedRect(rect, radius, background);
-  if (!banner.IsEmpty())
-    canvas.DrawImage(rect, radius, banner);
-  else
-    canvas.DrawTextIn(rect, platform, font, Theme::WHITE.Fade(70), Align::Center);
-}
 }  // namespace
 
-std::optional<ListButton> FindGameListButton(int x, int y)
+std::optional<size_t> FindButton(std::span<const Button> buttons, int x, int y)
 {
-  return FindListButton(GAME_LIST_BUTTONS, x, y);
+  if (y < FOOTER.y - 2)
+    return std::nullopt;
+  const auto button =
+      std::ranges::find_if(buttons, [x](const Button& b) { return x >= b.x && x < b.x + b.width; });
+  return button != buttons.end() ? std::optional(button - buttons.begin()) : std::nullopt;
 }
 
-std::optional<ListButton> FindNoGamesButton(int x, int y)
-{
-  return FindListButton(NO_GAMES_BUTTONS, x, y);
-}
+// --- Before a game starts ---
 
-std::optional<ListButton> FindSettingsButton(const Setting& selected, int x, int y)
+void DrawGamePage(Canvas& canvas, const GameList::Entry& game, std::string_view path)
 {
-  return FindListButton(GetSettingsButtons(selected), x, y);
-}
-
-void DrawGamePage(Canvas& canvas, const GameList::Entry& game, std::string_view note)
-{
-  DrawSea(canvas, "Dolphin3DS", note);
+  DrawHeader(canvas, APP_NAME, APP_DESCRIPTION);
 
   // GameCube banners have 96x32 pixels, and those of Wii games 192x64.
-  constexpr Rect BANNER{(TOP_WIDTH - 240) / 2, 46, 240, 80};
-  canvas.FillRoundedRect({BANNER.x - 3, BANNER.y - 3, BANNER.width + 6, BANNER.height + 6},
-                         RADIUS + 3, Theme::WHITE.Fade(22));
-  DrawBanner(canvas, BANNER, RADIUS, game.banner, GetPlatformName(game.platform), Font::Title,
-             Theme::WHITE.Fade(12));
-
-  const int center = canvas.GetWidth() / 2;
-  const int max_width = canvas.GetWidth() - 4 * MARGIN;
-  int maker_y = 177;
-  if (GetTextWidth(game.title, Font::Title) <= max_width)
+  constexpr Rect BANNER{MARGIN, 36, 192, 64};
+  if (!game.banner.IsEmpty())
   {
-    canvas.DrawText(center, 157, game.title, Font::Title, Theme::WHITE, Align::Center);
+    canvas.DrawImage(BANNER, 0, game.banner);
   }
   else
   {
-    constexpr int MAX_LINES = 2;
-    const int height = MAX_LINES * GetLineHeight(Font::Strong);
-    canvas.DrawParagraph({center - max_width / 2, 130, max_width, height}, game.title, Font::Strong,
-                         Theme::WHITE, Align::Center);
-    maker_y = 183;
+    DrawPanel(canvas, BANNER);
+    canvas.DrawTextIn(BANNER, GetPlatformName(game.platform), Font::Big, Theme::ACCENT,
+                      Align::Center);
   }
-  canvas.DrawText(center, maker_y, Shorten(game.maker, Font::Body, max_width), Font::Body,
-                  Theme::WHITE.Fade(85), Align::Center);
-  canvas.DrawText(center, 211,
-                  Join({game.banner.IsEmpty() ? "" : GetPlatformName(game.platform), game.country,
-                        DescribeSize(game.size)}),
-                  Font::Body, Theme::WHITE, Align::Center);
-  if (game.minutes_played > 0)
+
+  const Rect name{MARGIN, 108, canvas.GetWidth() - 2 * MARGIN, 2 * BIG_LINE};
+  const bool is_big = GetParagraphHeight(game.title, Font::Big, name.width) <= name.height;
+  int y = name.y + 4 +
+          canvas.DrawParagraph(name, game.title, is_big ? Font::Big : Font::Text, Theme::TEXT);
+  const auto draw_line = [&](std::string_view text) {
+    canvas.DrawParagraph({MARGIN, y, name.width, TEXT_LINE}, text, Font::Text, Theme::DIM);
+    y += TEXT_LINE;
+  };
+  if (CanBeRead(game))
   {
-    canvas.DrawText(center, 228, fmt::format("Played for {}", DescribeTime(game.minutes_played)),
-                    Font::Small, Theme::WHITE.Fade(75), Align::Center);
-  }
-}
-
-void DrawWelcome(Canvas& canvas, std::string_view note)
-{
-  DrawSea(canvas, "", note);
-  canvas.DrawLogo(canvas.GetWidth() / 2, 96, LogoSize::Large, Theme::WHITE);
-  canvas.DrawText(canvas.GetWidth() / 2, 168, "Dolphin3DS", Font::Title, Theme::WHITE,
-                  Align::Center);
-  canvas.DrawText(canvas.GetWidth() / 2, 187, "GameCube and Wii games on the New 3DS", Font::Body,
-                  Theme::WHITE.Fade(85), Align::Center);
-}
-
-void DrawGameList(Canvas& canvas, std::span<const GameList::Entry> games, const ScrollList& list)
-{
-  canvas.FillRect(GetBounds(canvas), Theme::BACKGROUND);
-  DrawRows(canvas, list, [&](size_t i, const Rect& card, bool is_selected) {
-    const GameList::Entry& game = games[i];
-    const Rect banner{card.x + 6, card.CenterY() - SMALL_BANNER_HEIGHT / 2, SMALL_BANNER_WIDTH,
-                      SMALL_BANNER_HEIGHT};
-    DrawBanner(canvas, banner, 4, game.small_banner, GetPlatformName(game.platform), Font::Small,
-               Theme::PANEL_BRIGHT);
-    const int x = banner.Right() + 10;
-    const int max_width = card.Right() - x - 10;
-    canvas.DrawText(x, card.CenterY() - 2, Shorten(game.title, Font::Strong, max_width),
-                    Font::Strong, Theme::TEXT);
-    const std::string description =
-        Join({game.small_banner.IsEmpty() ? "" : GetPlatformName(game.platform), game.country,
-              DescribeSize(game.size)});
-    canvas.DrawText(x, card.CenterY() + 13, Shorten(description, Font::Small, max_width),
-                    Font::Small, is_selected ? Theme::TEXT.Fade(80) : Theme::TEXT_SOFT);
-  });
-  DrawFooter(canvas, GetNames(GAME_LIST_BUTTONS));
-}
-
-void DrawNoGames(Canvas& canvas, std::string_view folder)
-{
-  DrawMessage(canvas, {.icon = Icon::Folder,
-                       .color = Theme::ACCENT,
-                       .title = "No games yet",
-                       .text = "Copy GameCube and Wii games to this folder on the SD card:",
-                       .details = folder});
-  DrawFooter(canvas, GetNames(NO_GAMES_BUTTONS));
-}
-
-void DrawSettingPage(Canvas& canvas, const Setting& setting)
-{
-  DrawSea(canvas, "Settings", {});
-
-  Rect area{2 * MARGIN, 44, canvas.GetWidth() - 4 * MARGIN, canvas.GetHeight() - 44 - MARGIN};
-  canvas.DrawText(area.x, area.y + 18, setting.name, Font::Title, Theme::WHITE);
-  area.y += 28;
-  area.height -= 28;
-  const int height =
-      canvas.DrawParagraph(area, setting.description, Font::Body, Theme::WHITE.Fade(90)) + 10;
-  area.y += height;
-  area.height -= height;
-
-  for (size_t i = 0; i < setting.choices.size(); ++i)
-  {
-    constexpr int ROW_HEIGHT = 32;
-    const bool is_current = i == setting.current;
-    const Rect row{area.x, area.y + static_cast<int>(i) * ROW_HEIGHT, area.width, ROW_HEIGHT - 3};
-    canvas.FillRoundedRect(row, 6, is_current ? Theme::WHITE : Theme::WHITE.Fade(12));
-    const Color color = is_current ? Theme::SEA : Theme::WHITE;
-    canvas.DrawTextIn({row.x + 10, row.y, 0, row.height}, setting.choices[i].name, Font::Strong,
-                      color);
-    canvas.DrawTextIn({row.x, row.y, row.width - 10, row.height}, setting.choices[i].description,
-                      Font::Small, color.Fade(85), Align::Right);
-  }
-}
-
-void DrawSettings(Canvas& canvas, std::span<const Setting> settings, const ScrollList& list)
-{
-  canvas.FillRect(GetBounds(canvas), Theme::BACKGROUND);
-  DrawRows(canvas, list, [&](size_t i, const Rect& card, bool is_selected) {
-    const Setting& setting = settings[i];
-    canvas.DrawIcon(card.x + 20, card.CenterY(), setting.icon, IconSize::Small,
-                    is_selected ? Theme::ACCENT : Theme::TEXT_SOFT);
-    canvas.DrawTextIn({card.x + 40, card.y, 0, card.height}, setting.name, Font::Strong,
-                      Theme::TEXT);
-    if (!setting.choices.empty())
+    if (!game.maker.empty())
+      draw_line(Shorten(game.maker, Font::Text, name.width));
+    std::string about(GetPlatformName(game.platform));
+    for (const std::string& part : {game.country, DescribeSize(game.size)})
     {
-      canvas.DrawTextIn({card.x, card.y, card.width - 14, card.height},
-                        setting.choices[setting.current].name, Font::Body,
-                        is_selected ? Theme::ACCENT : Theme::TEXT_SOFT, Align::Right);
+      if (!part.empty())
+        about += ", " + part;
     }
+    draw_line(about);
+    if (game.minutes_played > 0)
+      draw_line(fmt::format("Played for {}", DescribeTime(game.minutes_played)));
+  }
+  else
+  {
+    DrawText(canvas, y,
+             "Dolphin does not know the format of this file, or a part of it is missing.",
+             Font::Text, Theme::WARNING);
+  }
+  canvas.DrawParagraph({MARGIN, 218, name.width, TEXT_LINE}, Shorten(path, Font::Text, name.width),
+                       Font::Text, Theme::DIM);
+}
+
+void DrawNoGamesPage(Canvas& canvas, std::string_view folder)
+{
+  DrawHeader(canvas, APP_NAME, APP_DESCRIPTION);
+  DrawText(canvas, 48, "No games found", Font::Big, Theme::TEXT);
+  DrawText(canvas, 86, "Dump your own games and copy them to the SD card:", Font::Text, Theme::DIM);
+  constexpr int INDENT = 24;
+  int y = 114;
+  for (const std::string_view file : {"My game.iso", "Another game.rvz"})
+  {
+    canvas.DrawText(canvas.DrawText(MARGIN + INDENT, y + 11, folder, Font::Text, Theme::ACCENT),
+                    y + 11, file, Font::Text, Theme::ACCENT);
+    y += TEXT_LINE;
+  }
+  DrawText(canvas, 156,
+           "ISO, GCM, RVZ, WIA, GCZ, CISO and WBFS files work, and homebrew in DOL and ELF files. "
+           "They can be in folders, too.",
+           Font::Text, Theme::DIM);
+}
+
+void DrawWelcome(Canvas& canvas)
+{
+  DrawHeader(canvas, APP_NAME, APP_DESCRIPTION);
+}
+
+void DrawLoading(Canvas& canvas, std::string_view name)
+{
+  Clear(canvas);
+  DrawText(canvas, 70, "Loading ...", Font::Big, Theme::ACCENT);
+  DrawText(canvas, 106, name, Font::Text, Theme::TEXT);
+}
+
+void DrawGameList(Canvas& canvas, const ListPage& page, std::span<const GameList::Entry> games,
+                  const ScrollList& list)
+{
+  DrawList(canvas, page, list, [&](size_t i, const Rect& card) {
+    const GameList::Entry& game = games[i];
+    const int x = card.x + 10;
+    const int width = card.width - 20;
+    const bool can_be_read = CanBeRead(game);
+    canvas.DrawParagraph({x, card.y + 2, width, TEXT_LINE}, Shorten(game.title, Font::Text, width),
+                         Font::Text, can_be_read ? Theme::TEXT : Theme::DIM);
+    canvas.DrawParagraph({x, card.y + 15, width, TEXT_LINE},
+                         can_be_read ? GetPlatformName(game.platform) : "Cannot be read",
+                         Font::Text, can_be_read ? Theme::DIM : Theme::WARNING);
   });
-  DrawFooter(canvas, GetNames(GetSettingsButtons(settings[list.GetSelected()])));
+  if (games.empty())
+  {
+    canvas.DrawTextIn({MARGIN, LIST_AREA.y, 0, LIST_AREA.height},
+                      "The top screen tells where to put them.", Font::Text, Theme::DIM);
+  }
+}
+
+void DrawRows(Canvas& canvas, const ListPage& page, std::span<const Row> rows,
+              const ScrollList& list)
+{
+  DrawList(canvas, page, list, [&](size_t i, const Rect& card) {
+    const Rect line{card.x + 10, card.y, card.width - 22, card.height};
+    canvas.DrawTextIn(line, rows[i].name, Font::Text, Theme::TEXT);
+    canvas.DrawTextIn(line, rows[i].value, Font::Text, Theme::ACCENT, Align::Right);
+  });
+}
+
+void DrawSettingPage(Canvas& canvas, std::string_view name, std::string_view description,
+                     std::string_view note)
+{
+  DrawHeader(canvas, "Settings", note);
+  DrawText(canvas, 52, name, Font::Big, Theme::TEXT);
+  DrawText(canvas, 92, description, Font::Text, Theme::DIM);
 }
 
 // --- While a game runs ---
 
-namespace
+std::string_view GetBoostName(Boost boost)
 {
-void DrawCard(Canvas& canvas, const Rect& rect)
-{
-  canvas.FillRoundedRect(rect, RADIUS, Theme::PANEL);
+  switch (boost)
+  {
+  case Boost::Off:
+  case Boost::NeedsJit:
+    return "off";
+  case Boost::Watching:
+    return "learning";
+  case Boost::On:
+  case Boost::NothingFound:
+    return "on";
+  case Boost::Failed:
+    return "not here";
+  }
+  return {};
 }
 
+std::string DescribeBoost(Boost boost, int percent)
+{
+  switch (boost)
+  {
+  case Boost::Off:
+    return "HOME opens the menu, where you can switch it on.";
+  case Boost::Watching:
+    return "The game stands still for some seconds.";
+  case Boost::On:
+    return fmt::format("{}% less work for pictures that are left out.", percent);
+  case Boost::NothingFound:
+    return "There is nothing to leave out in this scene.";
+  case Boost::Failed:
+    return "It does not work with this game.";
+  case Boost::NeedsJit:
+    return "It needs the translation of PowerPC code.";
+  }
+  return {};
+}
+
+namespace
+{
 // The speed of the last minute, as a line.
 void DrawHistory(Canvas& canvas, const Rect& rect, std::span<const u8> speeds)
 {
@@ -400,7 +309,7 @@ void DrawHistory(Canvas& canvas, const Rect& rect, std::span<const u8> speeds)
   const auto get_y = [&](float speed) {
     return rect.Bottom() - 1.5f - std::min(speed, MAX_SPEED) / MAX_SPEED * (rect.height - 3);
   };
-  canvas.FillRect({rect.x, rect.Bottom() - 1, rect.width, 1}, Theme::PANEL_BRIGHT);
+  canvas.FillRect({rect.x, rect.Bottom() - 1, rect.width, 1}, Theme::SELECTED);
   if (speeds.size() < 2)
     return;
 
@@ -417,253 +326,200 @@ void DrawHistory(Canvas& canvas, const Rect& rect, std::span<const u8> speeds)
     // Down to where the last column was, so that steep parts of the line have no gaps.
     const float top = std::min(y, last_y) - 0.75f;
     const float bottom = std::max(y, last_y) + 0.75f;
-    canvas.FillColumn(x, y, rect.Bottom() - 1, Theme::ACCENT.Fade(14));
-    canvas.FillColumn(x, top, static_cast<int>(std::ceil(bottom)), Theme::ACCENT.Fade(75));
+    canvas.FillColumn(x, top, static_cast<int>(std::ceil(bottom)), Theme::ACCENT);
     last_y = y;
   }
-  canvas.FillCircle(rect.Right() - 2, static_cast<int>(std::lround(last_y)), 3, Theme::ACCENT);
 }
 
-struct BoostText
-{
-  std::string_view state;
-  Color color;
-  std::string text;
-};
+// What a button of the 3DS is in the game.
+using ButtonUse = std::pair<std::string_view, std::string_view>;
 
-BoostText DescribeBoost(const GameStatus& status)
+void DrawButtonUses(Canvas& canvas, int x, int y, std::span<const ButtonUse> uses)
 {
-  switch (status.boost)
+  constexpr int LETTER = 6;
+  for (const auto& [button, use] : uses)
   {
-  case Boost::Off:
-    return {"Off", Theme::TEXT_SOFT, "Tap HOME to make the game faster."};
-  case Boost::Watching:
-    return {"Learning", Theme::WARNING, "The game stands still for some seconds."};
-  case Boost::On:
-    return {"On", Theme::GOOD,
-            fmt::format("{}% less work in frames that you don't see.", status.boost_percent)};
-  case Boost::NothingFound:
-    return {"On", Theme::GOOD, "Nothing to leave out in this scene."};
-  case Boost::Failed:
-    return {"Off", Theme::BAD, "It doesn't work with this game."};
-  case Boost::NeedsJit:
-    return {"Off", Theme::TEXT_SOFT, "Only works with the JIT (see Settings)."};
+    x = canvas.DrawText(x, y, button, Font::Text, Theme::ACCENT) + LETTER;
+    x = canvas.DrawText(x, y, use, Font::Text, Theme::TEXT) + 2 * LETTER;
   }
-  return {};
 }
 
-// What the buttons are in Wii games, with the places of their names.
-struct ButtonPlace
+void DrawControls(Canvas& canvas, const Rect& rect, std::string_view platform)
 {
-  int x;
-  int line;
-  ButtonName name;
-};
-constexpr std::array WII_BUTTONS{
-    ButtonPlace{12, 0, {"X", "1"}},           ButtonPlace{12, 1, {"Y", "2"}},
-    ButtonPlace{54, 0, {"START", "+"}},       ButtonPlace{54, 1, {"SELECT", "–"}},
-    ButtonPlace{128, 0, {"L", "Z"}},          ButtonPlace{128, 1, {"R", "C"}},
-    ButtonPlace{172, 0, {"ZR", "HOME"}},      ButtonPlace{172, 1, {"C-Stick", "Shake"}},
-    ButtonPlace{12, 2, {"Touch", "Pointer"}}, ButtonPlace{128, 2, {"Circle Pad", "Nunchuk"}},
-};
+  const int x = rect.x + 10;
+  int y = rect.y + 16;
+  const auto draw_line = [&](std::initializer_list<ButtonUse> uses) {
+    DrawButtonUses(canvas, x, y, {uses.begin(), uses.size()});
+    y += TEXT_LINE + 2;
+  };
+  if (platform == "Wii")
+  {
+    draw_line({{"X", "1"}, {"Y", "2"}, {"START", "+"}, {"SELECT", "-"}, {"ZR", "HOME"}});
+    draw_line({{"L", "Z"}, {"R", "C"}, {"Touch", "pointer"}, {"C-Stick", "shake"}});
+    draw_line({{"Circle Pad", "Nunchuk"}});
+  }
+  else
+  {
+    canvas.DrawText(x, y, "All buttons are where you expect them.", Font::Text, Theme::TEXT);
+    y += TEXT_LINE + 2;
+    draw_line({{"ZL", "Z"}, {"ZR", "Z"}, {"Circle Pad", "Control Stick"}});
+  }
+}
 
-void DrawHeader(Canvas& canvas, const GameStatus& status)
+void DrawGameHeader(Canvas& canvas, const GameStatus& status)
 {
-  constexpr Rect HEADER{MARGIN, 0, BOTTOM_WIDTH - 2 * MARGIN, 34};
   const std::string_view platform = GetPlatformName(status.platform);
-  const int platform_width = GetTextWidth(platform, Font::Small);
-  canvas.DrawTextIn(HEADER, platform, Font::Small, Theme::TEXT_SOFT, Align::Right);
-  canvas.DrawTextIn(HEADER,
-                    Shorten(status.title, Font::Strong, HEADER.width - platform_width - MARGIN),
-                    Font::Strong, Theme::TEXT);
+  const int width = canvas.GetWidth() - 32 - GetTextWidth(platform, Font::Text);
+  DrawHeader(canvas, Shorten(status.title, Font::Text, width), platform);
 }
 
-void DrawGameButtons(Canvas& canvas, const GameStatus& status)
+// What's on the screen instead if the game isn't running. Returns false if it is.
+bool DrawActivity(Canvas& canvas, const GameStatus& status)
 {
-  const std::array buttons{ButtonName{"HOME", "Boost on or off"},
-                           ButtonName{status.can_hold_home ? "Hold HOME" : "HOME twice", "Stop"}};
-  DrawFooter(canvas, buttons);
+  if (status.activity.empty())
+    return false;
+  Clear(canvas);
+  DrawText(canvas, 70, status.activity, Font::Big, Theme::ACCENT);
+  DrawText(canvas, 106, status.activity_text, Font::Text, Theme::DIM);
+  return true;
 }
 }  // namespace
 
 void DrawGameStatus(Canvas& canvas, const GameStatus& status)
 {
-  canvas.FillRect(GetBounds(canvas), Theme::BACKGROUND);
-  DrawHeader(canvas, status);
+  if (DrawActivity(canvas, status))
+    return;
+  DrawGameHeader(canvas, status);
 
-  // Speed
-  constexpr Rect SPEED{8, 34, 174, 106};
-  DrawCard(canvas, SPEED);
-  canvas.DrawText(SPEED.x + 12, SPEED.y + 18, "Speed", Font::Small, Theme::TEXT_SOFT);
+  constexpr Rect SPEED{6, 31, 186, 104};
+  DrawPanel(canvas, SPEED);
+  const Rect speed_line{SPEED.x + 10, SPEED.y + 4, SPEED.width - 20, 16};
+  canvas.DrawTextIn(speed_line, "Speed", Font::Text, Theme::DIM);
   if (status.speed)
   {
-    canvas.DrawText(SPEED.Right() - 12, SPEED.y + 18,
-                    fmt::format("{} FPS", status.frames_per_second), Font::Small, Theme::TEXT_SOFT,
-                    Align::Right);
+    canvas.DrawTextIn(speed_line, fmt::format("{} FPS", status.frames_per_second), Font::Text,
+                      Theme::DIM, Align::Right);
+    canvas.DrawTextIn({SPEED.x + 10, SPEED.y + 22, 0, 50}, fmt::format("{}%", *status.speed),
+                      Font::Number, Theme::TEXT);
   }
-  if (!status.activity.empty())
-  {
-    canvas.DrawTextIn({SPEED.x + 12, SPEED.y + 22, 0, 50}, status.activity, Font::Title,
-                      Theme::TEXT);
-  }
-  else
-  {
-    canvas.DrawText(SPEED.x + 11, SPEED.y + 69,
-                    status.speed ? fmt::format("{}%", *status.speed) : "–", Font::Number,
-                    Theme::TEXT);
-  }
-  DrawHistory(canvas, {SPEED.x + 12, SPEED.y + 77, SPEED.width - 24, 20}, status.speed_history);
+  DrawHistory(canvas, {SPEED.x + 10, SPEED.y + 76, SPEED.width - 20, 20}, status.speed_history);
 
-  // Boost
-  constexpr Rect BOOST{190, 34, 122, 106};
-  const BoostText boost = DescribeBoost(status);
-  DrawCard(canvas, BOOST);
-  canvas.DrawText(BOOST.x + 12, BOOST.y + 18, "Boost", Font::Small, Theme::TEXT_SOFT);
-  canvas.DrawIcon(BOOST.Right() - 18, BOOST.y + 14, Icon::Boost, IconSize::Small, boost.color);
-  canvas.DrawTextIn({BOOST.x + 12, BOOST.y + 41, 0, 0}, boost.state, Font::Title, Theme::TEXT);
-  canvas.DrawParagraph({BOOST.x + 12, BOOST.y + 58, BOOST.width - 18, 44}, boost.text, Font::Small,
-                       Theme::TEXT_SOFT);
+  constexpr Rect BOOST{198, 31, 116, 104};
+  DrawPanel(canvas, BOOST);
+  const Rect boost_line{BOOST.x + 10, BOOST.y + 4, BOOST.width - 20, 16};
+  canvas.DrawTextIn(boost_line, "Boost", Font::Text, Theme::DIM);
+  canvas.DrawTextIn(boost_line, GetBoostName(status.boost), Font::Text, Theme::ACCENT,
+                    Align::Right);
+  canvas.DrawParagraph({BOOST.x + 10, BOOST.y + 26, BOOST.width - 18, BOOST.height - 28},
+                       DescribeBoost(status.boost, status.boost_percent), Font::Text, Theme::TEXT);
 
   // Controls, or what has gone wrong
-  constexpr Rect LOWER{8, 146, BOTTOM_WIDTH - 16, 60};
-  DrawCard(canvas, LOWER);
+  constexpr Rect LOWER{6, 140, 308, 64};
+  DrawPanel(canvas, LOWER);
   if (!status.warning.empty())
   {
-    canvas.DrawIcon(LOWER.x + 20, LOWER.y + 17, Icon::Warning, IconSize::Small, Theme::WARNING);
-    canvas.DrawParagraph({LOWER.x + 36, LOWER.y + 9, LOWER.width - 48, LOWER.height - 12},
-                         status.warning, Font::Small, Theme::TEXT);
-  }
-  else if (status.platform == "Wii")
-  {
-    for (const ButtonPlace& place : WII_BUTTONS)
-      DrawButtonName(canvas, LOWER.x + place.x, LOWER.y + 12 + place.line * 18, place.name,
-                     Theme::TEXT);
+    canvas.DrawParagraph({LOWER.x + 10, LOWER.y + 4, LOWER.width - 20, LOWER.height - 6},
+                         status.warning, Font::Text, Theme::WARNING);
   }
   else
   {
-    canvas.DrawTextIn({LOWER.x + 12, LOWER.y + 18, 0, 0},
-                      "All buttons are where you'd expect them.", Font::Small, Theme::TEXT);
-    DrawButtonName(canvas, LOWER.x + 12, LOWER.y + 41, {"ZL", "Z"}, Theme::TEXT);
-    DrawButtonName(canvas, LOWER.x + 60, LOWER.y + 41, {"ZR", "Z"}, Theme::TEXT);
-    DrawButtonName(canvas, LOWER.x + 108, LOWER.y + 41, {"Circle Pad", "Control Stick"},
-                   Theme::TEXT);
+    DrawControls(canvas, LOWER, status.platform);
   }
-  DrawGameButtons(canvas, status);
+  canvas.DrawTextIn(FOOTER, "HOME opens the menu.", Font::Text, Theme::DIM, Align::Center);
 }
 
 void DrawGameDetails(Canvas& canvas, const GameStatus& status, std::span<const std::string> numbers,
                      std::span<const LogLine> log)
 {
-  canvas.FillRect(GetBounds(canvas), Theme::BACKGROUND);
-  DrawHeader(canvas, status);
+  if (DrawActivity(canvas, status))
+    return;
+  DrawGameHeader(canvas, status);
 
-  const int line_height = GetLineHeight(Font::Small) - 1;
-  const Rect card{8, 34, BOTTOM_WIDTH - 16,
-                  (static_cast<int>(numbers.size()) + 1) * line_height + 9};
-  DrawCard(canvas, card);
-  const BoostText boost = DescribeBoost(status);
-  std::string summary =
-      !status.activity.empty() ? status.activity :
-      status.speed ? fmt::format("Speed {}%, {} FPS", *status.speed, status.frames_per_second) :
-                     "";
-  int y = card.y + 13;
-  canvas.DrawText(card.x + 8, y, summary, Font::Small, Theme::TEXT);
-  canvas.DrawText(card.Right() - 8, y,
-                  status.boost == Boost::On ? fmt::format("Boost: {}%", status.boost_percent) :
-                                              fmt::format("Boost: {}", boost.state),
-                  Font::Small, boost.color, Align::Right);
-  for (const std::string& line : numbers)
+  constexpr int LINE = 12;
+  const Rect card{6, 29, 308, (static_cast<int>(numbers.size()) + 1) * LINE + 6};
+  DrawPanel(canvas, card);
+  Rect line{card.x + 6, card.y + 3, card.width - 12, LINE};
+  if (status.speed)
   {
-    y += line_height;
-    canvas.DrawText(card.x + 8, y, line, Font::Small, Theme::TEXT_SOFT);
+    canvas.DrawTextIn(line,
+                      fmt::format("Speed {}%, {} FPS", *status.speed, status.frames_per_second),
+                      Font::Text, Theme::TEXT);
+  }
+  canvas.DrawTextIn(line,
+                    status.boost == Boost::On ? fmt::format("Boost on, {}%", status.boost_percent) :
+                                                fmt::format("Boost {}", GetBoostName(status.boost)),
+                    Font::Text, Theme::ACCENT, Align::Right);
+  for (const std::string& number : numbers)
+  {
+    line.y += LINE;
+    canvas.DrawTextIn(line, Shorten(number, Font::Text, line.width), Font::Text, Theme::DIM);
   }
 
   // The log, from the bottom up as far as there's room.
-  const Rect area{MARGIN, card.Bottom() + 4, BOTTOM_WIDTH - 2 * MARGIN,
-                  FOOTER.y - 2 - (card.Bottom() + 4)};
+  const Rect area{card.x + 6, card.Bottom() + 3, card.width - 12,
+                  SCREEN_HEIGHT - 3 - (card.Bottom() + 3)};
   canvas.SetClip(area);
   int bottom = area.Bottom();
   for (size_t i = log.size(); i > 0 && bottom > area.y; --i)
   {
-    const LogLine& line = log[i - 1];
-    const Color color = line.kind == LogLine::Kind::Error   ? Theme::BAD :
-                        line.kind == LogLine::Kind::Warning ? Theme::WARNING :
-                                                              Theme::TEXT_SOFT;
-    bottom -= GetParagraphHeight(line.text, Font::Small, area.width);
+    const LogLine& entry = log[i - 1];
+    bottom -= GetParagraphHeight(entry.text, Font::Text, area.width);
     if (bottom < area.y && i != log.size())
       break;
-    canvas.DrawParagraph({area.x, bottom, area.width, canvas.GetHeight()}, line.text, Font::Small,
-                         color);
+    canvas.DrawParagraph({area.x, bottom, area.width, canvas.GetHeight()}, entry.text, Font::Text,
+                         entry.kind == LogLine::Kind::Note ? Theme::DIM : Theme::WARNING);
   }
   canvas.ResetClip();
-  DrawGameButtons(canvas, status);
 }
 
 // --- Messages ---
 
 void DrawMessage(Canvas& canvas, const Message& message)
 {
-  canvas.FillRect(GetBounds(canvas), Theme::BACKGROUND);
-  const Rect area = GetBounds(canvas).Shrink(2 * MARGIN, 0);
-  const auto draw_text = [&](int y, int height) {
-    canvas.DrawParagraph({area.x, y, area.width, height}, message.text, Font::Body,
-                         Theme::TEXT_SOFT, Align::Center);
-  };
-  if (message.details.empty())
-  {
-    canvas.DrawIcon(area.CenterX(), 72, message.icon, IconSize::Large, message.color);
-    canvas.DrawText(area.CenterX(), 110, message.title, Font::Title, Theme::TEXT, Align::Center);
-    draw_text(120, 80);
-  }
-  else
-  {
-    // The details can need a lot of room, so the icon is beside the title, and everything starts
-    // further up the more there is.
-    constexpr int HEADER_HEIGHT = 33;
-    constexpr int ICON_WIDTH = 32;
-    constexpr int SPACE = 8;
-    const int text_height = std::min(GetParagraphHeight(message.text, Font::Body, area.width), 110);
-    Rect card{SPACE, 0, canvas.GetWidth() - 2 * SPACE, 0};
-    card.height =
-        GetParagraphHeight(message.details, Font::Small, card.Shrink(10, SPACE).width) + 2 * SPACE;
-    const int height = HEADER_HEIGHT + text_height + SPACE + card.height;
-    int y = std::max((FOOTER.y - height) * 2 / 5, SPACE);
+  Clear(canvas);
+  const int width = canvas.GetWidth() - 2 * MARGIN;
+  const int height = GetParagraphHeight(message.text, Font::Text, width) +
+                     GetParagraphHeight(message.details, Font::Text, width);
+  // A long one starts further up.
+  const int y =
+      DrawText(canvas, height > 7 * TEXT_LINE ? 8 : 60, message.title, Font::Big, Theme::WARNING);
+  const int end = DrawText(canvas, y + 8, message.text, Font::Text, Theme::TEXT);
+  canvas.SetClip({0, 0, canvas.GetWidth(), canvas.GetWidth() == TOP_WIDTH ? 240 : FOOTER.y});
+  DrawText(canvas, end + 6, message.details, Font::Text, Theme::DIM);
+  canvas.ResetClip();
+}
 
-    const int x = area.CenterX() - (GetTextWidth(message.title, Font::Title) + ICON_WIDTH) / 2;
-    canvas.DrawIcon(x + ICON_WIDTH / 2 - 5, y + 16, message.icon, IconSize::Large, message.color);
-    canvas.DrawText(x + ICON_WIDTH, y + 23, message.title, Font::Title, Theme::TEXT);
-    y += HEADER_HEIGHT;
-    draw_text(y, text_height);
-    card.y = y + text_height + SPACE;
-    card.height = std::min(card.height, FOOTER.y - SPACE - card.y);
-    DrawCard(canvas, card);
-    canvas.DrawParagraph(card.Shrink(10, SPACE), message.details, Font::Small, Theme::TEXT);
-  }
-  if (!message.buttons.empty())
-    DrawFooter(canvas, message.buttons);
+void DrawButtons(Canvas& canvas, std::span<const Button> buttons, std::string_view hint)
+{
+  Clear(canvas);
+  DrawText(canvas, 100, hint, Font::Text, Theme::DIM);
+  DrawFooter(canvas, buttons);
+}
+
+void DrawButtonsBelow(Canvas& canvas, std::span<const Button> buttons)
+{
+  DrawFooter(canvas, buttons);
 }
 
 void DrawBusyMessage(Canvas& canvas, const Message& message, u64 time_ms)
 {
-  DrawMessage(canvas, message);
+  Clear(canvas);
+  const int y =
+      DrawText(canvas, message.details.empty() ? 70 : 8, message.title, Font::Big, Theme::ACCENT);
+  const int end = DrawText(canvas, y + 10, message.text, Font::Text, Theme::DIM);
+  canvas.SetClip({0, 0, canvas.GetWidth(), FOOTER.y});
+  DrawText(canvas, end + 6, message.details, Font::Text, Theme::DIM);
 
-  constexpr int WIDTH = 160;
-  constexpr int HEIGHT = 6;
-  constexpr int PART_WIDTH = 48;
+  constexpr int HEIGHT = 3;
+  constexpr int PART_WIDTH = 64;
   constexpr int ROUND_TIME_MS = 1600;
-  // (There are no buttons here.)
-  const Rect bar{(canvas.GetWidth() - WIDTH) / 2, FOOTER.CenterY() - HEIGHT / 2, WIDTH, HEIGHT};
-  canvas.FillRoundedRect(bar, HEIGHT / 2, Theme::PANEL_BRIGHT);
-  const int position = static_cast<int>(time_ms % ROUND_TIME_MS);
+  const Rect bar{MARGIN, FOOTER.CenterY(), canvas.GetWidth() - 2 * MARGIN, HEIGHT};
   canvas.SetClip(bar);
-  canvas.FillRoundedRect({bar.x - PART_WIDTH + (WIDTH + PART_WIDTH) * position / ROUND_TIME_MS,
-                          bar.y, PART_WIDTH, HEIGHT},
-                         HEIGHT / 2, Theme::ACCENT);
+  canvas.FillRect(bar, Theme::PANEL);
+  const int position = static_cast<int>(time_ms % ROUND_TIME_MS);
+  canvas.FillRect({bar.x - PART_WIDTH + (bar.width + PART_WIDTH) * position / ROUND_TIME_MS, bar.y,
+                   PART_WIDTH, HEIGHT},
+                  Theme::ACCENT);
   canvas.ResetClip();
-}
-
-std::optional<size_t> FindMessageButton(const Message& message, int x, int y)
-{
-  return FindFooterButton(message.buttons, x, y);
 }
 }  // namespace Dolphin3DS::UI

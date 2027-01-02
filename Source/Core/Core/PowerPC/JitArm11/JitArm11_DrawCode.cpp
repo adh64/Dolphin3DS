@@ -59,7 +59,7 @@ u32 CheckPointerCallHelper(JitArm11* jit, u32 function, u32 tag)
 // if it isn't clear where that is.
 bool JitArm11::DependOnFunction(u32 function)
 {
-  const auto line = m_mmu.JitCache_TranslateAddress(function & ~(CODE_LINE_SIZE - 1));
+  const auto line = TranslateCode(function & ~(CODE_LINE_SIZE - 1));
   if (!line.valid)
     return false;
   code_block.m_physical_addresses.insert(line.address,
@@ -325,6 +325,7 @@ void JitArm11::DoubtCallers(u32 return_address, u32 function)
 
 void JitArm11::UpdateSkipper()
 {
+  CompleteJob();
   const CpuProfile::Scope learning(CpuProfile::Activity::Compile, LEARNING);
   if (!m_skipper.Update())
     return;

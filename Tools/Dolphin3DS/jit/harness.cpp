@@ -35,6 +35,7 @@
 #include <set>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <tuple>
 #include <ucontext.h>
 #include <unistd.h>
@@ -44,7 +45,9 @@
 #include <vector>
 
 #include "Common/CTR/BackgroundLog.h"
+#include "Common/CTR/Cores.h"
 #include "Common/CTR/Firm.h"
+#include "Common/CTR/Worker.h"
 #include "Common/FileUtil.h"
 #include "Common/GekkoDisassembler.h"
 #include "Common/IOFile.h"
@@ -120,6 +123,9 @@ void FlushCode(const void* begin, const void* end, std::span<u8* const> patches)
     fclose(f);
   }
 }
+void CleanCode(const void*, const void*)
+{
+}
 bool IsEndiannessKept(u8*)
 {
   return true;
@@ -168,6 +174,113 @@ bool IsUnmapped(u32 address, u32 size)
   return true;
 }
 }  // namespace JitArm11Memory
+
+// --- The other core ---
+//
+// With FIRSTRUNS=1, blocks are compiled there. Without threads, that happens in one go, either
+// right away or when the program has gone on for a while. So a mistake shows if one of the two
+// needs what the other one changes, and it's the same each time. BACKGROUND=threads is for real
+// threads, and BACKGROUND=0 for none.
+
+static std::mt19937 g_worker_rng;
+static u32 g_polls_left = 0;
+static bool g_has_threads = false;
+// The process that the thread is in. (The random programs run in processes of their own.)
+static pid_t g_worker_process = 0;
+static std::thread* g_worker_thread = nullptr;
+static u32 g_jobs = 0;
+
+int Common::CTR::GetHelperCore()
+{
+  return 3;
+}
+
+bool Common::CTR::Worker::Start(Function function, void* context, size_t, int, int)
+{
+  const char* const mode = getenv("BACKGROUND");
+  if (mode && !strcmp(mode, "0"))
+    return false;
+  g_has_threads = mode && !strcmp(mode, "threads");
+  m_function = function;
+  m_context = context;
+  m_is_stopping = false;
+  m_thread = this;
+  return true;
+}
+
+void Common::CTR::Worker::Stop()
+{
+  if (!m_thread)
+    return;
+  Wait();
+  if (g_worker_process == getpid())
+  {
+    m_is_stopping = true;
+    m_has_job.Set();
+    g_worker_thread->join();
+    delete g_worker_thread;
+    g_worker_process = 0;
+  }
+  m_thread = nullptr;
+}
+
+void Common::CTR::Worker::Run(void* any_worker)
+{
+  Worker& worker = *static_cast<Worker*>(any_worker);
+  __builtin_ia32_ldmxcsr(__builtin_ia32_stmxcsr() | 0x8040);
+  while (true)
+  {
+    worker.m_has_job.Wait();
+    if (worker.m_is_stopping)
+      return;
+    worker.m_function(worker.m_context);
+    worker.m_is_busy.store(false, std::memory_order_release);
+    worker.m_has_finished.Set();
+  }
+}
+
+void Common::CTR::Worker::Begin()
+{
+  ++g_jobs;
+  g_polls_left = g_worker_rng() % 16;
+  m_has_finished.Reset();
+  m_is_busy.store(true, std::memory_order_release);
+  if (!g_has_threads)
+  {
+    m_is_waiting = g_worker_rng() % 2 != 0;
+    if (!m_is_waiting)
+      m_function(m_context);
+    return;
+  }
+  if (g_worker_process != getpid())
+  {
+    g_worker_process = getpid();
+    g_worker_thread = new std::thread(Run, this);
+  }
+  m_has_job.Set();
+}
+
+bool Common::CTR::Worker::IsDone()
+{
+  if (!g_has_threads && !HasFinished() && g_polls_left-- == 0)
+    Wait();
+  return HasFinished();
+}
+
+void Common::CTR::Worker::Wait()
+{
+  if (g_has_threads)
+  {
+    while (!HasFinished())
+      m_has_finished.Wait();
+  }
+  else if (!HasFinished())
+  {
+    if (m_is_waiting)
+      m_function(m_context);
+    m_is_busy.store(false, std::memory_order_release);
+  }
+}
 
 // Where the reports go that would be in the dolphin.log.
 static std::string* g_log;
@@ -410,12 +523,15 @@ struct HarnessAccess
   }
   // The tests are about compiled code, so everything is compiled the first time, unless
   // FIRSTRUNS=1.
-  template <typename Jit>
-  static void SkipFirstRuns(Jit& j)
+  static void SkipFirstRuns(JitArm11& j)
   {
-    if constexpr (requires { j.m_interprets_first_runs; })
-      j.m_interprets_first_runs = getenv("FIRSTRUNS") != nullptr;
+    j.m_interprets_first_runs = getenv("FIRSTRUNS") != nullptr;
+    if (!j.m_interprets_first_runs)
+      j.m_worker.Stop();
+    else if (!j.m_worker.IsStarted())
+      j.StartWorker();
   }
+  static bool HasWorker(const JitArm11& j) { return j.m_worker.IsStarted(); }
   // The way that a hot block would take if it was compiled now.
   static std::string DescribePath(JitArm11& j, u32 address)
   {

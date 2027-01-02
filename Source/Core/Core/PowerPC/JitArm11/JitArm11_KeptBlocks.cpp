@@ -52,6 +52,7 @@ constexpr u32 RUNS_PER_LOOK = 8;
 
 void JitArm11::UpdateAssumptions()
 {
+  CompleteJob();
   m_assumptions_changed = false;
   Assumptions assumptions;
   assumptions.ram_areas = m_ram_areas;
@@ -85,6 +86,7 @@ void JitArm11::SetBlocksAside(bool is_code_running)
 {
   if (!m_dispatch_table)  // (before Init)
     return;
+  DropJob();
   AssignSamples();
 
   // Their exits are linked again before they're used. So there's nothing to change in them now,
@@ -254,7 +256,7 @@ bool JitArm11::CanRevive(const JitBlock& block) const
   }
   return !m_skipper.IsOn() || std::ranges::all_of(block.calls, [this](u32 call) {
     const u32 address = call & ~CALL_CHECKS;
-    const UGeckoInstruction inst = analyzer.ReadInstruction(address).hex;
+    const UGeckoInstruction inst = m_code_reader.Read(address).hex;
     const u32 function = SignExt26(inst.LI << 2) + (inst.AA ? 0 : address);
     const DrawCode::CallKind kind =
         inst.OPCD == 18 ? m_skipper.GetCallKind(address + 4, function) : DrawCode::CallKind::Other;
@@ -269,7 +271,7 @@ const u8* JitArm11::ReviveBlock()
 {
   const Common::CTR::CpuProfile::Scope reviving(Common::CTR::CpuProfile::Activity::Compile,
                                                 REVIVING);
-  analyzer.ForgetInstructions();
+  m_code_reader.Clear();
   const u32 address = m_ppc_state.pc;
   const bool has_to_be_hot = IsHot(address);
   JitBlock* block = nullptr;

@@ -774,13 +774,15 @@ void CleanAllCaches()
 
 bool InitL2Cache()
 {
-  // These are the values of the 3DS's own system.
+  // The times are those of the 3DS's own system. The rest is what Cemu3DS has found to be the
+  // fastest on a New 3DS: the cache also keeps what was only written, and when something is
+  // missing, it fetches two lines at once and the next ones ahead.
   Register(L2_CONTROL) = 0;
   SyncBarrier();
-  Register(L2_AUXILIARY) = 0x32890000;
+  Register(L2_AUXILIARY) = 0x32090000;
   Register(L2_TAG_LATENCY) = 0x111;
   Register(L2_DATA_LATENCY) = 0x221;
-  Register(L2_PREFETCH) = 0x74000001;
+  Register(L2_PREFETCH) = 0x74800000;
   Register(L2_INVALIDATE_WAYS) = L2_ALL_WAYS;
   while ((Register(L2_INVALIDATE_WAYS) & L2_ALL_WAYS) != 0)
   {

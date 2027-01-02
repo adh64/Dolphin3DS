@@ -22,7 +22,15 @@ constexpr int PRIORITY = 0x35;
 void Draw(const GameScreen::Contents& contents)
 {
   Display::Picture picture(Display::Screen::Bottom);
-  if (contents.numbers.empty())
+  if (contents.menu)
+  {
+    UI::DrawRows(picture.GetCanvas(),
+                 {.title = "Paused",
+                  .note = UI::Shorten(contents.status.title, UI::Font::Text, 216),
+                  .buttons = GameMenu::GetButtons()},
+                 contents.menu->GetRows(), contents.menu->GetList());
+  }
+  else if (contents.numbers.empty())
   {
     UI::DrawGameStatus(picture.GetCanvas(), contents.status);
   }

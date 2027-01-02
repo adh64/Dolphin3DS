@@ -11,9 +11,10 @@ Everything that makes an app for the 3DS out of Dolphin's libraries: what Dolphi
 | `GameList.cpp` | Finds the games, and reads their names and banners |
 | `BusyScreen.cpp` | The bottom screen while the app itself is busy. If a step takes too long, it tells which file it's waiting for |
 | `GameScreen.cpp` | The bottom screen while a game runs. It's drawn on the helper core, so that the game doesn't have to wait for it |
+| `GameMenu.cpp` | The menu that HOME opens in a game |
 | `UI/Screens.cpp` | Draws each page |
 | `UI/ScrollList.cpp` | Lists for buttons and touch |
-| `UI/Canvas.cpp` | Draws text, shapes, icons and pictures into the pixels of a screen |
+| `UI/Canvas.cpp` | Draws text, shapes and pictures into the pixels of a screen |
 | `UI/Theme.h` | The colours |
 | `Display.cpp` | Both screens, and whose turn it is to draw on them |
 | `Messages.cpp` | Dolphin's log and message boxes, for the screens |
@@ -31,7 +32,7 @@ Everything that makes an app for the 3DS out of Dolphin's libraries: what Dolphi
 | `CodeInfo.cpp` | The checksum that tells builds apart, and which functions a thread is in |
 | `Host.cpp` | What Dolphin's core wants to know from its frontend |
 | `MbedtlsCTR.cpp` | Random numbers and the time for the bundled mbedtls |
-| `resources/` | The CIA's settings (`Dolphin3DS.rsf`), icon and banner, how its RomFS is made, and the letters and icons for the screens (`ui-fonts.bin`) |
+| `resources/` | The CIA's settings (`Dolphin3DS.rsf`), icon and banner, how its RomFS is made, and the letters for the screens (`ui-fonts.bin`) |
 
 [`Tools/Dolphin3DS`](../../../Tools/Dolphin3DS) has a test that goes through all of these screens on a PC and
 can save pictures of them (`app`), and scripts that make `ui-fonts.bin`, `icon.png` and `banner.png`.

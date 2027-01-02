@@ -323,6 +323,7 @@ JitArm11::LiveSet JitArm11::LiveAfterReturn(u32 address)
 void JitArm11::CheckCalls()
 {
   m_calls.clear();
+  m_code_reader.Clear();
   for (u32 i = 0; i < code_block.m_num_instructions; ++i)
   {
     const PPCAnalyst::CodeOp& op = m_code_buffer[i];
@@ -340,7 +341,7 @@ bool JitArm11::CheckCallsOf(const JitBlock& block)
 {
   return !m_follows_convention || std::ranges::all_of(block.calls, [this](u32 call) {
     const u32 address = call & ~CALL_CHECKS;
-    return CheckCall(analyzer.ReadInstruction(address).hex, address);
+    return CheckCall(m_code_reader.Read(address).hex, address);
   });
 }
 
@@ -358,6 +359,7 @@ bool JitArm11::CheckCall(UGeckoInstruction inst, u32 address)
   checked_call = {address, m_code_changes};
   if (reads.IsEmpty())
     return true;
+  CompleteJob();
   bool is_news = false;
   std::optional<SimpleFunction> function;
   if (inst.OPCD == 16 || inst.OPCD == 18)
@@ -427,8 +429,8 @@ void JitArm11::CheckInterpretedCall(u32 address)
   const CheckedCall& checked_call = m_checked_calls[(address / 4) % m_checked_calls.size()];
   if (checked_call.address == address && checked_call.code_changes == m_code_changes)
     return;
-  analyzer.ForgetInstructions();
-  const UGeckoInstruction inst = analyzer.ReadInstruction(address).hex;
+  m_code_reader.Clear();
+  const UGeckoInstruction inst = m_code_reader.Read(address).hex;
   if (SetsLR(inst))
     CheckCall(inst, address);
 }
@@ -447,7 +449,7 @@ JitArm11::ReadsAfterCall JitArm11::FindReads(u32 address, LiveSet registers, int
   int limit = CALL_CHECK_LIMIT;
   for (int i = 0; i < limit && !registers.IsEmpty(); ++i)
   {
-    const auto result = analyzer.ReadInstruction(address);
+    const auto result = m_code_reader.Read(address);
     if (!result.valid)
       break;
     const UGeckoInstruction inst = result.hex;
@@ -510,7 +512,7 @@ std::optional<JitArm11::SimpleFunction> JitArm11::LookAtFunction(u32 address) co
   u32 last_target = begin;  // of the branches so far
   for (int i = 0; i < FUNCTION_LIMIT; ++i, address += 4)
   {
-    const auto result = analyzer.ReadInstruction(address);
+    const auto result = m_code_reader.Read(address);
     if (!result.valid || HLE::GetHookByAddress(address) != 0)
       break;
     const UGeckoInstruction inst = result.hex;

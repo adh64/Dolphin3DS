@@ -21,10 +21,10 @@ While a game runs, the bottom screen shows:
   frames that you see. The game may be making more of them.
 * **[Boost](#boost):** whether it's on, and how much less work the frames that aren't shown are for the
   game because of that.
-* **The buttons.** If something goes wrong, it says so in their place, for example when the game hasn't
-  shown a new picture for 15 seconds.
+* **The way to the menu** that HOME opens. If something goes wrong, it says so in its place, for example when
+  the game hasn't shown a new picture for 15 seconds.
 
-With `Details in games` in the settings, there are numbers instead, for a closer look:
+With `Speed and memory lines` in the settings or in that menu, there are numbers instead, for a closer look:
 
 | Line | What it says |
 | --- | --- |
@@ -271,6 +271,14 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     for example. Compiling a block costs about as much as running it 35 times in the interpreter
     (counted on a PC), so that's where it runs the first 16 to 31 times. Meanwhile, the JIT notes which
     way each branch goes, and which functions get called from where.
+  * **On another core:** in the `.firm` version, the fourth core compiles the blocks (`StartJob` in
+    `JitArm11.cpp`). When a block has almost had its first runs, the game's core writes down what the JIT has to
+    know about the emulated CPU, and goes on with the game in the interpreter until the block is ready. The
+    other core never touches anything that the game's core may change meanwhile. If the game's code isn't the same
+    any more at the end, the result is thrown away. Then the game's core only has to add the block to the others.
+  * **Multiplications** are done twice, and a third time if the results differ. Cemu3DS's tests have shown that
+    a New 3DS sometimes loses the result of a multiplication when an instruction shortly before it has to wait for
+    memory.
   * **Busy code:** most of a game's time goes into very little of its code. The JIT finds out which by
     looking at where the game is each time a timing slice ends. It compiles those blocks once more with
     extra effort, and puts them next to each other in a part of the code cache of their own. Blocks
@@ -333,7 +341,7 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
   * **Cache instructions:** `dcbst` and `dcbi` cost nothing, and `dcbf` only looks up whether there
     is compiled code at that address. Games flush all data that they give to the graphics chip, with
     a short loop over its lines. The JIT knows this loop, and does it in one go.
-  * **`JIT, compatible`** (`JITCompatible = True` under `[Core]`): blocks don't follow the usual path,
+  * **`careful`** (`JITCompatible = True` under `[Core]`): blocks don't follow the usual path,
     busy code isn't compiled again, instructions stay in the game's order, loops and short skips aren't
     treated in a special way, sums aren't put off, each block checks its pointers before it uses them,
     all registers are stored at calls and returns, and nothing runs in the interpreter first.
@@ -417,13 +425,13 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
 * **Dual core for every game** (`AlwaysDualCore = True` under `[Core]`): Dolphin turns dual core off
   for about 100 games it knows to be unstable with it, Sonic Adventure 2 Battle among them. On the
   3DS that would put all the work on one core, so they use both here. Your own `CPUThread` in
-  `Config/GameSettings` always counts. `Two cores` in the settings changes it:
-  * `Always`: every game uses both cores, and runs ahead of the video (see above).
-  * `Always, in step`: every game uses both cores, but waits at the end of each frame until it's drawn,
+  `Config/GameSettings` always counts. `Draw on the second core` in the settings changes it:
+  * `on`: every game uses both cores, and runs ahead of the video (see above).
+  * `in step`: every game uses both cores, but waits at the end of each frame until it's drawn,
     like on a GameCube or Wii.
-  * `If stable`: like that, but only for the games that Dolphin knows to be stable with two cores. The
+  * `known games`: like that, but only for the games that Dolphin knows to be stable with two cores. The
     others run on one.
-* **Fastest Dolphin settings** (written at the first start, and by `Default settings`): dual core,
+* **Fastest Dolphin settings** (written at the first start, and by `Reset the settings`): dual core,
   no GPU sync, idle skipping, fast disc speed, DSP HLE, branch following, no MMU, FPRF, accurate
   NaNs, FP exceptions, CPU cache or cheats, no time-drift correction, no Wii SD card; fast depth,
   no fog, no bounding box, deferred EFB cache invalidation, skip duplicate frames, fast texture
@@ -463,7 +471,7 @@ The JIT has code of its own for such loops (`Source/Core/Core/PowerPC/JitArm11/`
   splits a filter's work where a delay line ends. Then code that the JIT makes at its start
   (`*Stages.cpp`) goes through the list.
 * **A new one** needs an entry in `KnownLoops.cpp`, a function that makes its list of jobs, and a test
-  program in `Tools/Dolphin3DS/jit/guest`. `JIT, compatible` does without all of them.
+  program in `Tools/Dolphin3DS/jit/guest`. `careful` does without all of them.
 * **In the log,** each report says how often the game came to such a loop, and how many of its rounds this
   code did.
 
@@ -519,20 +527,24 @@ with objects of their own, and one prepares each picture while it draws the one 
 
 ## The 3DS GPU renderer
 
-On by default. `Graphics` in the settings has the choice (saved as `SWUseGPU` and `SWGpuVertices` in
-`GFX.ini`):
+On by default. `Draw with the graphics chip` in the settings has the choice (saved as `SWUseGPU` and
+`SWGpuVertices` in `GFX.ini`):
 
-* **`3DS GPU`:** the 3DS GPU (PICA200, through citro3d) does the per-vertex and the per-pixel work.
-* **`3DS GPU, compatible`:** Dolphin's software renderer transforms, lights and clips every vertex on the CPU, and
+* **`on`:** the 3DS GPU (PICA200, through citro3d) does the per-vertex and the per-pixel work.
+* **`careful`:** Dolphin's software renderer transforms, lights and clips every vertex on the CPU, and
   the 3DS GPU only does the per-pixel work. Much slower in 3D scenes. Try it if models are missing or
   in the wrong place.
-* **`Software`:** Dolphin's software renderer, all on the CPU. Slowest, closest to Dolphin on a PC.
+* **`off`:** Dolphin's software renderer, all on the CPU. Slowest, closest to Dolphin on a PC.
 
 How it draws:
 
 * **Vertices:** the game's vertices are converted straight into a compact format for the GPU, whose
   vertex shader applies the game's position and texture matrices and the projection. Each vertex of
   a strip or fan is converted once.
+* **Reading them:** the lowest byte of the GPU's register 0x22D changes how it reads vertices from main memory.
+  Nobody has documented it, but Cemu3DS's measurements show that 16 takes it less time than the usual 4.
+  Before the first game, Dolphin3DS draws test pictures both ways, and uses 16 if they're the same and take less
+  time. If the console hangs during that, the next start leaves it out.
 * **Models that bend:** each of their vertices says which of the game's matrices is for it. Another
   vertex shader has all 64 rows of them, and gets those that have changed before each draw. That
   leaves no room for lights, so the CPU still works on such models if the game lights them.
@@ -571,9 +583,9 @@ How it draws:
   each one costs a little time.
 * **Self test:** before the first game, the GPU draws a few test shapes and the result is read back.
   There are three tests, one for each vertex shader. The first is for positions, colours and textures: if
-  those come out wrong, `3DS GPU, compatible` is used instead. The second is for lights, the third for models
+  those come out wrong, `careful` is used instead. The second is for lights, the third for models
   that bend: if one of these fails, the CPU does what it was for. `dolphin.log` says so. If the console
-  hangs in a test, the next start skips it and draws without what it was for, until you choose `3DS GPU`
+  hangs in a test, the next start skips it and draws without what it was for, until you choose `on`
   again.
 * **Numbers that the GPU can't handle:** games sometimes have matrices or vertices with something in
   them that isn't a number. The GameCube doesn't mind, but the 3DS GPU can hang. So they are left out,

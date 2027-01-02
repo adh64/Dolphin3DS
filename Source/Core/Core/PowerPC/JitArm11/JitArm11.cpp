@@ -14,6 +14,8 @@
 
 #include "Common/Align.h"
 #include "Common/Assert.h"
+#include "Common/CTR/Cores.h"
+#include "Common/CTR/Firm.h"
 #include "Common/CommonTypes.h"
 #include "Common/Hash.h"
 #include "Common/Logging/Log.h"
@@ -199,6 +201,7 @@ JitArm11::JitArm11(Core::System& system)
 
 JitArm11::~JitArm11()
 {
+  m_worker.Stop();
   FreeDispatchTable();
   ForgetRegion();
 }
@@ -293,6 +296,9 @@ bool JitArm11::Init()
   m_revived_blocks = 0;
   m_first_runs = 0;
   m_slow_dispatches = 0;
+  m_background_blocks = 0;
+  m_background_time = 0;
+  m_block_for_here = 0;
   m_slices = 0;
   m_logged_blocks.clear();
   m_runs = {};
@@ -354,16 +360,23 @@ bool JitArm11::Init()
   code_block.m_gpa = &js.gpa;
   code_block.m_fpa = &js.fpa;
 
-  NOTICE_LOG_FMT(DYNA_REC, "JitArm11 ready: {} KiB of code space, memory accesses {} checks{}",
+  // Only the bare metal version has a core to spare.
+  if (Common::CTR::Firm::IsBareMetal() && m_interprets_first_runs)
+    StartWorker();
+
+  NOTICE_LOG_FMT(DYNA_REC, "JitArm11 ready: {} KiB of code space, memory accesses {} checks{}{}",
                  size / 1024, m_catches_aborts ? "without" : "with",
                  m_is_compatible      ? ", compatible mode" :
                  m_follows_convention ? "" :
-                                        ", stores everything at returns");
+                                        ", stores everything at returns",
+                 m_worker.IsStarted() ? ", compiles on another core" : "");
   return true;
 }
 
 void JitArm11::Shutdown()
 {
+  DropJob();
+  m_worker.Stop();
   LogProfile();
   SaveCode();
   CpuProfile::s_mark = &CpuProfile::s_first_mark;
@@ -562,6 +575,7 @@ void JitArm11::PrepareToRun()
     OnSummaryOverflow();
   if (const bool dce = HID0(m_ppc_state).DCE; dce != m_dce_snapshot)
   {
+    DropJob();
     m_dce_snapshot = dce;
     m_clear_requested = true;
   }
@@ -578,6 +592,8 @@ void JitArm11::PrepareToRun()
 // code can go on. (Events may have changed where.)
 bool JitArm11::StartNextSlice()
 {
+  if (m_job.is_active && m_worker.IsDone())
+    FinishJob();
   auto& core_timing = m_system.GetCoreTiming();
   const SampleClock& sample_clock = core_timing.GetSampleClock();
   if (m_short_breaks_left == 0 || m_clear_requested || sample_clock.IsTimed() ||
@@ -668,6 +684,8 @@ void JitArm11::RunBlock()
 {
   if (m_context.skipped_kinds != 0 && SkipFunction())
     return;
+  if (m_job.is_active && m_worker.IsDone())
+    FinishJob();
   const u32 address = m_ppc_state.pc;
   const bool is_first_run = IsFirstRun(address);
   const u8* entry = is_first_run ? nullptr : m_block_cache.Dispatch();
@@ -683,11 +701,12 @@ void JitArm11::RunBlock()
   }
   else if (is_first_run)
   {
+    CompileAhead(address);
     InterpretBlock();
   }
   else
   {
-    Jit(address);
+    CompileOrInterpret(address);
   }
 }
 
@@ -761,6 +780,7 @@ bool JitArm11::BatsChanged() const
 
 void JitArm11::RebuildHostPageTable()
 {
+  DropJob();
   auto& memory = m_system.GetMemory();
   const PowerPC::BatTable& dbat = m_mmu.GetDBATTable();
   u8* const ram = memory.GetRAMForCode();
@@ -892,34 +912,18 @@ bool JitArm11::MakeRoom(CodeRing* ring, size_t size)
   return true;
 }
 
+// Nearly all blocks fit into the first of these, and any into the second.
+constexpr size_t NORMAL_ROOM = 0x8000;
+constexpr size_t LARGE_ROOM = 0x80000;
+
 void JitArm11::Jit(u32 address)
 {
   if (SConfig::GetInstance().bJITNoBlockCache)
     ClearCache();
-  if (HasToWatch(address))
-  {
-    WatchPath();
-    return;
-  }
+  CompleteJob();
 
-  const CpuProfile::Scope compiling(CpuProfile::Activity::Compile, COMPILING);
-  ++m_compiled_blocks;
-  const u64 start_time = Common::Timer::NowUs();
-  Common::ScopeGuard count_time([start_time] {
-    s_compile_time.fetch_add(Common::Timer::NowUs() - start_time, std::memory_order_relaxed);
-  });
-
-  AddStep(Step::Compile, address);
-  m_is_hot = IsHot(address);
-  if (m_is_hot)
-    ++m_compiled_hot_blocks;
-  else
-    m_skipper.OnNewBlock();
-  CodeRing* const ring = m_is_hot ? &m_hot_code : &m_usual_code;
-
-  // Nearly all blocks fit into the first of these, and any into the second.
-  constexpr size_t NORMAL_ROOM = 0x8000;
-  constexpr size_t LARGE_ROOM = 0x80000;
+  const CompileScope compiling;
+  CodeRing* const ring = BeginBlock(address);
   if (CompileBlock(address, ring, NORMAL_ROOM) || CompileBlock(address, ring, LARGE_ROOM))
     return;
 
@@ -933,9 +937,78 @@ void JitArm11::Jit(u32 address)
   std::exit(-1);
 }
 
+JitArm11::CompileScope::CompileScope()
+    : m_scope(CpuProfile::Activity::Compile, COMPILING), m_start_time(Common::Timer::NowUs())
+{
+}
+
+JitArm11::CompileScope::~CompileScope()
+{
+  s_compile_time.fetch_add(Common::Timer::NowUs() - m_start_time, std::memory_order_relaxed);
+}
+
+// Returns where the block goes.
+JitArm11::CodeRing* JitArm11::BeginBlock(u32 address)
+{
+  ++m_compiled_blocks;
+  AddStep(Step::Compile, address);
+  m_is_hot = IsHot(address);
+  if (m_is_hot)
+    ++m_compiled_hot_blocks;
+  else
+    m_skipper.OnNewBlock();
+  return m_is_hot ? &m_hot_code : &m_usual_code;
+}
+
 // Returns false if there wasn't enough room for the block's code.
 bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
 {
+  switch (PrepareBlock(address, ring, room, false))
+  {
+  case Preparation::NoRoom:
+    return false;
+  case Preparation::Unreadable:
+    // The address of an instruction could not be translated.
+    m_ppc_state.npc = m_job.next_pc;
+    m_ppc_state.Exceptions |= EXCEPTION_ISI;
+    m_system.GetPowerPC().CheckExceptions();
+    WARN_LOG_FMT(POWERPC, "ISI exception at {:#010x}", m_job.next_pc);
+    return true;
+  case Preparation::Done:
+    break;
+  }
+  if (!DoJit(address, &m_job.block, m_job.next_pc))
+    return false;
+  FinishBlock();
+  return true;
+}
+
+// Everything that compiled code depends on and the program may change at any time.
+void JitArm11::ReadGuestState()
+{
+  std::ranges::copy(m_ppc_state.gpr, m_guest.gprs.begin());
+  std::copy_n(&m_ppc_state.spr[SPR_GQR0], m_guest.gqrs.size(), m_guest.gqrs.begin());
+  m_guest.msr.Hex = m_ppc_state.msr.Hex;
+  m_guest.feature_flags = m_ppc_state.feature_flags;
+  m_guest.has_quantized_access = HID2(m_ppc_state).LSQE;
+  m_guest.has_data_cache = m_ppc_state.m_enable_dcache;
+}
+
+// The part of compiling a block that needs the emulated CPU to stand still at its start. All of
+// this stays in m_job and the members that DoJit() uses.
+JitArm11::Preparation JitArm11::PrepareBlock(u32 address, CodeRing* ring, size_t room,
+                                             bool is_in_background)
+{
+  ReadGuestState();
+  const auto it = m_format_notes.find(address);
+  const FormatNotes notes = it != m_format_notes.end() ? it->second : FormatNotes{};
+  m_guest.mixed_fprs = notes.mixed;
+  m_guest.given_up_fprs = notes.given_up;
+  m_is_in_background = is_in_background;
+  if (is_in_background)
+    m_guest.ps = m_ppc_state.ps;
+  analyzer.SetInBackground(is_in_background);
+
   // The settings for games that don't work, and for finding out why, get simpler blocks.
   const bool follows_path = !m_is_compatible && !IsDebuggingEnabled() && !IsBranchWatchEnabled() &&
                             !bJITOff && !bJITIntegerOff && !bJITBranchOff;
@@ -951,42 +1024,47 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
                                      .trusts_returns = m_follows_convention,
                                      .passes_interrupt_switches = CanPassInterruptSwitches()}) :
           analyzer.Analyze(address, &code_block, &m_code_buffer, m_code_buffer.size());
+  m_job.next_pc = next_pc;
   if (code_block.m_memory_exception)
-  {
-    // The address of the instruction could not be translated.
-    m_ppc_state.npc = next_pc;
-    m_ppc_state.Exceptions |= EXCEPTION_ISI;
-    m_system.GetPowerPC().CheckExceptions();
-    WARN_LOG_FMT(POWERPC, "ISI exception at {:#010x}", next_pc);
-    return true;
-  }
+    return Preparation::Unreadable;
+  FindUnusualWaysBack();
   CheckCalls();
   // The way around that loop is known now. Its block may be older than that.
   if (code_block.m_leads_to_busy_wait && !IsHot(next_pc))
     MakeHot(next_pc);
 
   if (!MakeRoom(ring, room))
-    return false;
-  u8* const begin = ring->next_block;
-  SetCodePtr(begin + sizeof(BlockHeader), ring->oldest_block);
+    return Preparation::NoRoom;
+  m_job.ring = ring;
+  m_job.begin = ring->next_block;
+  SetCodePtr(m_job.begin + sizeof(BlockHeader), ring->oldest_block);
   m_may_trap = room <= MAX_ROOM_WITH_ACCESS_EXITS;
 
-  JitBlock* const b = m_block_cache.AllocateBlock(address);
-  b->near_begin = b->near_end = begin;
-  b->far_begin = b->far_end = nullptr;
-  u8* const code_begin = GetWritableCodePtr();
-  if (!DoJit(address, b, next_pc))
-  {
-    m_block_cache.EraseSingleBlock(*b);
-    return false;
-  }
+  JitBlock& b = m_job.block = JitBlock(IsProfilingEnabled());
+  b.effectiveAddress = address;
+  b.physicalAddress = TranslateCode(address).address;
+  b.feature_flags = m_guest.feature_flags;
+  b.fast_block_map_index = 0;
+  b.near_begin = b.near_end = m_job.begin;
+  return Preparation::Done;
+}
+
+// Comes after DoJit() for the block in m_job.
+void JitArm11::FinishBlock()
+{
+  m_is_in_background = false;
+  u8* const begin = m_job.begin;
+  u8* const code_begin = begin + sizeof(BlockHeader);
+  JitBlock* const b = m_block_cache.AddBlock(std::move(m_job.block));
   b->near_end = GetWritableCodePtr();
 
+  CodeRing* const ring = m_job.ring;
   const size_t size =
       Common::AlignUp(static_cast<size_t>(b->near_end - begin), sizeof(BlockHeader));
   ring->next_block = std::min(begin + size, ring->oldest_block);
   *GetHeader(begin) = {.block = b, .next = ring->next_block};
   m_steady_unchecked |= m_unchecked_guests;
+  NoteDoubles(b->effectiveAddress, b->double_operands | m_mixed_fprs);
 
   // Linking patches the new block's exits (flushed with the block) and other blocks' exits to it.
   // FlushCode takes care of those, and of the exits to blocks that made room for this one.
@@ -996,7 +1074,145 @@ bool JitArm11::CompileBlock(u32 address, CodeRing* ring, size_t room)
   m_new_block_begin = m_new_block_end = nullptr;
   FlushCode(code_begin, b->near_end);
   PrepareToKeep(b);
+}
+
+// --- On another core ---
+//
+// With a core to spare, most of the work for a block is done there, while the program goes on in
+// the interpreter. There's one block at a time: PrepareBlock() runs when the emulated CPU is at its
+// start, DoJit() on the other core, and FinishBlock() when this thread gets to it.
+//
+// DoJit() only reads what stays as it is: m_guest is a copy, and CompleteJob() or DropJob() comes
+// before any change of the rest. Only the program's code and data are still the program's: if the
+// code isn't the same afterwards, the block is dropped. (It isn't known to the block cache before
+// that, which would erase it.)
+
+void JitArm11::StartWorker()
+{
+  constexpr size_t STACK_SIZE = 96 * 1024;
+  constexpr int PRIORITY = 0x2F;
+  m_worker.Start([](void* jit) { static_cast<JitArm11*>(jit)->DoJob(); }, this, STACK_SIZE,
+                 PRIORITY, Common::CTR::GetHelperCore());
+}
+
+bool JitArm11::CanCompileInBackground() const
+{
+  return m_worker.IsStarted() && m_interprets_first_runs && m_ppc_state.msr.IR &&
+         m_ppc_state.msr.DR && !m_ppc_state.m_enable_dcache && m_ppc_state.spr[SPR_SDR] == 0 &&
+         !jo.memcheck;
+}
+
+// For the block at pc. Returns false if it has to be compiled here.
+bool JitArm11::StartJob(u32 address)
+{
+  const CompileScope compiling;
+  CodeRing* const ring = BeginBlock(address);
+  if (PrepareBlock(address, ring, NORMAL_ROOM, true) != Preparation::Done)
+  {
+    m_is_in_background = false;
+    return false;
+  }
+  m_job.is_active = true;
+  m_runs_meanwhile = 0;
+  m_worker.Begin();
   return true;
+}
+
+// Runs on the other core.
+void JitArm11::DoJob()
+{
+  const u64 start_time = Common::Timer::NowUs();
+  m_job.is_complete = DoJit(m_job.block.effectiveAddress, &m_job.block, m_job.next_pc);
+  if (m_job.is_complete)
+    JitArm11Memory::CleanCode(m_job.begin + sizeof(BlockHeader), GetCodePtr());
+  m_job.time = Common::Timer::NowUs() - start_time;
+}
+
+// The worker has to be done.
+void JitArm11::FinishJob()
+{
+  const CompileScope compiling;
+  m_job.is_active = false;
+  m_background_time += m_job.time;
+  const JitBlock& block = m_job.block;
+  const u32 address = block.effectiveAddress;
+  if (!m_job.is_complete || analyzer.HasCodeChanged())
+  {
+    // It needs more room, or the other core can't see the code as the emulated CPU does.
+    m_block_for_here = address;
+  }
+  else if (!m_block_cache.HasBlock(block.physicalAddress, address, block.feature_flags))
+  {
+    FinishBlock();
+    const u32 index = GetRunsIndex(address);
+    m_runs[index].count = static_cast<u8>(GetMaxFirstRuns(index));
+    ++m_background_blocks;
+  }
+  m_is_in_background = false;
+}
+
+void JitArm11::WaitForJob()
+{
+  if (m_worker.IsDone())
+    return;
+  const CpuProfile::Scope waiting(CpuProfile::Activity::Compile, WAITING);
+  m_worker.Wait();
+}
+
+void JitArm11::CompleteJob()
+{
+  if (!m_job.is_active)
+    return;
+  WaitForJob();
+  FinishJob();
+}
+
+void JitArm11::DropJob()
+{
+  if (!m_job.is_active)
+    return;
+  WaitForJob();
+  m_job.is_active = false;
+  m_is_in_background = false;
+}
+
+// For a block that's still in its first runs: so it may be done when they are over.
+void JitArm11::CompileAhead(u32 address)
+{
+  constexpr u32 RUNS_AHEAD = 4;
+  const u32 index = GetRunsIndex(address);
+  if (!m_job.is_active && m_runs[index].count + RUNS_AHEAD >= GetMaxFirstRuns(index) &&
+      address != m_block_for_here && CanCompileInBackground())
+  {
+    StartJob(address);
+  }
+}
+
+// For a block without compiled code at pc.
+void JitArm11::CompileOrInterpret(u32 address)
+{
+  if (m_job.is_active)
+  {
+    // That's about as long as it takes.
+    constexpr u32 MAX_RUNS_MEANWHILE = 64;
+    if (m_runs_meanwhile++ < MAX_RUNS_MEANWHILE)
+      InterpretBlock();
+    else
+      CompleteJob();
+    return;
+  }
+  if (HasToWatch(address))
+  {
+    WatchPath();
+    return;
+  }
+  if (address != m_block_for_here && CanCompileInBackground() && StartJob(address))
+  {
+    InterpretBlock();
+    return;
+  }
+  m_block_for_here = 0;
+  Jit(address);
 }
 
 bool JitArm11::DoJit(u32 address, JitBlock* b, u32 next_pc)
@@ -1238,7 +1454,7 @@ void JitArm11::EmitDispatch(u32 address)
 // Changes the flags (GT: the timing slice goes on), R1 and R2.
 void JitArm11::EmitSubtractCycles(u32 cycles)
 {
-  if ((m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0)
+  if ((m_guest.feature_flags & FEATURE_FLAG_PERFMON) != 0)
   {
     // Only while a program uses the performance monitor.
     constexpr u32 KEPT_REGS = 0x000F | BASE_REG_MASK;
@@ -1323,7 +1539,7 @@ void JitArm11::EmitIndirectExit(const RegState& regs, u32 cycles)
 // returns have those in the lowest bits of the tag, which addresses don't use.
 u32 JitArm11::GetReturnTagBits(bool is_call) const
 {
-  const u32 unusual_flags = m_ppc_state.feature_flags ^ USUAL_FEATURE_FLAGS;
+  const u32 unusual_flags = m_guest.feature_flags ^ USUAL_FEATURE_FLAGS;
   if (unusual_flags == 0)
     return 0;
   // Interrupt handlers run with the FPU off.
@@ -1550,7 +1766,7 @@ void JitArm11::StorePC(u32 pc, u32 npc)
 
 bool JitArm11::IsFPUOn() const
 {
-  return (m_ppc_state.feature_flags & FEATURE_FLAG_MSR_FP) != 0;
+  return (m_guest.feature_flags & FEATURE_FLAG_MSR_FP) != 0;
 }
 
 void JitArm11::EmitFPUUnavailable(u32 pc, u32 cycles)
@@ -1925,6 +2141,7 @@ void JitArm11::AddInterpreterFallback(const SlowBranch& slow, UGeckoInstruction 
 
 void JitArm11::OnSummaryOverflow()
 {
+  CompleteJob();
   WARN_LOG_FMT(DYNA_REC, "JitArm11: the program uses XER[SO]");
   m_so_possible = true;
   m_clear_requested = true;
@@ -1955,6 +2172,7 @@ std::size_t JitArm11::DisassembleFarCode(const JitBlock& block, std::ostream& st
 
 void JitArm11::ClearCache()
 {
+  DropJob();
   AssignSamples();
 
   // All code goes away, so nothing needs unlinking.

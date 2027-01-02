@@ -856,13 +856,32 @@ void InstructionReader::Clear()
 {
   for (Line& line : m_lines)
     line.address = NO_LINE;
+  m_read_lines.clear();
 }
 
 void InstructionReader::Fill(Line* line, u32 address)
 {
-  line->first =
-      Core::System::GetInstance().GetMMU().TryReadInstructionLine(address, line->instructions);
+  PowerPC::MMU& mmu = Core::System::GetInstance().GetMMU();
   line->address = address & ~(LINE_SIZE - 1);
+  if (!m_is_in_background)
+  {
+    line->first = mmu.TryReadInstructionLine(address, line->instructions);
+    return;
+  }
+  line->first = mmu.TryReadInstructionLineWithBats(address, line->instructions);
+  m_read_lines.push_back(*line);
+}
+
+bool InstructionReader::HasCodeChanged() const
+{
+  PowerPC::MMU& mmu = Core::System::GetInstance().GetMMU();
+  return std::ranges::any_of(m_read_lines, [&mmu](const Line& line) {
+    std::array<u32, LINE_SIZE / sizeof(u32)> instructions;
+    const auto first = mmu.TryReadInstructionLine(line.address, instructions);
+    return first.valid != line.first.valid ||
+           (first.valid && (first.physical_address != line.first.physical_address ||
+                            instructions != line.instructions));
+  });
 }
 
 static bool CanCauseGatherPipeInterruptCheck(const CodeOp& op)

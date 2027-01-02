@@ -56,9 +56,12 @@ SecondaryStart:
   b 4b
 
 @ Same values as the 3DS's own system, but without MMU, data cache, branch prediction, high vectors
-@ and unaligned accesses for now.
+@ and unaligned accesses for now. One bit stays different (14): a new line in the L1 caches doesn't
+@ replace the oldest one of its four, but any of them. Games go through more code than fits into
+@ the cache again and again. Then the oldest line is always the one that is needed next, and none
+@ of them would stay until then.
 PrepareCore:
-  ldr r0, =0x55078
+  ldr r0, =0x51078
   mov r1, #0
   mcr p15, 0, r0, c1, c0, 0   @ Control register.
   mcr p15, 0, r1, c1, c0, 1   @ Auxiliary control register.

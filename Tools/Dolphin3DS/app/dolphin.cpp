@@ -20,6 +20,7 @@
 #include "Common/CTR/Cores.h"
 #include "Common/CTR/CpuProfile.h"
 #include "Common/CTR/Firm.h"
+#include "Common/CTR/ProductTest.h"
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
@@ -67,6 +68,7 @@ bool s_has_wii_settings = false;
 bool s_has_controllers = false;
 std::string s_game;
 bool s_is_running = false;
+bool s_is_paused = false;
 int s_num_starts = 0;
 int s_frame = 0;
 u64 s_ticks = 0;
@@ -161,6 +163,11 @@ bool IsRunning()
   return s_is_running;
 }
 
+bool IsPaused()
+{
+  return s_is_running && s_is_paused;
+}
+
 void SetStartUpWork(std::function<void()> work)
 {
   s_start_up_work = std::move(work);
@@ -205,6 +212,7 @@ bool BootManager::BootCore(Core::System&, std::unique_ptr<BootParameters> boot,
     return false;
   }
   s_frame = 0;
+  s_is_paused = false;
   s_is_running = true;
   return true;
 }
@@ -221,7 +229,7 @@ void HostDispatchJobs(System&)
 {
   using DrawCode::Skipper;
   using DrawCode::State;
-  if (!s_is_running)
+  if (!s_is_running || s_is_paused)
     return;
   // Until then, it's still the time of the last game.
   if (s_frame == 0)
@@ -276,7 +284,13 @@ State GetState(System&)
 {
   if (!s_is_running)
     return State::Uninitialized;
-  return s_frame == 0 ? State::Starting : State::Running;
+  return s_frame == 0 ? State::Starting : s_is_paused ? State::Paused : State::Running;
+}
+
+void SetState(System& system, State state, bool, bool)
+{
+  if (GetState(system) == State::Running || GetState(system) == State::Paused)
+    s_is_paused = state == State::Paused;
 }
 
 void Stop(System&)
@@ -341,6 +355,11 @@ std::atomic<bool> Skipper::s_is_frozen = false;
 std::atomic<State> Skipper::s_state = State::Off;
 std::atomic<float> Skipper::s_percent = 0;
 }  // namespace DrawCode
+
+std::string Common::CTR::DescribeLostProducts()
+{
+  return "none";
+}
 
 // ---- The disc ----
 

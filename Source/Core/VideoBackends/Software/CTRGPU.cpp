@@ -574,6 +574,10 @@ void EnsureFrame()
                         std::max(g_min_part_size, s_last_picture_size / PARTS_PER_PICTURE) :
                         NO_MORE_PARTS;
   ++s_sync;
+  // In case the faster way to read vertices was the reason.
+  static u32 s_known_resets = 0;
+  if (std::exchange(s_known_resets, g_num_gpu_resets) != g_num_gpu_resets && !s_is_dead)
+    UseUsualVertexReading();
   FreeRetired();
   ForgetTextures();
   ForgetDrawState();

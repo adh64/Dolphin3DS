@@ -24,7 +24,6 @@ struct Entry
   std::string platform;  // "GC", "Wii", "DOL", or "?" if the file can't be read
   // GameCube games have one on the disc, and Wii games in their save data. It may be empty.
   UI::Image banner;
-  UI::Image small_banner;  // in the size that the list of games needs
 
   int minutes_played = 0;
 };

@@ -5,25 +5,14 @@
 
 #include "Dolphin3DS/UI/Canvas.h"
 
+// The same colors as in Cemu3DS, so that both apps feel at home on the same console.
 namespace Dolphin3DS::UI::Theme
 {
-constexpr Color ACCENT{27, 177, 234};  // the blue of the app's icon
-
-// The top screen's background, from top to bottom.
-constexpr Color SKY{29, 161, 222};
-constexpr Color SEA{12, 82, 142};
-constexpr Color WAVE{6, 42, 88};
-
-// The bottom screen's. These are shades that RGB565 has, so they don't get a tint.
-constexpr Color BACKGROUND{16, 20, 33};
-constexpr Color PANEL{25, 32, 49};
-constexpr Color PANEL_BRIGHT{41, 53, 74};
-
-constexpr Color WHITE{255, 255, 255};
-constexpr Color TEXT{240, 244, 248};
-constexpr Color TEXT_SOFT{150, 166, 184};
-
-constexpr Color GOOD{61, 201, 129};
-constexpr Color WARNING{250, 178, 60};
-constexpr Color BAD{240, 92, 92};
+constexpr Color BACKGROUND{16, 20, 28};
+constexpr Color PANEL{32, 39, 52};
+constexpr Color SELECTED{24, 92, 96};
+constexpr Color ACCENT{88, 214, 190};
+constexpr Color TEXT{236, 240, 244};
+constexpr Color DIM{146, 158, 174};
+constexpr Color WARNING{246, 184, 96};
 }  // namespace Dolphin3DS::UI::Theme

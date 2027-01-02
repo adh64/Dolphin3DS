@@ -115,14 +115,14 @@ constexpr u32 MEM2_ADDRESS = 0x90000000;
 bool JitArm11::CanUseFastMemory() const
 {
   // The host page table follows the data BATs, which only apply with data translation on.
-  return m_ppc_state.msr.DR && !m_ppc_state.m_enable_dcache && !jo.memcheck;
+  return m_guest.msr.DR && !m_guest.has_data_cache && !jo.memcheck;
 }
 
 // With data translation off, as at the start of interrupt handlers, MEM1 is at 0. Integer loads and
 // stores go there without the MMU, too.
 bool JitArm11::CanUseRealAddresses() const
 {
-  return !m_ppc_state.msr.DR && !m_ppc_state.m_enable_dcache && !jo.memcheck &&
+  return !m_guest.msr.DR && !m_guest.has_data_cache && !jo.memcheck &&
          GetRamArea(Target::MEM1).usable;
 }
 
@@ -748,7 +748,7 @@ void JitArm11::EmitStore(const Address& address, u32 size, const StoreValue& val
 bool JitArm11::IsGatherPipe(u32 address) const
 {
   return address == GATHER_PIPE_ADDRESS && CanUseFastMemory() && !IsDebuggingEnabled() &&
-         m_mmu.IsOptimizableGatherPipeWrite(address);
+         m_mmu.IsGatherPipeMapped(address);
 }
 
 // The index of the base register with the write pointer, or -1 if it isn't worth one.
@@ -1346,7 +1346,7 @@ void JitArm11::FlushLines(u32 address, u32 count)
 // starts over when they change.
 bool JitArm11::CanCheckForBlocks() const
 {
-  if (!m_ppc_state.msr.IR || !m_block_cache.GetBlockBitSet())
+  if (!m_guest.msr.IR || !m_block_cache.GetBlockBitSet())
     return false;
 
   const PowerPC::BatTable& ibat = m_mmu.GetIBATTable();

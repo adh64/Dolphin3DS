@@ -22,6 +22,10 @@ bool MakeExecutable(u8* begin, size_t size);
 // before.
 void FlushCode(const void* begin, const void* end, std::span<u8* const> patches = {});
 
+// The part of that which only the core that has written the code can do. Once the thread on another
+// core knows that this is done, FlushCode() does the rest there.
+void CleanCode(const void* begin, const void* end);
+
 // Calls generated code.
 template <typename Result, typename... Args>
 Result CallCode(const void* code, Args... args)

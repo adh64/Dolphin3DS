@@ -44,6 +44,11 @@ void FlushCode(const void* begin, const void* end, std::span<u8* const> patches)
   Common::CTR::FlushCode(begin, end, patches);
 }
 
+void CleanCode(const void* begin, const void* end)
+{
+  Common::CTR::CleanCode(begin, end);
+}
+
 void* AllocateTable(size_t size)
 {
   return Common::CTR::AllocateLargeBlock(size);

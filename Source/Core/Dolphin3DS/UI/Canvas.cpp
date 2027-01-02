@@ -23,7 +23,7 @@ namespace Dolphin3DS::UI
 struct Canvas::Glyph
 {
   u32 offset;   // of the picture
-  u16 code;     // a character, or a number from Icon or LogoSize
+  u16 code;     // a character, or a number from LogoSize
   u16 advance;  // to the next one, in 1/64 pixels
   s8 left;
   s8 top;  // above the baseline
@@ -70,8 +70,6 @@ struct FontFile
 
 namespace
 {
-constexpr size_t FIRST_ICONS = 5;
-constexpr size_t FIRST_LOGOS = 7;
 constexpr int WHOLE = 32;  // The weight of a color that hides what's below it.
 
 // A color with some room between its parts, to work on all of them at once.
@@ -262,20 +260,6 @@ std::string Shorten(std::string_view text, Font font, int max_width)
   return std::string(text).append(ELLIPSIS);
 }
 
-Image Scale(const Image& image, int width, int height)
-{
-  Image result{.width = width, .height = height};
-  if (image.IsEmpty())
-    return result;
-  result.pixels.reserve(width * height);
-  for (int y = 0; y < height; ++y)
-  {
-    for (int x = 0; x < width; ++x)
-      result.pixels.push_back(GetScaledPixel(image, x, y, width, height));
-  }
-  return result;
-}
-
 Canvas::Canvas(u16* pixels, int width, int height)
     : m_pixels(pixels), m_width(width), m_height(height), m_clip{0, 0, width, height}
 {
@@ -321,30 +305,6 @@ void Canvas::FillRect(const Rect& rect, Color color)
   }
 }
 
-void Canvas::FillGradient(const Rect& rect, Color top, Color bottom)
-{
-  // RGB565 has too few shades for a smooth gradient, so neighboring pixels take turns.
-  static constexpr u8 ORDER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-  for (int y = std::max(rect.y, m_clip.y); y < std::min(rect.Bottom(), m_clip.Bottom()); ++y)
-  {
-    const int position = y - rect.y;
-    const int last = std::max(rect.height - 1, 1);
-    const auto get_shade = [&](int from, int to) { return from + (to - from) * position / last; };
-    const int red = get_shade(top.red, bottom.red);
-    const int green = get_shade(top.green, bottom.green);
-    const int blue = get_shade(top.blue, bottom.blue);
-    std::array<u16, 4> pixels;
-    for (int i = 0; i < 4; ++i)
-    {
-      const int order = ORDER[y & 3][i];
-      pixels[i] = ToRGB565(std::min(red + order / 2, 255), std::min(green + order / 4, 255),
-                           std::min(blue + order / 2, 255));
-    }
-    for (int x = std::max(rect.x, m_clip.x); x < std::min(rect.Right(), m_clip.Right()); ++x)
-      *GetPixel(x, y) = pixels[x & 3];
-  }
-}
-
 void Canvas::FillRoundedRect(const Rect& rect, int radius, Color color)
 {
   radius = std::min({radius, rect.width / 2, rect.height / 2});
@@ -364,36 +324,6 @@ void Canvas::FillRoundedRect(const Rect& rect, int radius, Color color)
       BlendPixel(rect.Right() - 1 - x, rect.Bottom() - 1 - y, color, coverage);
     }
   }
-}
-
-void Canvas::DrawRoundedFrame(const Rect& rect, int radius, int thickness, Color color)
-{
-  radius = std::min({radius, rect.width / 2, rect.height / 2});
-  FillRect({rect.x + radius, rect.y, rect.width - 2 * radius, thickness}, color);
-  FillRect({rect.x + radius, rect.Bottom() - thickness, rect.width - 2 * radius, thickness}, color);
-  FillRect({rect.x, rect.y + radius, thickness, rect.height - 2 * radius}, color);
-  FillRect({rect.Right() - thickness, rect.y + radius, thickness, rect.height - 2 * radius}, color);
-  for (int x = 0; x < radius; ++x)
-  {
-    for (int y = 0; y < radius; ++y)
-    {
-      const float inside = x < thickness || y < thickness ?
-                               0.0f :
-                               GetCornerCoverage(x - thickness, y - thickness, radius - thickness);
-      const float coverage = GetCornerCoverage(x, y, radius) - inside;
-      if (coverage <= 0.0f)
-        continue;
-      BlendPixel(rect.x + x, rect.y + y, color, coverage);
-      BlendPixel(rect.x + x, rect.Bottom() - 1 - y, color, coverage);
-      BlendPixel(rect.Right() - 1 - x, rect.y + y, color, coverage);
-      BlendPixel(rect.Right() - 1 - x, rect.Bottom() - 1 - y, color, coverage);
-    }
-  }
-}
-
-void Canvas::FillCircle(int center_x, int center_y, int radius, Color color)
-{
-  FillRoundedRect({center_x - radius, center_y - radius, 2 * radius, 2 * radius}, radius, color);
 }
 
 void Canvas::FillColumn(int x, float top, int bottom, Color color)
@@ -504,26 +434,5 @@ int Canvas::DrawParagraph(const Rect& rect, std::string_view text, Font font, Co
     y += entry.line_height;
   }
   return y - rect.y;
-}
-
-void Canvas::DrawPicture(size_t font, u32 code, int center_x, int center_y, Color color)
-{
-  const FontFile& file = FontFile::Get();
-  if (const Glyph* const glyph = FontFile::Find(file.GetGlyphs(font), code))
-  {
-    DrawGlyph(*glyph, center_x - glyph->left - glyph->width / 2,
-              center_y + glyph->top - glyph->height / 2, color);
-  }
-}
-
-void Canvas::DrawIcon(int center_x, int center_y, Icon icon, IconSize size, Color color)
-{
-  DrawPicture(FIRST_ICONS + static_cast<size_t>(size), static_cast<u32>(icon), center_x, center_y,
-              color);
-}
-
-void Canvas::DrawLogo(int center_x, int center_y, LogoSize size, Color color)
-{
-  DrawPicture(FIRST_LOGOS, static_cast<u32>(size), center_x, center_y, color);
 }
 }  // namespace Dolphin3DS::UI

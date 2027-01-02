@@ -15,6 +15,7 @@ add_executable(dolphin-3ds
   Frontend.h
   GameList.cpp
   GameList.h
+  GameMenu.cpp
   GameScreen.cpp
   GameScreen.h
   LogFile.cpp

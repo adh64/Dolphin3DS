@@ -253,12 +253,16 @@ if(NINTENDO_3DS)
     CTR/CTRInclude.h
     CTR/CpuProfile.cpp
     CTR/CpuProfile.h
+    CTR/ProductTest.cpp
+    CTR/ProductTest.h
     CTR/CTRMemory.cpp
     CTR/CTRMemory.h
     CTR/PosixCompat.cpp
     CTR/SocketCompat.h
     CTR/Supervisor.cpp
     CTR/Supervisor.h
+    CTR/Worker.cpp
+    CTR/Worker.h
     Logging/ConsoleListenerNix.cpp
     MemArenaCTR.cpp
     MemoryUtilCTR.cpp

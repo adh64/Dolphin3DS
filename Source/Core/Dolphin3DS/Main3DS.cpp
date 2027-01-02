@@ -27,6 +27,7 @@
 #include "Common/CTR/CpuProfile.h"
 #include "Common/CTR/Firm.h"
 #include "Common/CTR/InputDebug.h"
+#include "Common/CTR/ProductTest.h"
 #include "Common/CommonPaths.h"
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
@@ -58,6 +59,7 @@
 #include "Dolphin3DS/Fatal.h"
 #include "Dolphin3DS/Frontend.h"
 #include "Dolphin3DS/GameList.h"
+#include "Dolphin3DS/GameMenu.h"
 #include "Dolphin3DS/GameScreen.h"
 #include "Dolphin3DS/LogFile.h"
 #include "Dolphin3DS/MemoryMode.h"
@@ -69,7 +71,6 @@
 #include "Dolphin3DS/ThreadHooks.h"
 #include "Dolphin3DS/TraceReport.h"
 #include "Dolphin3DS/UI/Screens.h"
-#include "Dolphin3DS/UI/Theme.h"
 
 // The heap and linear heap sizes are managed by HeapCTR.cpp.
 
@@ -91,23 +92,18 @@ std::atomic<bool> s_stop_requested{false};
 // Returns false if the user wants to leave because there isn't enough memory.
 bool CheckMemoryMode(const Dolphin3DS::MemoryMode::MemoryInfo& memory)
 {
-  using Dolphin3DS::UI::ButtonName;
+  using Dolphin3DS::UI::Button;
   if (Dolphin3DS::MemoryMode::HasExtendedMemory(memory))
     return true;
 
   const std::string text =
       fmt::format("Games need far more memory than the {} MB that this console has for them. "
-                  "Dolphin3DS won't get far.",
+                  "Dolphin3DS will not get far.",
                   memory.app_region_size >> 20);
-  constexpr std::array BUTTONS{ButtonName{"START", "Exit"}, ButtonName{"B", "Try anyway"}};
-  constexpr std::array<u32, 2> KEYS{KEY_START, KEY_B};
-  return Dolphin3DS::Menu::Ask({.icon = Dolphin3DS::UI::Icon::Warning,
-                                .color = Dolphin3DS::UI::Theme::WARNING,
-                                .title = "This needs a New 3DS",
-                                .text = text,
-                                .details = {},
-                                .buttons = BUTTONS},
-                               KEYS) == size_t{1};
+  constexpr std::array BUTTONS{Button{6, 100, "B Try anyway"}, Button{214, 100, "START Exit"}};
+  constexpr std::array<u32, 2> KEYS{KEY_B, KEY_START};
+  return Dolphin3DS::Menu::Ask({.title = "This needs a New 3DS", .text = text, .details = {}},
+                               BUTTONS, KEYS) == size_t{0};
 }
 
 // Follows a button press from the 3DS to the game in dolphin.log: every change of the link and the
@@ -459,19 +455,11 @@ private:
   std::string m_speeds;  // since the last report
 };
 
-// The HOME button while a game runs: a tap switches Boost on or off. Holding it down stops the
-// game. The 3DS's own system only tells that HOME was pressed, but not for how long, so there,
-// pressing it twice stops the game.
+// Keeps the HOME button for Dolphin3DS as long as it exists. (Without the 3DS's own system there's
+// nothing to keep it from.)
 class HomeButton
 {
 public:
-  enum class Action
-  {
-    None,
-    Boost,
-    Stop,
-  };
-
   HomeButton()
   {
     aptSetHomeAllowed(false);
@@ -481,44 +469,13 @@ public:
   HomeButton(const HomeButton&) = delete;
   HomeButton& operator=(const HomeButton&) = delete;
 
-  static bool CanBeHeld() { return Common::CTR::Firm::IsBareMetal(); }
-
   // After hidScanInput().
-  Action Update(u64 now) { return CanBeHeld() ? UpdateHeld(now) : UpdatePressed(now); }
-
-private:
-  Action UpdateHeld(u64 now)
+  static bool WasPressed()
   {
-    using Common::CTR::Firm::KEY_HOME;
-    constexpr u64 HOLD_TIME_MS = 800;
-    if ((hidKeysDown() & KEY_HOME) != 0)
-      m_pressed_at = now;
-    if (!m_pressed_at)
-      return Action::None;
-    if ((hidKeysHeld() & KEY_HOME) == 0)
-    {
-      m_pressed_at.reset();
-      return Action::Boost;
-    }
-    return now - *m_pressed_at >= HOLD_TIME_MS ? Action::Stop : Action::None;
+    if (Common::CTR::Firm::IsBareMetal())
+      return (hidKeysDown() & Common::CTR::Firm::KEY_HOME) != 0;
+    return aptCheckHomePressRejected();
   }
-
-  Action UpdatePressed(u64 now)
-  {
-    constexpr u64 MAX_TIME_BETWEEN_MS = 600;
-    if (aptCheckHomePressRejected())
-    {
-      if (m_pressed_at)
-        return Action::Stop;
-      m_pressed_at = now;
-    }
-    if (!m_pressed_at || now - *m_pressed_at < MAX_TIME_BETWEEN_MS)
-      return Action::None;
-    m_pressed_at.reset();
-    return Action::Boost;
-  }
-
-  std::optional<u64> m_pressed_at;
 };
 
 bool IsJitRunning(Core::System& system)
@@ -561,15 +518,31 @@ public:
   {
     m_status.title = game.title;
     m_status.platform = game.platform;
-    m_status.can_hold_home = HomeButton::CanBeHeld();
-    ShowActivity("Starting…");
+    ShowActivity("Loading ...",
+                 "A big game takes a moment to start.\n\nHOME opens the menu while it runs.");
   }
 
   // What Dolphin does instead of running the game.
-  void ShowActivity(std::string activity)
+  void ShowActivity(std::string activity, std::string text)
   {
     m_status.activity = std::move(activity);
-    m_screen.Show({.status = m_status, .numbers = {}});
+    m_status.activity_text = std::move(text);
+    m_screen.Show({.status = m_status, .numbers = {}, .menu = {}});
+  }
+
+  bool ShowsDetails() const { return m_shows_details; }
+  void SetShowsDetails(bool shows_details) { m_shows_details = shows_details; }
+
+  void ShowMenu(const Dolphin3DS::GameMenu& menu)
+  {
+    m_screen.Show({.status = m_status, .numbers = {}, .menu = menu});
+  }
+  // The time in the menu doesn't count, and what was on the screen before comes back at once.
+  void LeaveMenu()
+  {
+    m_last_frame_time = osGetTime();
+    m_last_progress.reset();
+    m_screen.Show(m_contents);
   }
 
   // Every second, or so.
@@ -594,7 +567,8 @@ public:
     {
       numbers.clear();
     }
-    m_screen.Show({.status = m_status, .numbers = std::move(numbers)});
+    m_contents = {.status = m_status, .numbers = std::move(numbers), .menu = {}};
+    m_screen.Show(m_contents);
   }
 
   // For how long the game hasn't shown a new picture.
@@ -637,9 +611,10 @@ private:
     const u64 time = GetTimeWithoutFrame();
     if (time < MAX_TIME_WITHOUT_FRAME_MS)
       return {};
-    return fmt::format("The game hasn't shown a new picture for {} seconds. If it's frozen, {} to "
-                       "stop it. The file dolphin.log then says where it got stuck.",
-                       time / 1000, HomeButton::CanBeHeld() ? "hold HOME" : "press HOME twice");
+    return fmt::format("The game has not shown a new picture for {} seconds. If it is "
+                       "frozen, press HOME and close it. The file dolphin.log then says where it "
+                       "got stuck.",
+                       time / 1000);
   }
 
   Core::System& m_system;
@@ -648,6 +623,7 @@ private:
   std::optional<LoadReport::Progress> m_last_progress;
   u32 m_frames = 0;
   u64 m_last_frame_time = osGetTime();
+  Dolphin3DS::GameScreen::Contents m_contents;
   Dolphin3DS::GameScreen m_screen;
 };
 
@@ -718,6 +694,8 @@ bool s_is_ready_for_games = false;
   ConfigLoaders::LoadSYSCONF();
   UICommon::InitControllers(wsi);
   LogCardUse("Getting ready for games", start);
+  NOTICE_LOG_FMT(COMMON, "Multiplications right behind reads from memory: {}",
+                 Common::CTR::DescribeLostProducts());
   s_is_ready_for_games = true;
   return true;
 }
@@ -730,14 +708,13 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   std::unique_ptr<BootParameters> boot = BootParameters::GenerateFromFile(entry.path);
   if (!boot)
   {
-    Menu::ShowError("This file can't be read", Dolphin3DS::Storage::GetVisiblePath(entry.path),
-                    {"B", "Back"}, KEY_B);
+    Menu::ShowMessage("File not found", Dolphin3DS::Storage::GetVisiblePath(entry.path));
     return;
   }
 
   Dolphin3DS::Messages::Clear();
   Dolphin3DS::Present::EnterEmulationMode([&entry](Dolphin3DS::UI::Canvas& canvas) {
-    Dolphin3DS::UI::DrawGamePage(canvas, entry, "Starting…");
+    Dolphin3DS::UI::DrawLoading(canvas, entry.title);
   });
   std::optional<GameMonitor> monitor(std::in_place, system, entry);
 
@@ -767,8 +744,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     monitor.reset();
     Dolphin3DS::Present::LeaveEmulationMode();
     Menu::ShowGame(entry);
-    Menu::ShowError("The game didn't start", Dolphin3DS::Messages::GetNewestProblem(),
-                    {"B", "Back"}, KEY_B);
+    Menu::ShowMessage("The game did not start", Dolphin3DS::Messages::GetNewestProblem());
     return;
   }
 
@@ -784,11 +760,13 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   constexpr u64 FROZEN_MS = 10'000;
   static_assert(FrameSkip::NUM_PHASES <= CpuProfile::MAX_VIDEO_PHASES);
   CpuProfile::Start(&FrameSkip::s_phase);
-  const auto get_progress = [&system]() -> LoadReport::Progress {
+  // How long the game has been paused.
+  u64 paused_ms = 0;
+  const auto get_progress = [&system, &paused_ms]() -> LoadReport::Progress {
     // Until the game starts, its clock still has the time of the last one.
     const u64 ticks =
         Core::GetState(system) == Core::State::Starting ? 0 : system.GetCoreTiming().GetTicks();
-    return {.seconds = double(osGetTime()) / 1000.0,
+    return {.seconds = double(osGetTime() - paused_ms) / 1000.0,
             .game_seconds = double(ticks) / double(system.GetSystemTimers().GetTicksPerSecond()),
             .frames = Dolphin3DS::Present::GetFrameCount()};
   };
@@ -805,6 +783,42 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     next_profile = osGetTime() + PROFILE_INTERVAL_MS;
   };
   bool is_frozen = false;
+  // Someone who stops a frozen game doesn't always wait until it's in the log.
+  constexpr u64 MAYBE_FROZEN_MS = 2000;
+  std::optional<Dolphin3DS::GameMenu> menu;
+  u64 menu_start = 0;
+  const auto has_boost = [&system] {
+    using Dolphin3DS::UI::Boost;
+    const Boost boost = GetBoost(system);
+    return boost == Boost::Watching || boost == Boost::On || boost == Boost::NothingFound;
+  };
+  const auto open_menu = [&] {
+    menu_start = osGetTime();
+    // (A game that's stuck may not be able to stop for the menu either.)
+    if (monitor->GetTimeWithoutFrame() < MAYBE_FROZEN_MS)
+      Core::SetState(system, Core::State::Paused);
+    menu.emplace(
+        Dolphin3DS::GameMenu::Options{.boost = has_boost(), .details = monitor->ShowsDetails()},
+        IsJitRunning(system));
+  };
+  const auto leave_menu = [&] {
+    const Dolphin3DS::GameMenu::Options options = menu->GetOptions();
+    menu.reset();
+    const u64 now = osGetTime();
+    paused_ms += now - menu_start;
+    next_profile += now - menu_start;
+    last_tick += now - menu_start;
+    monitor->SetShowsDetails(options.details);
+    monitor->LeaveMenu();
+    if (options.boost != has_boost() && GetBoost(system) != Dolphin3DS::UI::Boost::Watching)
+    {
+      // First, a report about the time before that, to compare it with the next one.
+      log_profile(NUM_TRACE_ENTRIES);
+      DrawCode::Skipper::Toggle();
+    }
+    if (Core::GetState(system) == Core::State::Paused)
+      Core::SetState(system, Core::State::Running);
+  };
   size_t logged_heap_size = 0;
   std::array<u32, 3> last_input_counts{
       Common::CTR::InputDebug::s_device_reads.load(std::memory_order_relaxed),
@@ -818,24 +832,37 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       continue;
     }
     hidScanInput();
-    const HomeButton::Action home = home_button->Update(osGetTime());
-    if (home == HomeButton::Action::Stop)
-      s_stop_requested = true;
+    if (home_button->WasPressed())
+    {
+      if (menu)
+        leave_menu();
+      else
+        open_menu();
+    }
+    else if (menu)
+    {
+      const Dolphin3DS::GameMenu::Action action = menu->Update();
+      if (action != Dolphin3DS::GameMenu::Action::None)
+        leave_menu();
+      if (action == Dolphin3DS::GameMenu::Action::Close)
+        s_stop_requested = true;
+    }
+    if (menu && menu->TakeChange())
+      monitor->ShowMenu(*menu);
     if (s_stop_requested)
       break;
-    if (home == HomeButton::Action::Boost && IsJitRunning(system) &&
-        DrawCode::Skipper::GetState() != DrawCode::State::Recording)
-    {
-      // First, a report about the time before that, to compare it with the next one.
-      log_profile(NUM_TRACE_ENTRIES);
-      DrawCode::Skipper::Toggle();
-    }
 
     Core::HostDispatchJobs(system);
     if (Core::IsUninitialized(system))
       break;
 
     Dolphin3DS::Present::PresentPendingFrame();
+
+    if (menu)
+    {
+      gspWaitForVBlank();
+      continue;
+    }
 
     const u64 now = osGetTime();
     if (now - last_tick >= STATUS_INTERVAL_MS)
@@ -860,7 +887,9 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   const bool has_stopped_by_itself = !s_stop_requested && !aptShouldClose();
   DrawCode::Skipper::SetFrozen(is_frozen);
   // (Compiled code may take a few seconds.)
-  monitor->ShowActivity("Saving…");
+  monitor->ShowActivity("Closing ...",
+                        "What Dolphin3DS has learned about the game is saved for the "
+                        "next time. This can take a few seconds.");
   if (s_stop_requested && !Core::IsUninitialized(system))
   {
     // For the log: what has taken the time since the last report, what happened in the last frames,
@@ -868,8 +897,6 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     // can.
     constexpr u64 MAX_REPORT_TIME_MS = 3000;
     constexpr size_t MANY_TRACE_ENTRIES = 700;
-    // Someone who stops a frozen game doesn't always wait until it's in the log.
-    constexpr u64 MAYBE_FROZEN_MS = 2000;
     JitArm11::RequestGameState(!is_frozen && monitor->GetTimeWithoutFrame() >= MAYBE_FROZEN_MS);
     log_profile(MANY_TRACE_ENTRIES);
     SW::CTRGPU::RequestReport();
@@ -893,7 +920,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       has_stopped_by_itself && !problem.empty())
   {
     Menu::ShowGame(entry);
-    Menu::ShowError("The game has stopped", problem, {"B", "Back"}, KEY_B);
+    Menu::ShowMessage("The game has stopped", problem);
   }
 }
 
@@ -905,7 +932,7 @@ bool StartDolphin(u64 start)
   namespace Storage = Dolphin3DS::Storage;
   std::string error;
   {
-    Dolphin3DS::BusyScreen screen("Starting", Dolphin3DS::BusyScreen::Appears::Later);
+    Dolphin3DS::BusyScreen screen("Starting ...", Dolphin3DS::BusyScreen::Appears::Later);
     screen.SetStep("Looking at the folders on the SD card");
     // An earlier build may have set them up (unpacked Sys/, data in User/).
     Storage::MigrateOldLayout([&screen](const std::string& text) { screen.SetStep(text); });
@@ -926,7 +953,7 @@ bool StartDolphin(u64 start)
       return true;
     }
   }
-  Dolphin3DS::Menu::ShowError("Dolphin3DS can't start", error, {"START", "Exit"}, KEY_START);
+  Dolphin3DS::Menu::ShowMessage("Dolphin3DS cannot start", error);
   return false;
 }
 
@@ -948,11 +975,9 @@ std::optional<Dolphin3DS::GameList::Entry> ChooseGame()
 {
   if (Dolphin3DS::Storage::WasCardFull())
   {
-    Dolphin3DS::Menu::ShowError(
-        "The SD card is full",
-        "Something couldn't be saved. Please make some room on the SD card, "
-        "or you can lose your progress in games.",
-        {"A", "OK"}, KEY_A);
+    Dolphin3DS::Menu::ShowMessage("The SD card is full",
+                                  "Something could not be saved. Please make some room on the SD "
+                                  "card, or you can lose your progress in games.");
   }
   return Dolphin3DS::Menu::ChooseGame();
 }

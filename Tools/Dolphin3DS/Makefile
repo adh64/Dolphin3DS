@@ -95,7 +95,8 @@ CODE_EMITTER := $(addprefix Core/PowerPC/JitArm11/, Arm11Emitter Arm11Scheduler)
 
 JIT_PATCHED := $(OUT)/jit/patched
 JIT_HEADERS := $(addprefix $(JIT_PATCHED)/Core/, PowerPC/JitArm11/JitArm11.h \
-  PowerPC/JitArm11/SampleClock.h HW/SystemTimers.h PowerPC/Interpreter/Interpreter_FPUtils.h)
+  PowerPC/JitArm11/SampleClock.h HW/SystemTimers.h PowerPC/Interpreter/Interpreter_FPUtils.h) \
+  $(JIT_PATCHED)/Common/CTR/Worker.h
 $(JIT_PATCHED)/%: $(CORE)/% $(HERE)/jit/patch.py
 	@mkdir -p $(@D)
 	python3 $(HERE)/jit/patch.py $< $@
@@ -291,7 +292,7 @@ $(eval $(call program,voices-arm11,./voices/log ./voices/test_voices,$$(VOICE_FL
 
 UI_FONTS := $(CORE)/Dolphin3DS/resources/ui-fonts.bin
 $(eval $(call program,app, \
-  $(addprefix Dolphin3DS/, BusyScreen CardFolders CodeInfo Display Fatal GameList GameScreen \
+  $(addprefix Dolphin3DS/, BusyScreen CardFolders CodeInfo Display Fatal GameList GameMenu GameScreen \
     LogFile MemoryMode Menu Messages Present Settings Storage UI/Canvas UI/Screens UI/ScrollList) \
   $(addprefix DiscIO/, Blob DiscExtractor DiscUtils Enums FileBlob FileSystemGCWii Filesystem \
     SplitFileBlob Volume VolumeDisc VolumeGC VolumeWii WiiSaveBanner) \

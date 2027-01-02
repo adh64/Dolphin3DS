@@ -187,6 +187,13 @@ public:
   // Has to be called whenever the emulated CPU has run.
   void Clear();
 
+  // From here on, it only uses what works while the emulated CPU runs on another thread (see
+  // MMU::TranslateCodeWithBats), and remembers what it has read since Clear().
+  void SetInBackground(bool is_in_background) { m_is_in_background = is_in_background; }
+  // Whether any of that isn't what the emulated CPU finds there, as it has changed or as the
+  // instruction cache has something else. (The emulated CPU must not run meanwhile.)
+  bool HasCodeChanged() const;
+
   const Line& ReadLine(u32 address)
   {
     Line& line = m_lines[(address / LINE_SIZE) % m_lines.size()];
@@ -205,9 +212,11 @@ public:
 
 private:
   static constexpr u32 NO_LINE = 1;
-  static void Fill(Line* line, u32 address);
+  void Fill(Line* line, u32 address);
 
   std::array<Line, 16> m_lines;
+  bool m_is_in_background = false;
+  std::vector<Line> m_read_lines;
 };
 
 class BranchHistory;
@@ -384,6 +393,9 @@ public:
   PowerPC::TryReadInstResult ReadInstruction(u32 address) const { return m_reader.Read(address); }
   // Has to be called before ReadInstruction if the emulated CPU has run since the last analysis.
   void ForgetInstructions() const { m_reader.Clear(); }
+  // See InstructionReader.
+  void SetInBackground(bool is_in_background) { m_reader.SetInBackground(is_in_background); }
+  bool HasCodeChanged() const { return m_reader.HasCodeChanged(); }
 
 private:
   enum class ReorderType

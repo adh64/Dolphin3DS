@@ -9,9 +9,9 @@
 
 #include "Common/CommonTypes.h"
 
-// Draws Dolphin3DS's own screens with the CPU: shapes with smooth edges, text, icons and pictures.
+// Draws Dolphin3DS's own screens with the CPU: shapes with smooth edges, text and pictures.
 // It doesn't need a 3DS, so Tools/Dolphin3DS/ui can draw the same screens on a PC. And apart from
-// Shorten() and Scale(), it doesn't allocate memory, so the error screen works when there's none
+// Shorten(), it doesn't allocate memory, so the error screen works when there's none
 // left.
 namespace Dolphin3DS::UI
 {
@@ -50,48 +50,13 @@ struct Rect
   }
 };
 
-// The order in resources/ui-fonts.bin, which Tools/Dolphin3DS/ui/make-fonts.py makes.
+// The order in resources/ui-fonts.bin, which Tools/Dolphin3DS/ui/make-fonts.py makes. All letters
+// of a font have the same width.
 enum class Font
 {
-  Small,   // 11 pixels
-  Body,    // 13
-  Strong,  // 14, semibold
-  Title,   // 20, semibold
-  Number,  // 56, semibold: only digits, % and –
-};
-
-enum class Icon
-{
-  Settings,
-  Boost,
-  Gamepad,
-  Disc,
-  Cpu,
-  Monitor,
-  Columns,
-  Gauge,
-  Info,
-  Warning,
-  Check,
-  Back,
-  Forward,
-  Clock,
-  Folder,
-  Reset,
-  Wait,
-  Save,
-};
-
-enum class IconSize
-{
-  Small,  // 16 pixels
-  Large,  // 24
-};
-
-enum class LogoSize
-{
-  Small,  // 30 pixels wide
-  Large,  // 140
+  Text,    // 6 pixels per letter, 14 per line
+  Big,     // 12 and 26
+  Number,  // 30 and 60: only digits, % and –
 };
 
 enum class Align
@@ -109,9 +74,6 @@ struct Image
 
   bool IsEmpty() const { return pixels.empty(); }
 };
-
-// The same picture in another size.
-Image Scale(const Image& image, int width, int height);
 
 int GetTextWidth(std::string_view text, Font font);
 int GetLineHeight(Font font);
@@ -135,10 +97,7 @@ public:
   void ResetClip() { SetClip({0, 0, m_width, m_height}); }
 
   void FillRect(const Rect& rect, Color color);
-  void FillGradient(const Rect& rect, Color top, Color bottom);
   void FillRoundedRect(const Rect& rect, int radius, Color color);
-  void DrawRoundedFrame(const Rect& rect, int radius, int thickness, Color color);
-  void FillCircle(int center_x, int center_y, int radius, Color color);
   // One column of pixels from `top`, which can be between two pixels, to `bottom`.
   void FillColumn(int x, float top, int bottom, Color color);
 
@@ -156,8 +115,6 @@ public:
   int DrawParagraph(const Rect& rect, std::string_view text, Font font, Color color,
                     Align align = Align::Left);
 
-  void DrawIcon(int center_x, int center_y, Icon icon, IconSize size, Color color);
-  void DrawLogo(int center_x, int center_y, LogoSize size, Color color);
 
 private:
   struct Glyph;
@@ -165,7 +122,6 @@ private:
   u16* GetPixel(int x, int y) const { return m_pixels + x * m_height + (m_height - 1 - y); }
   void BlendPixel(int x, int y, Color color, float coverage);
   void DrawGlyph(const Glyph& glyph, int x, int y, Color color);
-  void DrawPicture(size_t font, u32 code, int center_x, int center_y, Color color);
 
   friend struct FontFile;
 

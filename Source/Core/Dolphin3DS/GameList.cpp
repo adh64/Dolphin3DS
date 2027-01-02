@@ -309,8 +309,6 @@ std::vector<Entry> Scan(const std::string& directory,
   const TimePlayed time_played;
   for (Entry& game : games)
   {
-    if (!game.banner.IsEmpty())
-      game.small_banner = UI::Scale(game.banner, UI::SMALL_BANNER_WIDTH, UI::SMALL_BANNER_HEIGHT);
     if (!game.game_id.empty())
     {
       game.minutes_played = static_cast<int>(

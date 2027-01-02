@@ -615,6 +615,34 @@ TryReadInstResult MMU::TryReadInstructionLine(u32 address, std::span<u32, 8> ins
   return TryReadInstResult{true, from_bat, instructions[0], address};
 }
 
+TranslateResult MMU::TranslateCodeWithBats(u32 address) const
+{
+  const u32 entry = m_ibat_table[address >> BAT_INDEX_SHIFT];
+  if ((entry & BAT_MAPPED_BIT) == 0)
+    return TranslateResult{};
+  const u32 physical = (entry & BAT_RESULT_MASK) | (address & (BAT_PAGE_SIZE - 1));
+  const bool is_in_ram =
+      physical < m_memory.GetRamSizeReal() ||
+      (m_memory.GetEXRAM() && physical - 0x10000000 < m_memory.GetExRamSizeReal());
+  return is_in_ram ? TranslateResult{true, physical} : TranslateResult{};
+}
+
+TryReadInstResult MMU::TryReadInstructionLineWithBats(u32 address,
+                                                      std::span<u32, 8> instructions) const
+{
+  address = Common::AlignDown(address, instructions.size_bytes());
+  const TranslateResult translated = TranslateCodeWithBats(address);
+  if (!translated.valid)
+    return TryReadInstResult{false, false, 0, 0};
+  const u8* const line = translated.address < 0x10000000 ?
+                             m_memory.GetRAM() + translated.address :
+                             m_memory.GetEXRAM() + (translated.address - 0x10000000);
+  std::memcpy(instructions.data(), line, instructions.size_bytes());
+  for (u32& instruction : instructions)
+    instruction = Common::swap32(instruction);
+  return TryReadInstResult{true, true, instructions[0], translated.address};
+}
+
 u32 MMU::HostRead_Instruction(const Core::CPUThreadGuard& guard, const u32 address)
 {
   return guard.GetSystem().GetMMU().ReadFromHardware<XCheckTLBFlag::OpcodeNoException, u32>(
@@ -1235,10 +1263,12 @@ u32 MMU::IsOptimizableMMIOAccess(u32 address, u32 access_size) const
 
 bool MMU::IsOptimizableGatherPipeWrite(u32 address) const
 {
-  if (m_power_pc.GetMemChecks().HasAny())
-    return false;
+  return m_ppc_state.msr.DR && IsGatherPipeMapped(address);
+}
 
-  if (!m_ppc_state.msr.DR)
+bool MMU::IsGatherPipeMapped(u32 address) const
+{
+  if (m_power_pc.GetMemChecks().HasAny())
     return false;
 
   // Translate address, only check BAT mapping.
