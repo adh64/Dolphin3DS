@@ -296,8 +296,9 @@ static bool PlayScene(u32 seed, bool keep, bool pictures, RunResult* result, Gpu
   MakeSceneState();
   ClearAll();
   static constexpr u32 BLOCK_SIZES[] = {0x800, 0x1000, 0x2000, 0x40000};
-  const SW::CTRGPU::KeptLimits limits{
-      .block_size = BLOCK_SIZES[R(4)], .max_blocks = Chance(30) ? 14 : 1 + R(4), .min_left = 0};
+  const SW::CTRGPU::KeptLimits limits{.block_size = BLOCK_SIZES[R(4)],
+                                      .max_blocks = Chance(30) ? (Chance(50) ? 14 : 30) : 1 + R(4),
+                                      .min_left = 0};
   const u32 room = 0x8000 + R(0x60000);
   // The game changes something in one of this many frames, on average.
   const u32 calm = 1 + R(20);

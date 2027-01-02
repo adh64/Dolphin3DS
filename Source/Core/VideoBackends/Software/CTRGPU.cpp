@@ -315,8 +315,19 @@ bool AllocateDrawMemory(u32 vertex_size)
   return true;
 }
 
+// Textures and models that stay in memory don't have to be converted again.
+void SetMemoryLimits()
+{
+  constexpr u32 MIN_FOR_MORE = 36 << 20;
+  if (linearSpaceFree() < MIN_FOR_MORE)
+    return;
+  g_texture_budget = 32 << 20;
+  g_kept_limits.max_blocks = KeptLimits::MOST_BLOCKS;
+}
+
 bool Init()
 {
+  SetMemoryLimits();
   if (!C3D_Init(CMDBUF_SIZE))
   {
     LogInit("C3D_Init");

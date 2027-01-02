@@ -147,6 +147,9 @@ emulated memory blocks come straight from the kernel. All free memory is shared.
 | **Left for everything else, 178 MB mode** | **~70 MB** | **~54 MB** |
 | (in the 124 MB mode, if you change the RSF) | ~16 MB | too little |
 
+That's for the CIA. The `.firm` has more: its linear heap is 47.75 MB, with up to 32 MB for textures
+(instead of 9.5 MB) and 7.5 MB for models that stay there (instead of 3.5 MB).
+
 What the port does to save memory:
 
 * **No fixed heap split.** libctru normally caps the heap at 96 MB and leaves the rest of the 124 MB

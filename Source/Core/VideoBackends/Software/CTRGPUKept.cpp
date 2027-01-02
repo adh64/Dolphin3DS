@@ -41,7 +41,7 @@ struct Block
   u32 last_picture = 0;
   bool is_given_up = false;
 };
-std::array<Block, KeptLimits{}.max_blocks> s_blocks;
+std::array<Block, KeptLimits::MOST_BLOCKS> s_blocks;
 u32 s_current_block = 0;
 u32 s_last_number = 0;
 // This picture has found no room for a run.

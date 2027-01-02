@@ -26,8 +26,6 @@ namespace SW::CTRGPU
 {
 namespace
 {
-constexpr size_t TEXTURE_BUDGET = 19u << 19;  // of the linear heap: see HeapCTR.cpp
-
 // The game can change a texture in RAM at any time, so each one is compared with what it was when
 // it was converted, once per picture. While a texture changes now and then, all of it is compared.
 // Once it has stayed the same for some time, a few words all over it and one chunk (another one
@@ -151,7 +149,7 @@ bool Allocate(CachedTexture& texture, u32 width, u32 height, GPU_TEXCOLOR format
 
   // So that it isn't thrown out itself.
   const u32 used_sync = std::exchange(texture.used_sync, GetSyncCount());
-  EvictTextures([&] { return s_texture_bytes + bytes <= TEXTURE_BUDGET; });
+  EvictTextures([&] { return s_texture_bytes + bytes <= g_texture_budget; });
   // More than that is fine if this picture needs it and the memory has it.
   texture.allocated =
       EvictTextures([&] { return C3D_TexInit(&texture.tex, u16(width), u16(height), format); });

@@ -262,6 +262,8 @@ void OnTexturesMayHaveChanged();
 // there: `rows` pieces of `row_size` bytes that are `stride` bytes apart.
 void OnTextureMemoryWritten(u32 address, u32 row_size, u32 stride, u32 rows);
 void ReleaseTextures();
+// How many bytes of the linear heap textures usually take at most.
+inline size_t g_texture_budget = 19u << 19;
 
 // ---- EFB copies (CTRGPUCopies.cpp) ----
 
@@ -289,6 +291,8 @@ void ReleaseDraws();
 // The memory for them. (The PC tests use less.)
 struct KeptLimits
 {
+  static constexpr u32 MOST_BLOCKS = 30;
+
   // The runs in a block follow each other, and only go away together.
   u32 block_size = 0x40000;
   u32 max_blocks = 14;

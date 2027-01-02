@@ -40,6 +40,10 @@ constexpr u32 PAGE_SIZE = 0x1000;
 // behind 256 KiB for the emulated L1 cache: with this size, MEM1 starts at a multiple of 16 MiB.
 // The JIT turns a guest address into a host address with a single instruction then.
 constexpr u32 LINEAR_HEAP_SIZE = (16 << 20) - (256 << 10);
+// On bare metal, there's enough memory for many more textures and models: CTRGPU::Init() gives it
+// to them. (The 3DS's own system never lets an application have as much as that.)
+constexpr u32 LARGE_LINEAR_HEAP_SIZE = (48 << 20) - (256 << 10);
+constexpr u32 MIN_MEMORY_FOR_LARGE_HEAP = 200 << 20;
 // Includes the main thread's stack (__stacksize__). The heap grows from there as needed, so memory
 // that Dolphin doesn't use stays free for emulated RAM.
 constexpr u32 INITIAL_HEAP_SIZE = 4 << 20;
@@ -98,7 +102,8 @@ extern "C" void __system_allocateHeaps(void)
   svcCloseHandle(reslimit);
 
   const u32 remaining = static_cast<u32>(max_commit - current_commit) & ~(PAGE_SIZE - 1);
-  u32 linear_size = LINEAR_HEAP_SIZE;
+  u32 linear_size =
+      remaining >= MIN_MEMORY_FOR_LARGE_HEAP ? LARGE_LINEAR_HEAP_SIZE : LINEAR_HEAP_SIZE;
   if (linear_size > remaining / 4)
     linear_size = (remaining / 4) & ~(PAGE_SIZE - 1);
   u32 heap_size = remaining - linear_size;
