@@ -58,6 +58,25 @@
 
 // To get at the counter for its stamps.
 #include "VideoBackends/Software/CTRGPUCopies.cpp"
+#include "VideoBackends/Software/SWCTRPresent.h"
+
+// WIDE=1: the top screen shows 800 pixels in a line.
+bool gfxIsWide()
+{
+  static const bool s_is_wide = getenv("WIDE") != nullptr;
+  return s_is_wide;
+}
+
+SW::CTR::PictureArea SW::CTR::GetPictureArea()
+{
+  return {40, 0, 360, 240};
+}
+
+// How many pixels of the EFB's texture have memory.
+static u32 GetNumPixels()
+{
+  return SW::CTRGPU::GetTargetWidth() * SW::CTRGPU::TARGET_ROWS;
+}
 
 // ---- Stand-ins for the rest of Dolphin ----
 
@@ -691,7 +710,7 @@ static void Normalize(pica::PixelState& s)
     s[0x66] = s[0x67] = 0;  // the scissor is off
   s[0x61] = s[0x62] = s[0x6A] = 0;
   // Copies go to textures that are wherever there was room.
-  if ((s[0x11E] & 0x7FF) != 512)
+  if ((s[0x11E] & 0x7FF) != u32(SW::CTRGPU::GetTargetWidth()))
     s[0x11D] = 0;
 }
 
@@ -905,8 +924,8 @@ static bool Play(u32 seed, bool fresh, bool pictures, RunResult* result, GpuTimi
   {
     const u32* const color = static_cast<const u32*>(SW::CTRGPU::GetEfbTexture().data);
     const u32* const depth = static_cast<const u32*>(SW::CTRGPU::GetDepthTexture().data);
-    result->color.assign(color, color + 512 * 512);
-    result->depth.assign(depth, depth + 512 * 512);
+    result->color.assign(color, color + GetNumPixels());
+    result->depth.assign(depth, depth + GetNumPixels());
     result->screen = pica::g_screen;
   }
   return pica::g_errors == 0;
@@ -1122,8 +1141,8 @@ static Picture TakePicture()
   Picture p;
   const u32* const color = static_cast<const u32*>(SW::CTRGPU::GetEfbTexture().data);
   const u32* const depth = static_cast<const u32*>(SW::CTRGPU::GetDepthTexture().data);
-  p.color.assign(color, color + 512 * 512);
-  p.depth.assign(depth, depth + 512 * 512);
+  p.color.assign(color, color + GetNumPixels());
+  p.depth.assign(depth, depth + GetNumPixels());
   return p;
 }
 
@@ -1334,7 +1353,7 @@ static int TestCompare(u32 cases, u32 seed, u32 show)
       xfmem.viewport = viewport;
     }
     u32 num_covered = 0, num_color = 0, num_depth = 0, num_shape = 0, num_missing = 0;
-    for (u32 i = 0; i < 512 * 512; ++i)
+    for (u32 i = 0; i < GetNumPixels(); ++i)
     {
       const u32 a = p[0].color[i], b = p[1].color[i];
       const int da = p[0].depth[i] & 0xFFFFFF, db = p[1].depth[i] & 0xFFFFFF;

@@ -11,6 +11,7 @@
 
 #include <fmt/format.h>
 
+#include "Common/CTR/Firm.h"
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
 #include "Common/Config/Layer.h"
@@ -23,8 +24,10 @@
 #include "Core/HW/GCPad.h"
 #include "Core/HW/Wiimote.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Storage.h"
 #include "VideoBackends/Software/CTRGPU.h"
+#include "VideoBackends/Software/SWCTRPresent.h"
 
 namespace Dolphin3DS::Settings
 {
@@ -34,6 +37,18 @@ namespace
 const Config::Info<int> DEFAULTS_VERSION{{Config::System::Main, "Dolphin3DS", "DefaultsVersion"},
                                          0};
 const Config::Info<bool> SHOW_DETAILS{{Config::System::Main, "Dolphin3DS", "ShowDetails"}, false};
+const Config::Info<int> RESOLUTION{{Config::System::Main, "Dolphin3DS", "Resolution"}, 0};
+const Config::Info<bool> STRETCH{{Config::System::Main, "Dolphin3DS", "StretchTopScreen"}, false};
+// (With int, the file has decimal numbers.)
+const Config::Info<int> TOP_BRIGHTNESS{{Config::System::Main, "Dolphin3DS", "TopBrightness"},
+                                       Common::CTR::Firm::BRIGHTEST};
+const Config::Info<int> BOTTOM_BRIGHTNESS{{Config::System::Main, "Dolphin3DS", "BottomBrightness"},
+                                          Common::CTR::Firm::BRIGHTEST};
+
+const Config::Info<int>& GetBrightnessInfo(Display::Screen screen)
+{
+  return screen == Display::Screen::Top ? TOP_BRIGHTNESS : BOTTOM_BRIGHTNESS;
+}
 }  // namespace
 
 std::string RootDir()
@@ -240,6 +255,10 @@ static void SetDefaults()
   SetTwoCores(TwoCores::Always);
   SetReadsVerticesFaster(true);
   SetShowsDetails(false);
+  SetResolution(Resolution::Normal);
+  SetStretchesPicture(false);
+  for (const Display::Screen screen : {Display::Screen::Top, Display::Screen::Bottom})
+    SetBrightness(screen, Common::CTR::Firm::BRIGHTEST);
 
   // The emulated CPU runs on one core of the 3DS, and video on another one.
   Config::SetBase(Config::MAIN_CPU_THREAD, true);
@@ -399,6 +418,38 @@ void SetReadsVerticesFaster(bool reads_faster)
 {
   Config::SetBase(Config::GFX_SW_GPU_FAST_READING, reads_faster);
   SW::CTRGPU::AllowGpuVertexTest();
+}
+
+Resolution GetResolution()
+{
+  return Config::Get(RESOLUTION) == 0 ? Resolution::Normal : Resolution::Wide;
+}
+
+void SetResolution(Resolution resolution)
+{
+  Config::SetBase(RESOLUTION, static_cast<int>(resolution));
+}
+
+bool StretchesPicture()
+{
+  return Config::Get(STRETCH);
+}
+
+void SetStretchesPicture(bool stretches)
+{
+  Config::SetBase(STRETCH, stretches);
+  SW::CTR::SetStretched(stretches);
+}
+
+u32 GetBrightness(Display::Screen screen)
+{
+  return std::clamp(Config::Get(GetBrightnessInfo(screen)), 0, int(Common::CTR::Firm::BRIGHTEST));
+}
+
+void SetBrightness(Display::Screen screen, u32 level)
+{
+  Config::SetBase(GetBrightnessInfo(screen), int(level));
+  Display::UpdateBrightness();
 }
 
 bool ShowsDetails()

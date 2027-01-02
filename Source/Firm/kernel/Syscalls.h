@@ -21,4 +21,5 @@ constexpr u32 SYSCALL_ALLOCATE_CODE = 0xD4;
 // A second address for linear memory.
 constexpr u32 SYSCALL_MAP_TWICE = 0xD5;
 constexpr u32 SYSCALL_UNMAP_SECOND = 0xD6;
+constexpr u32 SYSCALL_SET_BRIGHTNESS = 0xD7;
 }  // namespace Firm

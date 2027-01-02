@@ -8,6 +8,7 @@
 #include "Clock.h"
 #include "Crash.h"
 #include "Files.h"
+#include "Lights.h"
 #include "Scheduler.h"
 #include "Services.h"
 #include "Time.h"
@@ -185,11 +186,11 @@ static void ReadBattery()
 }
 
 // The power chip (MCU) tells about the POWER and HOME buttons. Reading its events clears them.
-static void ReadEvents(bool* home, u64* home_since)
+static u32 ReadEvents(bool* home, u64* home_since)
 {
   u32 events = 0;
   if (!MCU_readRegArray(MCU_REG_IRQ, &events, sizeof(events)))
-    return;
+    return 0;
   if ((events & (MCU_IRQ_POWER_PRESS | MCU_IRQ_POWER_HELD)) != 0)
   {
     CloseAllFiles();
@@ -202,6 +203,7 @@ static void ReadEvents(bool* home, u64* home_since)
   }
   if ((events & MCU_IRQ_HOME_RELEASE) != 0)
     *home = false;
+  return events;
 }
 
 static void RunInput(void*)
@@ -227,7 +229,7 @@ static void RunInput(void*)
     ReadRightStick(&right_stick, &right_buttons);
 
     if (round % EVENTS_EVERY == 0)
-      ReadEvents(&home, &home_since);
+      UpdateLights(ReadEvents(&home, &home_since));
     const bool shows_home = home || (home_since != 0 && GetTicks() - home_since < MIN_HOME_TIME);
 
     u32 index;

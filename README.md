@@ -135,10 +135,12 @@ HOME opens a menu while a game runs:
 | --- | --- |
 | Continue | goes back to the game, like B |
 | Boost | See [Boost](#boost) |
+| Stretch the top screen, and the brightness of both screens | See [Screens](#screens) |
 | Speed and memory lines | shows on the bottom screen what the cores are doing, the free memory and the newest lines of the log. [How It Works](docs/How-It-Works.md#the-bottom-screen) explains them |
 | Close the game | goes back to the list of games |
 
-Close the game before you switch the console off. Its translated code goes to the SD card then, which can take a few seconds.
+Close the game before you switch the console off. What Dolphin3DS has learned about the game goes to the SD
+card then.
 
 In the list of games:
 
@@ -174,6 +176,9 @@ Press **X** in the list of games. Each setting is explained on the top screen, a
 
 | Setting | |
 | --- | --- |
+| Resolution | How many columns the games' pictures have on the top screen: `400px` or `800px`. It counts from the next game on |
+| Stretch the top screen | fills the whole screen instead of keeping the shape of the picture |
+| Top screen brightness, Bottom screen brightness | `off`, `1` to `5` or `max`. Only in the `.firm` |
 | Translate PowerPC code | `on` is the usual choice. `careful` leaves out the riskier parts of the translation. Use it if a game freezes or crashes. `cached` and `off` do without the translation, to find out if a problem comes from it |
 | Draw with the graphics chip | `on` is the usual choice. With `careful`, the CPU works out where the corners of all models are. Use it if models look wrong. With `off`, the CPU draws everything, to find out if a problem comes from the graphics chip |
 | Draw on the second core | `on` is the usual choice. With `in step`, the game waits for the drawing at the end of each picture. Use it if the picture flickers or a game hangs. `known games` only does it for games that Dolphin knows to work that way |
@@ -181,6 +186,21 @@ Press **X** in the list of games. Each setting is explained on the top screen, a
 | Speed and memory lines | the same as in the HOME menu |
 | Reset the settings | sets all settings and the controls back. Games and saves stay |
 | About Dolphin3DS | says which build it is |
+
+## Screens
+
+Press X in the list of games to find these settings. The HOME menu has the ones for brightness and stretching, too.
+
+**Brightness** goes from 1 to 5, like in the HOME Menu of the 3DS, and to "max", the most light that the 3DS itself ever gives
+its screens. With less, the battery lasts longer. "off" switches the light of that screen off while a game runs. The list of
+games and the HOME menu use 1 instead, so that they can always be read. Below the CIA, the 3DS has its own setting for this.
+
+**Resolution** counts for the top screen. "400px" is one column for each column of a normal 3DS picture, and "800px" uses all
+800 columns that the top screen has, so a picture is twice as sharp from left to right. The graphics chip then has twice as
+much to fill. It needs "Draw with the graphics chip".
+
+**Stretching** fills the screen up to every corner. Without it, a picture keeps its shape, with black bars where it does not
+fit: wide ones at the sides of GameCube games, and narrow ones all around Wii games that are made for wide televisions.
 
 ## Files on the SD card
 

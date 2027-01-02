@@ -67,6 +67,7 @@ bool AlertHandler(const char* caption, const char* text, bool yes_no, Common::Ms
 {
   constexpr UI::Button BUTTON{110, 100, "START Exit"};
   Display::TakeOver();
+  Display::SetGameIsRunning(false);
   {
     // (A game may still draw on the top screen.)
     Display::Picture picture(Display::Screen::Bottom);

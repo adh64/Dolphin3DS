@@ -19,6 +19,7 @@
 #include "Core/Config/GraphicsSettings.h"
 #include "VideoBackends/Software/CTRGPUInternal.h"
 #include "VideoBackends/Software/NativeVertexFormat.h"
+#include "VideoBackends/Software/SWCTRPresent.h"
 #include "VideoBackends/Software/SWEfbInterface.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/DirectDraw.h"
@@ -344,22 +345,45 @@ bool Init()
     return false;
   }
 
-  if (!C3D_TexInitVRAM(&s_efb_texture, TARGET_SIZE, TARGET_SIZE, GPU_RGBA8))
+  g_columns_per_position = gfxIsWide() ? 2 : 1;
+  const u32 target_bytes = GetTargetWidth() * TARGET_ROWS * sizeof(u32);
+  s_efb_texture = {};
+  s_efb_texture.data = vramAlloc(target_bytes);
+  if (!s_efb_texture.data)
   {
     LogInit("EFB texture");
     return false;
   }
   s_efb_texture_ok = true;
+  s_efb_texture.fmt = GPU_RGBA8;
+  s_efb_texture.size = target_bytes;
+  s_efb_texture.width = GetTargetWidth();
+  s_efb_texture.height = TARGET_SIZE;
+  s_efb_texture.param = GPU_TEXTURE_MODE(GPU_TEX_2D);
   C3D_TexSetFilter(&s_efb_texture, GPU_LINEAR, GPU_LINEAR);
   C3D_TexSetWrap(&s_efb_texture, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
   s_efb_target =
-      C3D_RenderTargetCreateFromTex(&s_efb_texture, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
-  if (!s_efb_target)
+      C3D_RenderTargetCreateFromTex(&s_efb_texture, GPU_TEXFACE_2D, 0, C3D_DEPTHTYPE(-1));
+  // The GPU is faster if this is in the other half of the video memory.
+  const bool is_in_second_half = static_cast<u8*>(s_efb_texture.data) >=
+                                 reinterpret_cast<u8*>(OS_VRAM_VADDR + OS_VRAM_SIZE / 2);
+  void* depth_buffer = vramAllocAt(target_bytes, is_in_second_half ? VRAM_ALLOC_A : VRAM_ALLOC_B);
+  if (!depth_buffer)
+    depth_buffer = vramAlloc(target_bytes);
+  if (s_efb_target && depth_buffer)
   {
+    C3D_FrameBufDepth(&s_efb_target->frameBuf, depth_buffer, GPU_RB_DEPTH24_STENCIL8);
+    s_efb_target->ownsDepth = true;
+  }
+  else
+  {
+    if (depth_buffer)
+      vramFree(depth_buffer);
     LogInit("EFB render target");
     return false;
   }
-  s_screen_target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, C3D_DEPTHTYPE(-1));
+  s_screen_target =
+      C3D_RenderTargetCreate(240, 400 * g_columns_per_position, GPU_RB_RGBA8, C3D_DEPTHTYPE(-1));
   if (!s_screen_target)
   {
     LogInit("screen target");
@@ -955,12 +979,14 @@ void ClearEfb(const MathUtil::Rectangle<int>& rc, bool color, bool alpha, bool z
   // citro3d can't unbind units 1 and 2 (it reads the texture's type): use a white texture.
   for (int unit = 0; unit < NUM_UNITS; ++unit)
     SetTexture(unit, s_white);
+  const float right = float(std::min(rc.right, int(EFB_WIDTH)));
+  const float bottom = float(std::min(rc.bottom, int(EFB_HEIGHT)));
   const u32 abgr =
       (color_argb & 0xFF00FF00u) | ((color_argb >> 16) & 0xFF) | ((color_argb & 0xFF) << 16);
   SetCombiners(MakeSimpleCombiners(GPU_CONSTANT, abgr));
   const float depth = std::clamp(float(z24) / 16777216.0f, 0.0f, 1.0f);
-  DrawQuad(ToClipX(float(rc.left)), ToClipY(float(rc.top)), ToClipX(float(rc.right)),
-           ToClipY(float(rc.bottom)), DepthToClip(depth), 0, 0, 0, 0);
+  DrawQuad(ToClipX(float(rc.left)), ToClipY(float(rc.top)), ToClipX(right), ToClipY(bottom),
+           DepthToClip(depth), 0, 0, 0, 0);
 }
 
 void ReadbackEfb(const MathUtil::Rectangle<int>& rc, bool depth)
@@ -978,16 +1004,18 @@ void ReadbackEfb(const MathUtil::Rectangle<int>& rc, bool depth)
       static_cast<const u32*>(depth ? s_efb_target->frameBuf.depthBuf : s_efb_texture.data);
   // The CPU may still have old pixels in its cache.
   const u32 first_tile_row = u32(y0) >> 4, end_tile_row = (u32(y1 - 1) >> 4) + 1;
-  GSPGPU_InvalidateDataCache(base + first_tile_row * 8 * TARGET_SIZE,
-                             (end_tile_row - first_tile_row) * 8 * TARGET_SIZE * sizeof(u32));
-  // Each pixel in VRAM stands for up to 2x2 EFB pixels.
+  const u32 width = GetTargetWidth();
+  GSPGPU_InvalidateDataCache(base + first_tile_row * 8 * width,
+                             (end_tile_row - first_tile_row) * 8 * width * sizeof(u32));
+  // Each pixel in VRAM stands for up to 2x2 EFB pixels, or for 1x2.
+  const int last_column_bit = 2 - g_columns_per_position;
   for (int y = y0; y < y1; y = (y | 1) + 1)
   {
     const int end_y = std::min((y | 1) + 1, y1);
-    for (int x = x0; x < x1; x = (x | 1) + 1)
+    for (int x = x0; x < x1; x = (x | last_column_bit) + 1)
     {
-      const int end_x = std::min((x | 1) + 1, x1);
-      const u32 pixel = base[TiledIndex(u32(x) >> 1, u32(y) >> 1, TARGET_SIZE)];
+      const int end_x = std::min((x | last_column_bit) + 1, x1);
+      const u32 pixel = base[TiledIndex(u32(x) >> last_column_bit, u32(y) >> 1, width)];
       // The depth buffer holds 1 - depth.
       const u32 depth_value = ~pixel & 0xFFFFFF;
       // VRAM holds A, B, G, R: the order the software EFB takes.
@@ -1017,7 +1045,7 @@ void PresentEfb(const MathUtil::Rectangle<int>& rc)
   for (int unit = 0; unit < NUM_UNITS; ++unit)
     SetTexture(unit, s_white);
 
-  // Black over the whole screen, then the 4:3 picture in the middle.
+  // Black over the whole screen, then the picture.
   SetCombiners(MakeSimpleCombiners(GPU_CONSTANT, 0xFF000000u));
   DrawQuad(0, 0, 400, 240, 0.5f, 0, 0, 0, 0);
 
@@ -1027,8 +1055,9 @@ void PresentEfb(const MathUtil::Rectangle<int>& rc)
   const float r = std::clamp(rc.right, 0, int(EFB_WIDTH)) * EFB_TO_TARGET;
   const float t = std::clamp(rc.top, 0, int(EFB_HEIGHT)) * EFB_TO_TARGET;
   const float b = std::clamp(rc.bottom, 0, int(EFB_HEIGHT)) * EFB_TO_TARGET;
-  DrawQuad(40, 0, 360, 240, 0.5f, l / TARGET_SIZE, 1.0f - t / TARGET_SIZE, r / TARGET_SIZE,
-           1.0f - b / TARGET_SIZE);
+  const SW::CTR::PictureArea area = SW::CTR::GetPictureArea();
+  DrawQuad(area.left, area.top, area.right, area.bottom, 0.5f, l / TARGET_SIZE,
+           1.0f - t / TARGET_SIZE, r / TARGET_SIZE, 1.0f - b / TARGET_SIZE);
 
   EndFrame();
   s_last_picture_size = std::exchange(s_picture_size, 0);

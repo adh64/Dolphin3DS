@@ -15,8 +15,8 @@ void Initialize();
 void Shutdown();
 
 // Main thread: gives the top screen to the game. Until its first frame, there's a page of
-// Dolphin3DS on it.
-void EnterEmulationMode(const std::function<void(UI::Canvas&)>& draw_page);
+// Dolphin3DS on it. If it's wide, the screen shows 800 pixels in a line instead of 400.
+void EnterEmulationMode(bool is_wide, const std::function<void(UI::Canvas&)>& draw_page);
 // Main thread: after this, Display can draw on the top screen again.
 void LeaveEmulationMode();
 

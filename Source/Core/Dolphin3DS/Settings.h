@@ -5,6 +5,8 @@
 
 #include <string>
 
+#include "Common/CommonTypes.h"
+
 // Where Dolphin3DS keeps its files, and its settings.
 //
 // Dolphin's own files (Data/Sys) are in the CIA's RomFS and are read from there, romfs:/Sys/. The
@@ -19,6 +21,11 @@
 // Dolphin has more folders than that, which it would only use for things that Dolphin3DS can't do
 // (yet). They have a place in here as well, but aren't created (see also
 // Storage::RemoveUnusedFolders()).
+namespace Dolphin3DS::Display
+{
+enum class Screen;
+}
+
 namespace Dolphin3DS::Settings
 {
 std::string RootDir();
@@ -78,6 +85,23 @@ void SetTwoCores(TwoCores two_cores);
 // Whether the GPU may read vertices in a way that's faster if this console's GPU can do it.
 bool ReadsVerticesFaster();
 void SetReadsVerticesFaster(bool reads_faster);
+
+// How many pixels the top screen shows in a line while a game runs.
+enum class Resolution
+{
+  Normal,  // 400
+  Wide,    // 800, with the 3DS GPU's renderer
+};
+Resolution GetResolution();
+void SetResolution(Resolution resolution);
+
+// Whether a game's picture fills the whole top screen, whatever its shape is. Counts at once.
+bool StretchesPicture();
+void SetStretchesPicture(bool stretches);
+
+// The light of a screen: 0 is off, 6 is the brightest (see Display::UpdateBrightness()).
+u32 GetBrightness(Display::Screen screen);
+void SetBrightness(Display::Screen screen, u32 level);
 
 // Whether the bottom screen says what takes the time while a game runs.
 bool ShowsDetails();

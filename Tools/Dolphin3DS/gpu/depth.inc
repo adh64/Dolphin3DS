@@ -151,8 +151,9 @@ static int TestDepth(u32 cases, u32 seed, u32 show)
     DrawWithGpu(c);
     const auto effect = SW::CTRGPU::GetDepthEffect();
     SW::CTRGPU::SyncGpu();
-    const u32 pixel = static_cast<const u32*>(
-        SW::CTRGPU::GetEfbTexture().data)[SW::CTRGPU::TiledIndex(PX / 2, PY / 2, 512)];
+    const u32 pixel =
+        static_cast<const u32*>(SW::CTRGPU::GetEfbTexture().data)[SW::CTRGPU::TiledIndex(
+            PX / 2 * SW::CTRGPU::g_columns_per_position, PY / 2, SW::CTRGPU::GetTargetWidth())];
     SW::CTRGPU::ReadbackEfb(around, true);
     const u32 my_depth = ReadRawDepth();
     const bool my_color = (pixel >> 8) != (before_color & 0xFFFFFF);

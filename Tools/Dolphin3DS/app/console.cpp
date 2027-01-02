@@ -35,10 +35,14 @@ struct ScreenState
   std::array<size_t, 2> flushed{};
   int back = 0;
   bool has_double_buffering = true;
+  // 1, or 2 if it shows 800 pixels in a line
+  int columns_per_pixel = 1;
   // Something else is on the screen until the app shows a picture again.
   bool is_covered = false;
 };
 std::mutex s_screen_lock;
+// The CPU writes there without its cache.
+bool s_is_in_video_memory = false;
 std::array<ScreenState, 2> s_screens{ScreenState{.width = 400}, ScreenState{.width = 320}};
 std::string s_picture_folder;
 
@@ -225,7 +229,8 @@ std::vector<u32> GetPixels(gfxScreen_t which)
     {
       // From the bottom up, column by column.
       const u8* const pixel =
-          screen.pixels[front].data() + (x * HEIGHT + HEIGHT - 1 - y) * GetBytesPerPixel(format);
+          screen.pixels[front].data() +
+          (x * screen.columns_per_pixel * HEIGHT + HEIGHT - 1 - y) * GetBytesPerPixel(format);
       u32& result = pixels[y * screen.width + x];
       if (format == GSP_RGBA8_OES)
       {
@@ -297,8 +302,9 @@ void (*__system_retAddr)(void) = nullptr;
 
 // ---- Screens ----
 
-void gfxInit(GSPGPU_FramebufferFormat top, GSPGPU_FramebufferFormat bottom, bool)
+void gfxInit(GSPGPU_FramebufferFormat top, GSPGPU_FramebufferFormat bottom, bool is_in_video_memory)
 {
+  s_is_in_video_memory = is_in_video_memory;
   gfxSetScreenFormat(GFX_TOP, top);
   gfxSetScreenFormat(GFX_BOTTOM, bottom);
 }
@@ -307,12 +313,25 @@ void gfxExit()
 {
 }
 
+void gfxSetWide(bool enable)
+{
+  std::lock_guard lk(s_screen_lock);
+  s_screens[GFX_TOP].columns_per_pixel = enable ? 2 : 1;
+}
+
+bool gfxIsWide()
+{
+  std::lock_guard lk(s_screen_lock);
+  return s_screens[GFX_TOP].columns_per_pixel == 2;
+}
+
 void gfxSetScreenFormat(gfxScreen_t which, GSPGPU_FramebufferFormat format)
 {
   std::lock_guard lk(s_screen_lock);
   ScreenState& screen = s_screens[which];
   screen.format = format;
-  const size_t size = screen.width * HEIGHT * GetBytesPerPixel(format);
+  // (It always has room for the wide mode.)
+  const size_t size = screen.width * (which == GFX_TOP ? 2 : 1) * HEIGHT * GetBytesPerPixel(format);
   for (std::vector<u8>& pixels : screen.pixels)
   {
     if (pixels.size() < size)
@@ -357,8 +376,9 @@ void gfxScreenSwapBuffers(gfxScreen_t which, bool)
     screen.shown_format[screen.back ^ 1] = screen.format;
     return;
   }
-  const size_t size = screen.width * HEIGHT * GetBytesPerPixel(screen.format);
-  if (std::exchange(screen.flushed[screen.back], 0) < size)
+  const size_t size =
+      screen.width * screen.columns_per_pixel * HEIGHT * GetBytesPerPixel(screen.format);
+  if (std::exchange(screen.flushed[screen.back], 0) < size && !s_is_in_video_memory)
     Fail("A picture was shown without flushing all of its pixels");
   screen.shown_format[screen.back] = screen.format;
   screen.back ^= 1;
@@ -405,7 +425,8 @@ u32 hidKeysDown()
 
 u32 hidKeysDownRepeat()
 {
-  return s_repeated_keys;
+  // libctru only tells it once.
+  return std::exchange(s_repeated_keys, 0);
 }
 
 void hidSetRepeatParameters(u32 delay, u32 interval)

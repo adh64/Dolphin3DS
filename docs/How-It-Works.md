@@ -83,8 +83,9 @@ for START.
 * **Input:** a `CTR` ControllerInterface backend for the buttons, Circle Pad, C-Stick and touch
   screen.
 * **Video:** the 3DS GPU renderer (below) draws into a half-resolution EFB in VRAM and shows it on
-  the top screen at 320×240. With the software renderer, frames go through a callback and the
-  frontend scales the XFB to 320×240.
+  the top screen: 320×240 pixels for 4:3, 400×225 for Wii games in widescreen, or all of the screen if
+  that's what the settings say. With the software renderer, frames go through a callback and the
+  frontend scales the XFB.
 * **Threads:** `pthread_create` gets 256 KB stacks. The emulated CPU runs on core 0, and the video
   thread on core 2. All sound, disc reads and Dolphin's other helpers run on core 3. Officially that
   one is reserved for the system, but Luma3DS lets every app use it. Dolphin3DS tries that at the
@@ -328,7 +329,8 @@ These are on by default (`Config/Dolphin.ini` and `Config/GFX.ini`):
     everything else is still as it was when the block was compiled. If so, it's back in use.
   * **Compiled code on the SD card:** when a game stops, all of its blocks go into a file in
     `Cache/JIT/`. The next session starts with them, as if the game had only loaded other code
-    meanwhile. The file is for one build of Dolphin3DS and one choice of settings. While the game runs,
+    meanwhile. In the `.firm`, core 3 writes it while the list of games is already back. The file is for
+    one build of Dolphin3DS and one choice of settings. While the game runs,
     it has another name (`.tmp`). It only gets the right one back if the game ends in an orderly way
     and hasn't used addresses where there's nothing. So code that's wrong isn't there for long.
   * **Accuracy:** multiply-adds round the product first (the ARM11 has no fused multiply-add; set
@@ -600,8 +602,9 @@ How it draws:
   random draws match Dolphin's software renderer, apart from single pixels at edges and five draws
   with textures that repeat very often across a triangle. This ran on a small model of the GPU, not
   on a 3DS.
-* **EFB:** drawn at half resolution (320×264) into a 512×512 texture in VRAM with a 24-bit depth
-  buffer. Depth test, blending, logic ops, alpha test and scissor map to the GPU's own.
+* **EFB:** drawn at half resolution (320×264) into a texture in VRAM with a 24-bit depth buffer, or
+  with all 640 columns if the top screen shows 800 of them. VRAM has no room for more lines, too.
+  Depth test, blending, logic ops, alpha test and scissor map to the GPU's own.
 * **Depth from textures:** a texture can replace a draw's depth or add to it. Many games clear the
   depth buffer that way, with a quad and a texture that is the same everywhere, so the renderer moves
   the whole draw to that depth. If the texture varies, which the 3DS GPU can't do, the draw leaves the
@@ -645,7 +648,7 @@ How it draws:
   in the same large texture.
 * **EFB peeks** (`AccessEFB`) read the software EFB, which the GPU doesn't draw to, so effects that
   read pixels back with the CPU can be wrong.
-* **XFB copies:** the EFB goes straight to the top screen, scaled to 320×240.
+* **XFB copies:** the EFB goes straight to the top screen, scaled to the size of the picture there.
 * **Memory:** the linear heap (GPU-visible memory) is 15.75 MB: two command lists of 512 KB, 2 MB for
   vertices and indices, and the texture cache. If a picture has more vertices, the renderer waits for the
   GPU once and then makes more room for them. That size puts the emulated RAM at an address that the JIT can

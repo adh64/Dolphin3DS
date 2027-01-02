@@ -20,6 +20,11 @@ enum class Screen
 void Initialize();
 void Shutdown();
 
+// Sets the light of both screens as in the settings. One that's off in the settings is only off
+// while a game runs: everywhere else, and in the HOME menu, it gets the lowest step.
+void UpdateBrightness();
+void SetGameIsRunning(bool is_running);
+
 // The next picture of a screen, which is shown when this object goes away. So usually:
 //   UI::DrawNoGames(Display::Picture(Display::Screen::Bottom).GetCanvas(), folder);
 // Threads take turns with drawing.

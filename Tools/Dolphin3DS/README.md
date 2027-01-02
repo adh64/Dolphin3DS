@@ -59,6 +59,7 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `gpu-numbers` | Infinite and huge numbers from the game never reach the 3DS GPU, which could get stuck |
 | `gpu-textures` | Converted textures, also when the game or copies of the screen change parts of them, or when a game puts its moving tiles together into one large texture |
 | `gpu-depth` | Depth from textures |
+| `gpu-wide` | The same tests with 800 columns on the top screen |
 | `copies` | The colours of all formats for copies of the screen |
 | `commands`, `commands-ahead` | The fast reader for the game's graphics commands does the same as Dolphin's, in the same order |
 | `commands-lists` | The same with display lists that stay for many frames, as the reader remembers where their draws are. The game changes them, calls parts of them, and loads others in their place. Also whether the notes about changed memory say the right thing for any range of pages, and what happens when a change isn't noted |
@@ -74,7 +75,8 @@ make guest-programs   # the PowerPC programs that the JIT has to run
 | `folders` | The layer that remembers what's in Dolphin's folders on the SD card (`CardFolders.cpp`): random requests, also from several threads and with failures, have to get the same answers as without it |
 | `nand` | The emulated Wii's files: made-up Wiis with random requests, each started several times. All has to be as it was before, also the owners and the order of the files, which another thread writes to the SD card later |
 | `start` | The 3DS build from its first instruction to the list of games, through what it does before the first Wii game starts, and out again, with stand-ins for the parts of the 3DS's system that it uses: threads on four cores, memory, time and files. The SD card is empty, used, slow, damaged, write-protected, full, or stops answering. The app has to get to the list in time, and with few requests to the SD card. Until then, something has to move on the screen, and if it takes long, the app has to say what it's waiting for |
-| `firm` | The [`.firm` version](../../Source/Firm/README.md) from its first instruction on: the whole system with four ARM11 cores, the ARM9, page tables, interrupts, timers and an SD card, and Dolphin in it. It has to get to the list of games and out again, run a small game with pictures and sound, also when the cores run at changing speeds, and show a crash |
+| `card` | How the `.firm`'s ARM9 program reads and writes the SD card: random requests through its own layer have to leave the same on the card as FatFs alone, and the first file must not take long on a large card |
+| `firm` | The [`.firm` version](../../Source/Firm/README.md) from its first instruction on: the whole system with four ARM11 cores, the ARM9, page tables, interrupts, timers and an SD card, and Dolphin in it. It has to get to the list of games and out again, run a small game with pictures and sound, also when the cores run at changing speeds, start one from a disc that loads its parts itself, with other settings for the screens, and show a crash |
 
 The JIT's tests run in eight ways: as `usual`, with `interrupts` at odd times, with `hot-blocks` that are
 compiled again along the usual path, as `compatible`, like the app's `careful`, with `sessions`: the
@@ -97,6 +99,8 @@ with finding the reason (all of them are environment variables, unless they are 
 | `jit formats ELF` | `SHOW=1` prints how fast the loops are with each kind of numbers |
 | `jit loops SEED COUNT ELF` | `CASE=n` runs only the case with this seed. `SHOW=1` prints the checksum of the loop |
 | `jit order SEED COUNT` | With `SHOW=1`, it prints the code that went wrong, before and after |
+| `boot FIRM BUILD_FOLDER OUT SECONDS BUTTONS GAME` | `PROFILE=Dolphin3DS.elf,0,3.5,8` counts in which functions core 0 is from 3.5 to 8 seconds after the start |
+| `gpu` with any test | `WIDE=1` shows 800 columns on the top screen |
 | `gpu state`, `gpu compare` | `ONLY=n` runs only one case, `INFO=n` prints more about it |
 | `vertices` | The third argument is how many failures it shows |
 | `ahead` | `RUN=n` for one of the games, `KIND=n` for one kind of game, `SHOW=1` for the numbers of each, `LOG=1` for Dolphin's log, `AHEAD=0` for games that always wait for the video core, `MIDFRAME=0` for games that always do so in the middle of their frames |
@@ -112,6 +116,9 @@ test finds out where that value came from, puts a better one there, and starts a
 only that function, `CASES=n` is how many calls there are for each seed, and `UNTESTED=1` lists the functions
 that never got to their end. With `TIERS=1`, `FIRSTRUNS=1`, `ABI=1` and `IRQ=n`, the JIT does what it does on
 a 3DS.
+
+All of these programs find the memory mapped as Wii games do it, without the end of MEM2, which belongs to
+IOS. With `WHOLEMAP=1`, it's as at the start of a game, when all of it is there.
 
 With `FIRSTRUNS=1`, blocks are compiled as the `.firm` does it: on another core, while the program goes on in
 the interpreter. To get the same result each time, the test makes up when the other core does its part.

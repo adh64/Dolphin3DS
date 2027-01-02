@@ -19,6 +19,9 @@ struct Input
   bool page_up = false;
   bool page_down = false;
   bool choose = false;
+  // For what a row can be changed to. A list does nothing with these.
+  bool left = false;
+  bool right = false;
 
   struct Point
   {

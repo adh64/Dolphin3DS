@@ -267,8 +267,8 @@ static bool EndScene(bool pictures, RunResult* result)
   {
     const u32* const color = static_cast<const u32*>(SW::CTRGPU::GetEfbTexture().data);
     const u32* const depth = static_cast<const u32*>(SW::CTRGPU::GetDepthTexture().data);
-    result->color.assign(color, color + 512 * 512);
-    result->depth.assign(depth, depth + 512 * 512);
+    result->color.assign(color, color + GetNumPixels());
+    result->depth.assign(depth, depth + GetNumPixels());
     result->screen = pica::g_screen;
   }
   return pica::g_errors == 0;

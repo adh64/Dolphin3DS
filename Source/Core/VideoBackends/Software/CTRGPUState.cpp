@@ -967,13 +967,14 @@ const PixelProgram& GetPixelProgram()
 }
 
 // The columns (or rows) of the target whose centres are inside the viewport. Each of them stands
-// for two of the EFB's.
-static std::pair<int, int> GetVisiblePart(float start, float end)
+// for one or two of the EFB's.
+static std::pair<int, int> GetVisiblePart(float start, float end, int step)
 {
   constexpr float SIZE = TARGET_SIZE * 2;
-  const auto round = [](float position) {
+  const auto round = [step](float position) {
     // (Zero for what isn't a number.)
-    return static_cast<int>(std::ceil((std::fmin(std::fmax(position, 0.0f), SIZE) - 1) / 2));
+    return static_cast<int>(
+        std::ceil(std::fmin(std::fmax(position, 0.0f), SIZE) / float(step) - 0.5f));
   };
   return {round(start), round(end)};
 }
@@ -989,14 +990,15 @@ DrawArea GetDrawArea()
   if (scissors.rectangles.empty())
     return area;
   const BPFunctions::ScissorRect best = scissors.Best();
-  const auto [left, right] =
-      GetVisiblePart(scissors.viewport_left - best.x_off, scissors.viewport_right - best.x_off);
+  const int step = 2 / g_columns_per_position;
+  const auto [left, right] = GetVisiblePart(scissors.viewport_left - best.x_off,
+                                            scissors.viewport_right - best.x_off, step);
   const auto [top, bottom] =
-      GetVisiblePart(scissors.viewport_top - best.y_off, scissors.viewport_bottom - best.y_off);
-  const int x0 = std::clamp(best.rect.left / 2, left, TARGET_SIZE);
-  const int x1 = std::clamp((best.rect.right + 1) / 2, 0, right);
-  const int y0 = std::clamp(best.rect.top / 2, top, TARGET_SIZE);
-  const int y1 = std::clamp((best.rect.bottom + 1) / 2, 0, bottom);
+      GetVisiblePart(scissors.viewport_top - best.y_off, scissors.viewport_bottom - best.y_off, 2);
+  const int x0 = std::max(best.rect.left / step, left);
+  const int x1 = std::clamp((best.rect.right + step - 1) / step, 0, right);
+  const int y0 = std::max(best.rect.top / 2, top);
+  const int y1 = std::clamp((best.rect.bottom + 1) / 2, 0, std::min(bottom, TARGET_ROWS));
   if (x1 <= x0 || y1 <= y0)
     return area;
   area.visible = true;

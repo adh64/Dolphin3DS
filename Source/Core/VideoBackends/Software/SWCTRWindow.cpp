@@ -12,12 +12,16 @@
 #include "Common/Logging/Log.h"
 #include "Common/WindowSystemInfo.h"
 
+#include "Core/Config/SYSCONFSettings.h"
+#include "Core/System.h"
+
 #include "VideoBackends/Software/SWCTRPresent.h"
 #include "VideoBackends/Software/SWTexture.h"
 
 namespace SW::CTR
 {
 static std::atomic<PresentCallback> s_present_callback{nullptr};
+static std::atomic<bool> s_is_stretched{false};
 
 void SetPresentCallback(PresentCallback callback)
 {
@@ -27,6 +31,20 @@ void SetPresentCallback(PresentCallback callback)
 PresentCallback GetPresentCallback()
 {
   return s_present_callback.load();
+}
+
+PictureArea GetPictureArea()
+{
+  if (s_is_stretched.load(std::memory_order_relaxed))
+    return {0, 0, 400, 240};
+  const bool is_wide =
+      Core::System::GetInstance().IsWii() && Config::Get(Config::SYSCONF_WIDESCREEN);
+  return is_wide ? PictureArea{0, 7.5f, 400, 232.5f} : PictureArea{40, 0, 360, 240};
+}
+
+void SetStretched(bool is_stretched)
+{
+  s_is_stretched.store(is_stretched, std::memory_order_relaxed);
 }
 }  // namespace SW::CTR
 

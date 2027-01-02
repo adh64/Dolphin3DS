@@ -346,6 +346,9 @@ CPUCoreBase* JitInterface::GetCore() const
 
 std::string JitArm11::s_code_file;
 u32 JitArm11::s_build = 0;
+void JitArm11::WaitForCodeFile()
+{
+}
 
 namespace DrawCode
 {
@@ -369,6 +372,16 @@ bool DVD::ReadAhead::FreeMemory()
 }
 
 // ---- Video ----
+
+SW::CTR::PictureArea SW::CTR::GetPictureArea()
+{
+  return {40, 0, 360, 240};
+}
+
+void SW::CTR::SetStretched(bool is_stretched)
+{
+  Emulator::s_is_stretched = is_stretched;
+}
 
 void SW::CTR::SetPresentCallback(PresentCallback)
 {
@@ -505,6 +518,12 @@ int GetSoundCore()
 bool Firm::IsBareMetal()
 {
   return Console::IsBareMetal();
+}
+
+void Firm::SetBrightness(u32 screen, u32 level)
+{
+  if (IsBareMetal())
+    Emulator::s_brightness[screen] = level;
 }
 
 std::string Firm::DescribeDisplays()

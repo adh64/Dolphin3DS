@@ -5,8 +5,11 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <string>
+
+#include "Common/CommonTypes.h"
 
 namespace Emulator
 {
@@ -24,4 +27,9 @@ std::string GetGame();
 bool IsRunning();
 bool IsPaused();
 int GetNumStarts();
+
+// What the app has asked for: the light of the top and the bottom screen, and whether the game's
+// picture fills the whole top screen.
+inline std::array<u32, 2> s_brightness{};
+inline bool s_is_stretched = false;
 }  // namespace Emulator

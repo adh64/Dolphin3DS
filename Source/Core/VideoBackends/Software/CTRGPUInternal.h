@@ -26,6 +26,7 @@
 #include "VideoBackends/Software/CTRGPUTev.h"
 #include "VideoBackends/Software/CTRVertex.h"
 #include "VideoCommon/TextureDecoder.h"
+#include "VideoCommon/VideoCommon.h"
 
 struct FramebufferCopyResolvedData;
 
@@ -40,9 +41,19 @@ namespace SW::CTRGPU
 // ---- Command lists and targets (CTRGPU.cpp) ----
 
 // The EFB (640x528) is drawn at half resolution into a 512x512 texture in VRAM. EFB row 0 is
-// memory row 0, which is what the 3DS GPU calls the top (y = +1) of its render target.
+// memory row 0, which is what the 3DS GPU calls the top (y = +1) of its render target. The rows
+// behind the EFB have no memory.
 constexpr int TARGET_SIZE = 512;
 constexpr float EFB_TO_TARGET = 0.5f;
+constexpr int TARGET_ROWS = EFB_HEIGHT / 2;
+// If the top screen shows 800 pixels in a line, the texture has twice as many columns, one for each
+// of the EFB's. All positions are still counted as if it were 512x512, except in the scissor
+// rectangle and in memory.
+inline int g_columns_per_position = 1;
+inline int GetTargetWidth()
+{
+  return TARGET_SIZE * g_columns_per_position;
+}
 
 enum class Target
 {

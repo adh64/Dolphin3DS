@@ -1016,7 +1016,9 @@ static bool DoCommand()
     if (s_unwritten_pixels)
       Error("a display transfer, but the last pixels haven't been written yet");
     const u32* const picture = reinterpret_cast<const u32*>(w[1]);
-    for (u32 y = 0; y < 400; ++y)
+    const u32 columns = gfxIsWide() ? 800 : 400;
+    g_screen.resize(240 * columns);
+    for (u32 y = 0; y < columns; ++y)
     {
       for (u32 x = 0; x < 240; ++x)
         g_screen[y * 240 + x] = picture[TileOffset(x, y, 240)];

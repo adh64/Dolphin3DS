@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "Graphics.h"
+#include "Lights.h"
 
 #include "arm11/drivers/gx.h"
 #include "arm11/font_6x10.h"
@@ -32,6 +33,7 @@ bool InitScreen()
   s_has_screen = (display.cnt & PDC_CNT_EN) != 0;
   if (!s_has_screen)
     return false;
+  TurnOnLightForCrash();
   ClearScreen();
   WaitForBorder(1);
   display.fb_a0 = PIXELS;

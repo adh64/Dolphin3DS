@@ -3,13 +3,16 @@
 
 #include "Dolphin3DS/Display.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
 
 #include "Common/CTR/CTRInclude.h"
 #include "Common/CTR/Firm.h"
 #include "Common/CommonTypes.h"
+#include "Dolphin3DS/Settings.h"
 #include "Dolphin3DS/UI/Screens.h"
 
 namespace Dolphin3DS::Display
@@ -29,6 +32,7 @@ struct DrawingBuffer
 std::array<std::array<DrawingBuffer, 2>, 2> s_drawing_buffers;
 
 aptHookCookie s_apt_hook;
+std::atomic<bool> s_is_game_running{false};
 
 gfxScreen_t GetGfxScreen(Screen screen)
 {
@@ -104,6 +108,22 @@ void Shutdown()
 {
   aptUnhook(&s_apt_hook);
   gfxExit();
+}
+
+void UpdateBrightness()
+{
+  const u32 lowest = s_is_game_running.load(std::memory_order_relaxed) ? 0 : 1;
+  for (const Screen screen : {Screen::Top, Screen::Bottom})
+  {
+    Common::CTR::Firm::SetBrightness(static_cast<u32>(screen),
+                                     std::max(Settings::GetBrightness(screen), lowest));
+  }
+}
+
+void SetGameIsRunning(bool is_running)
+{
+  s_is_game_running.store(is_running, std::memory_order_relaxed);
+  UpdateBrightness();
 }
 
 Picture::Picture(Screen screen)

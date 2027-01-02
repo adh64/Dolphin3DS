@@ -435,8 +435,9 @@ static void DrawFlatQuad(const Case& c, const u8* before, int* result)
   DrawWithGpu(c);
   SW::CTRGPU::SyncGpu();
   // As in ReadbackEfb().
-  const u32 pixel = static_cast<const u32*>(
-      SW::CTRGPU::GetEfbTexture().data)[SW::CTRGPU::TiledIndex(PX / 2, PY / 2, 512)];
+  const u32 pixel =
+      static_cast<const u32*>(SW::CTRGPU::GetEfbTexture().data)[SW::CTRGPU::TiledIndex(
+          PX / 2 * SW::CTRGPU::g_columns_per_position, PY / 2, SW::CTRGPU::GetTargetWidth())];
   for (int k = 0; k < 4; ++k)
     result[k] = pixel >> (8 * k) & 255;
 }

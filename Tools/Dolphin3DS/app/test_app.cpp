@@ -28,6 +28,7 @@
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/PowerPC/DrawCode/Skipper.h"
+#include "Dolphin3DS/Display.h"
 #include "Dolphin3DS/Messages.h"
 #include "Dolphin3DS/Settings.h"
 #include "app/console.h"
@@ -41,6 +42,7 @@ namespace
 {
 namespace fs = std::filesystem;
 namespace Settings = Dolphin3DS::Settings;
+using Dolphin3DS::Display::Screen;
 using namespace Console;
 
 const std::string ROOT = "sdmc:/3ds/Dolphin/";
@@ -155,6 +157,11 @@ enum GameMenuRow
 {
   CONTINUE,
   BOOST,
+  STRETCH,
+  // Only on bare metal:
+  TOP_BRIGHTNESS,
+  BOTTOM_BRIGHTNESS,
+  // (Two rows higher without those.)
   DETAILS,
   CLOSE,
 };
@@ -164,7 +171,8 @@ void ChooseInGame(GameMenuRow row)
 {
   PressHome();
   Wait(5);
-  for (int i = 0; i < row; ++i)
+  const int index = row >= DETAILS && !Console::IsBareMetal() ? row - 2 : row;
+  for (int i = 0; i < index; ++i)
     Press(KEY_DOWN);
   Press(KEY_A);
 }
@@ -384,10 +392,29 @@ void TestLog()
 
 void TestSettings()
 {
+  Console::SetBareMetal(true);
   Run("The settings", [] {
     Wait(2);
+    const std::array<u32, 2>& brightness = Emulator::s_brightness;
+    Check(brightness[0] == 6 && brightness[1] == 6, "The screens have to be as bright as possible");
     Press(KEY_X);
     SavePicture("settings");
+    Press(KEY_RIGHT);
+    Check(Settings::GetResolution() == Settings::Resolution::Wide, "Resolution by button");
+    Press(KEY_DOWN);
+    Press(KEY_A);
+    Check(Settings::StretchesPicture() && Emulator::s_is_stretched, "Stretching by button");
+    Press(KEY_DOWN);
+    Press(KEY_RIGHT);
+    Check(Settings::GetBrightness(Screen::Top) == 0 && brightness[0] == 1,
+          "A screen that's off in games has to be a bit bright in the settings");
+    SavePicture("settings-brightness");
+    Press(KEY_DOWN);
+    Press(KEY_LEFT);
+    Press(KEY_LEFT);
+    Check(Settings::GetBrightness(Screen::Bottom) == 4 && brightness[1] == 4,
+          "Brightness of the bottom screen by button");
+    Press(KEY_DOWN);
     // Once around, and one further.
     for (int i = 0; i < 5; ++i)
       Press(KEY_RIGHT);
@@ -418,8 +445,14 @@ void TestSettings()
     Check(Settings::GetGameCode() == Settings::GameCode::CompatibleJit &&
               Settings::GetGraphics() == Settings::Graphics::Software &&
               Settings::GetTwoCores() == Settings::TwoCores::InStep &&
-              !Settings::ReadsVerticesFaster() && Settings::ShowsDetails(),
+              !Settings::ReadsVerticesFaster() && Settings::ShowsDetails() &&
+              Settings::GetResolution() == Settings::Resolution::Wide &&
+              Settings::StretchesPicture() && Emulator::s_is_stretched &&
+              Settings::GetBrightness(Screen::Top) == 0 &&
+              Settings::GetBrightness(Screen::Bottom) == 4,
           "The settings have to be the same again");
+    Check(Emulator::s_brightness == std::array<u32, 2>{1, 4},
+          "The brightness has to be set at the start");
     Press(KEY_X);
     Press(KEY_UP);
     SavePicture("about");
@@ -435,11 +468,56 @@ void TestSettings()
     Check(Settings::GetGameCode() == Settings::GameCode::Jit &&
               Settings::GetGraphics() == Settings::Graphics::Gpu &&
               Settings::GetTwoCores() == Settings::TwoCores::Always &&
-              Settings::ReadsVerticesFaster() && !Settings::ShowsDetails(),
+              Settings::ReadsVerticesFaster() && !Settings::ShowsDetails() &&
+              Settings::GetResolution() == Settings::Resolution::Normal &&
+              !Settings::StretchesPicture() && Emulator::s_brightness == std::array<u32, 2>{6, 6},
           "The settings have to be the defaults again");
     Press(KEY_B);
     Close();
   });
+  Run("Screen settings in a game", [] {
+    Wait(2);
+    Press(KEY_X);
+    Press(KEY_A);
+    Press(KEY_DOWN);
+    Press(KEY_DOWN);
+    Press(KEY_RIGHT);
+    Press(KEY_B);
+    const std::array<u32, 2>& brightness = Emulator::s_brightness;
+    StartGame(0, SONIC_ADVENTURE);
+    Wait(60);
+    Check(gfxIsWide(), "The top screen has to show 800 pixels in a line");
+    Check(brightness[0] == 0 && brightness[1] == 6, "The top screen has to be off in the game");
+    SavePicture("playing-wide");
+    ChooseInGame(TOP_BRIGHTNESS);
+    Check(brightness[0] == 1, "The menu has to light up the screen");
+    Press(KEY_RIGHT);
+    Press(KEY_LEFT);
+    Press(KEY_LEFT);
+    Press(KEY_LEFT);
+    Check(Settings::GetBrightness(Screen::Top) == 6, "Left and right have to go through the steps");
+    Press(KEY_LEFT);
+    SavePicture("home-menu-brightness");
+    Press(KEY_B);
+    Wait(5);
+    Check(brightness[0] == 5, "The brightness has to stay when the game goes on");
+    ChooseInGame(STRETCH);
+    Press(KEY_B);
+    Check(Emulator::s_is_stretched, "The menu has to stretch the picture");
+    StopGame();
+    Check(!gfxIsWide(), "The list of games needs the top screen as usual");
+    const std::string file = Read(ROOT + "Config/Dolphin.ini");
+    Check(file.contains("TopBrightness = 5") && file.contains("StretchTopScreen = True"),
+          "What the menu has changed has to be saved after the game");
+    Press(KEY_X);
+    for (int i = 0; i < 2; ++i)
+      Press(KEY_UP);
+    Press(KEY_A);
+    Press(KEY_A);
+    Press(KEY_B);
+    Press(KEY_START);
+  });
+  Console::SetBareMetal(false);
 }
 
 void TestPlaying(bool is_bare_metal)
@@ -515,7 +593,7 @@ void TestPlaying(bool is_bare_metal)
   Run("Playing with details", [] {
     Wait(2);
     Press(KEY_X);
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 6; ++i)
       Press(KEY_DOWN);
     Press(KEY_A);
     Press(KEY_X);
@@ -524,7 +602,7 @@ void TestPlaying(bool is_bare_metal)
     SavePicture("playing-details");
     StopGame();
     Press(KEY_X);
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 6; ++i)
       Press(KEY_DOWN);
     Press(KEY_A);
     Press(KEY_B);

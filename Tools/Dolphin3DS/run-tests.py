@@ -64,7 +64,7 @@ FRAMES_SETTINGS = [
 WAITS_SETTINGS = [{"ABI": "1"}, {"TIERS": "1"}, {"TIERS": "1", "FIRSTRUNS": "1"}]
 
 # The loops that the JIT has its own code for.
-LOOPS_SETTINGS = [{}, {"ABI": "1"}]
+LOOPS_SETTINGS = [{}, {"ABI": "1", "WHOLEMAP": "1"}]
 
 
 # What may be wrong with the SD card when the app starts.
@@ -110,6 +110,20 @@ def has_room_for_code(card):
     size = log and re.search(rb"(\d+) KiB of code space", log.read_bytes())
     # The program itself has room for 8 MiB.
     return size is not None and int(size[1]) >= 16 * 1024
+
+
+def has_used_settings(card):
+    # 800 columns, and the disc's own program has loaded the game.
+    log = next(card.rglob("DOLPHIN.LOG"), None)
+    settings = next(card.rglob("Dolphin.ini"), None)
+    return (
+        log is not None
+        and settings is not None
+        and b"Screens: top: format 00080300" in log.read_bytes()
+        and b"Booting from disc" in log.read_bytes()
+        and {"Resolution = 1", "StretchTopScreen = True", "TopBrightness = 5"}
+        <= set(settings.read_text().splitlines())
+    )
 
 
 def has_used_home(card):
@@ -238,6 +252,18 @@ def tests(programs, guests, elf, scale, seed):
     ]
     yield "gpu-interruptions", [program("gpu", "interruptions", count(50), s) for s in seeds]
     yield "gpu-state", [program("gpu", "state", count(20), s) for s in seeds]
+    # With 800 columns on the screen.
+    wide = {"WIDE": "1"}
+    yield "gpu-wide", [
+        program("gpu", "self", settings=wide),
+        program("gpu", "state", count(20), seeds[0], settings=wide),
+        program("gpu", "room", count(25), seeds[0], settings=wide),
+        program("gpu", "scenes", count(20), seeds[0], settings=wide),
+        program("gpu", "kept", count(25), seeds[0], settings=wide),
+        program("gpu", "compare", count(50), seeds[0], settings=wide),
+        program("gpu", "numbers", count(500), seeds[0], settings=wide),
+        program("gpu", "depth", count(5000), seeds[0], settings=wide),
+    ]
     yield "gpu-room", [program("gpu", "room", count(25), s) for s in seeds]
     yield "gpu-scenes", [program("gpu", "scenes", count(20), s) for s in seeds]
     yield "gpu-kept", [program("gpu", "kept", count(25), s) for s in seeds]
@@ -292,6 +318,10 @@ def tests(programs, guests, elf, scale, seed):
         program("folders", "random", seeds[0], count(1000)),
         program("folders", "threads", seeds[0], count(20)),
     ]
+    yield "card", [
+        *[program("card", "random", str(seed + 1000 * i), count(150)) for i in range(2)],
+        program("card", "time"),
+    ]
     yield "nand", [
         *[program("nand", str(seed + 10000 * i), count(300)) for i in range(3)],
         program("nand", "time"),
@@ -306,6 +336,7 @@ def tests(programs, guests, elf, scale, seed):
     firm = elf.parents[1] / "Dolphin3DS.firm"
     firm_build = elf.parents[1] / "Source/Core/Dolphin3DS/firm"
     screen = guests / "screen/screen.elf"
+    disc = guests / "screen/disc.iso"
     out = programs.parent / "firm"
     yield "firm", [
         # The list of games, and out again.
@@ -328,11 +359,16 @@ def tests(programs, guests, elf, scale, seed):
             and has_used_home(out / "home") and has_used_fourth_core(out / "home"),
         ),
         program(
+            "boot", firm, firm_build, out / "settings", "9",
+            "2.5:X,3:RIGHT,3.4:DOWN,3.8:RIGHT,4.2:DOWN,4.6:LEFT,5:B,5.6:A",
+            disc, check=lambda output: has_drawn(output) and has_used_settings(out / "settings"),
+        ),
+        program(
             "boot", firm, firm_build, out / "crash", "4.5", "2.5:A", screen,
             settings={"CRASH": "3.5"},
             check=has_crashed,
         ),
-    ] if firm.exists() and screen.exists() else []
+    ] if firm.exists() and disc.exists() else []
 
 
 def execute(command, settings):

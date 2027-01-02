@@ -37,6 +37,11 @@ u8* MapTwice(const u8* memory, size_t size, u32 address);
 // Takes such a second address back. Null is fine.
 void UnmapSecond(u8* address, size_t size);
 
+// How bright a screen's light is, 0 for the top one, 1 for the bottom one. 0 is off, 1 to 5 are the
+// steps of the HOME Menu, and 6 is the brightest. Does nothing on the 3DS's own system.
+constexpr u32 BRIGHTEST = 6;
+void SetBrightness(u32 screen, u32 level);
+
 // The sound hardware plays two buffers again and again, one for each side, with 16-bit samples.
 // They have to be in linear memory. The size is in bytes, for one of them.
 bool StartSound(const s16* left, const s16* right, u32 size, u32 sample_rate);

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,9 +30,12 @@ std::optional<size_t> Ask(const UI::Message& message, std::span<const UI::Button
 // A message that there's nothing to choose about.
 void ShowMessage(std::string_view title, std::string_view text);
 
-// What all menus have in common. After hidScanInput().
+// What all menus have in common. After hidScanInput(), and only once each time: libctru forgets the
+// repeated buttons when it has told about them.
 UI::Input GetListInput();
 // Where a finger has just touched the bottom screen.
 std::optional<UI::Input::Point> GetTap();
 std::string_view OnOff(bool is_on);
+// The steps of a screen's brightness, from 0 on.
+constexpr std::array<std::string_view, 7> BRIGHTNESS_NAMES{"off", "1", "2", "3", "4", "5", "max"};
 }  // namespace Dolphin3DS::Menu

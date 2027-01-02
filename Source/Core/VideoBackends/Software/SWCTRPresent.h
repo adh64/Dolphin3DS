@@ -19,4 +19,18 @@ using PresentCallback = void (*)(const u8* rgba, u32 width, u32 height, u32 stri
 
 void SetPresentCallback(PresentCallback callback);
 PresentCallback GetPresentCallback();
+
+// Where a game's picture goes, in pixels of the top screen, which are 400x240 here (see
+// gfxIsWide()). It has the shape that it would have on a TV: 4:3, or 16:9 for Wii games if the Wii
+// is set to that. Everything around it is black.
+struct PictureArea
+{
+  float left;
+  float top;
+  float right;
+  float bottom;
+};
+PictureArea GetPictureArea();
+// Fills the whole screen instead.
+void SetStretched(bool is_stretched);
 }  // namespace SW::CTR

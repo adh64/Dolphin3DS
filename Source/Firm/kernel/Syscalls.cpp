@@ -12,6 +12,7 @@
 #include "Crash.h"
 #include "Files.h"
 #include "Graphics.h"
+#include "Lights.h"
 #include "Memory.h"
 #include "Scheduler.h"
 #include "Services.h"
@@ -486,6 +487,8 @@ static u32 RunSyscall(u32 number, Frame* frame)
     return RESULT_OK;
   case SYSCALL_GET_SOUND_POSITION:
     return GetSoundPosition();
+  case SYSCALL_SET_BRIGHTNESS:
+    return SetBrightness(r[0], r[1]) ? RESULT_OK : RESULT_INVALID_ARGUMENT;
   case SYSCALL_ALLOCATE_CODE:
     if (((r[0] | r[1]) & (PAGE_SIZE - 1)) != 0 || r[1] == 0 || r[0] < APP_START ||
         r[0] >= APP_HEAP_START || r[1] > APP_HEAP_START - r[0])

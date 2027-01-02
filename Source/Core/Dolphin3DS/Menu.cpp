@@ -10,6 +10,7 @@
 #include <fmt/format.h>
 
 #include "Common/CTR/CTRInclude.h"
+#include "Common/CTR/Firm.h"
 #include "Dolphin3DS/BusyScreen.h"
 #include "Dolphin3DS/CodeInfo.h"
 #include "Dolphin3DS/Display.h"
@@ -50,50 +51,101 @@ struct Option
 constexpr std::string_view RESET = "Reset the settings";
 constexpr std::string_view ABOUT = "About Dolphin3DS";
 
-const std::vector<Option> OPTIONS{
-    {"Translate PowerPC code",
-     "Turns the code of a game into code for the CPU of the 3DS. This is many times faster than "
-     "working through it step by step. \"careful\" is a little slower. Use it if a game freezes or "
-     "crashes. \"cached\" and \"off\" do without the translation, to find out if a problem comes "
-     "from it. It counts from the next game on.",
-     {"on", "careful", "cached", "off"},
-     [] { return static_cast<size_t>(Settings::GetGameCode()); },
-     [](size_t value) { Settings::SetGameCode(static_cast<Settings::GameCode>(value)); }},
-    {"Draw with the graphics chip",
-     "The graphics chip of the 3DS draws the picture of a game. With \"careful\" the CPU works out "
-     "where the corners of all models are, which takes longer. Use it if models look wrong. With "
-     "\"off\" the CPU draws everything, which is very slow. It counts from the next game on.",
-     {"on", "careful", "off"},
-     [] { return static_cast<size_t>(Settings::GetGraphics()); },
-     [](size_t value) { Settings::SetGraphics(static_cast<Settings::Graphics>(value)); }},
-    {"Draw on the second core",
-     "One core of the processor runs the game while another one draws for it. With \"in step\" the "
-     "game waits for the drawing at the end of each picture. Use it if the picture flickers or a "
-     "game hangs. \"known games\" only does it for games that Dolphin knows to work that way. It "
-     "counts from the next game on.",
-     {"on", "in step", "known games"},
-     [] { return static_cast<size_t>(Settings::GetTwoCores()); },
-     [](size_t value) { Settings::SetTwoCores(static_cast<Settings::TwoCores>(value)); }},
-    {"Read vertices faster",
-     "The graphics chip has a hidden setting for how it reads the corners of models. Dolphin3DS "
-     "tries it before the first game and only uses it if that takes less time and the pictures "
-     "stay "
-     "the same. Switch it off if models flicker or have holes. It counts from the next game on.",
-     {"off", "on"},
-     [] { return static_cast<size_t>(Settings::ReadsVerticesFaster()); },
-     [](size_t value) { Settings::SetReadsVerticesFaster(value != 0); }},
-    {"Speed and memory lines",
-     "Shows what takes the time while a game runs, how the memory is used, and the newest lines of "
-     "the log on the bottom screen. The HOME menu can switch it on and off as well.",
-     {"off", "on"},
-     [] { return static_cast<size_t>(Settings::ShowsDetails()); },
-     [](size_t value) { Settings::SetShowsDetails(value != 0); }},
-    {RESET,
-     "All settings and the controls go back to how they were at first. Your games and saves "
-     "stay.",
-     {}},
-    {ABOUT, {}, {}},
-};
+std::vector<Option> MakeOptions()
+{
+  std::vector<Option> options{
+      {"Resolution",
+       "How many pixels the top screen shows in a line while a game runs. With 800px a picture is "
+       "twice as sharp from left to right, and the graphics chip has twice as much to fill. 400px "
+       "is "
+       "the fastest. It counts from the next game on, and only if the graphics chip draws.",
+       {"400px", "800px"},
+       [] { return static_cast<size_t>(Settings::GetResolution()); },
+       [](size_t value) { Settings::SetResolution(static_cast<Settings::Resolution>(value)); }},
+      {"Stretch the top screen",
+       "Pictures of games usually keep their shape, with black bars at the sides or above and "
+       "below. "
+       "This fills the whole screen instead, so everything looks a bit wider or taller. The HOME "
+       "menu can switch it on and off as well.",
+       {"off", "on"},
+       [] { return static_cast<size_t>(Settings::StretchesPicture()); },
+       [](size_t value) { Settings::SetStretchesPicture(value != 0); }}};
+  // The 3DS's own system looks after this itself.
+  if (Common::CTR::Firm::IsBareMetal())
+  {
+    options.push_back(
+        {"Top screen brightness",
+         "How bright the top screen is. 1 to 5 are the steps of the HOME Menu, and max is brighter "
+         "than those. With \"off\" the screen only goes dark while a game runs. Less light makes "
+         "the battery last longer. The HOME menu in a game can change it as well.",
+         {BRIGHTNESS_NAMES.begin(), BRIGHTNESS_NAMES.end()},
+         [] { return static_cast<size_t>(Settings::GetBrightness(Screen::Top)); },
+         [](size_t value) { Settings::SetBrightness(Screen::Top, static_cast<u32>(value)); }});
+    options.push_back(
+        {"Bottom screen brightness",
+         "How bright the bottom screen is, with the same steps. Touching it works with \"off\" as "
+         "well. The HOME menu in a game can change it, too.",
+         {BRIGHTNESS_NAMES.begin(), BRIGHTNESS_NAMES.end()},
+         [] { return static_cast<size_t>(Settings::GetBrightness(Screen::Bottom)); },
+         [](size_t value) { Settings::SetBrightness(Screen::Bottom, static_cast<u32>(value)); }});
+  }
+  const std::vector<Option> others{
+      {"Translate PowerPC code",
+       "Turns the code of a game into code for the CPU of the 3DS. This is many times faster than "
+       "working through it step by step. \"careful\" is a little slower. Use it if a game freezes "
+       "or "
+       "crashes. \"cached\" and \"off\" do without the translation, to find out if a problem comes "
+       "from it. It counts from the next game on.",
+       {"on", "careful", "cached", "off"},
+       [] { return static_cast<size_t>(Settings::GetGameCode()); },
+       [](size_t value) { Settings::SetGameCode(static_cast<Settings::GameCode>(value)); }},
+      {"Draw with the graphics chip",
+       "The graphics chip of the 3DS draws the picture of a game. With \"careful\" the CPU works "
+       "out "
+       "where the corners of all models are, which takes longer. Use it if models look wrong. With "
+       "\"off\" the CPU draws everything, which is very slow. It counts from the next game on.",
+       {"on", "careful", "off"},
+       [] { return static_cast<size_t>(Settings::GetGraphics()); },
+       [](size_t value) { Settings::SetGraphics(static_cast<Settings::Graphics>(value)); }},
+      {"Draw on the second core",
+       "One core of the processor runs the game while another one draws for it. With \"in step\" "
+       "the "
+       "game waits for the drawing at the end of each picture. Use it if the picture flickers or a "
+       "game hangs. \"known games\" only does it for games that Dolphin knows to work that way. It "
+       "counts from the next game on.",
+       {"on", "in step", "known games"},
+       [] { return static_cast<size_t>(Settings::GetTwoCores()); },
+       [](size_t value) { Settings::SetTwoCores(static_cast<Settings::TwoCores>(value)); }},
+      {"Read vertices faster",
+       "The graphics chip has a hidden setting for how it reads the corners of models. Dolphin3DS "
+       "tries it before the first game and only uses it if that takes less time and the pictures "
+       "stay "
+       "the same. Switch it off if models flicker or have holes. It counts from the next game on.",
+       {"off", "on"},
+       [] { return static_cast<size_t>(Settings::ReadsVerticesFaster()); },
+       [](size_t value) { Settings::SetReadsVerticesFaster(value != 0); }},
+      {"Speed and memory lines",
+       "Shows what takes the time while a game runs, how the memory is used, and the newest lines "
+       "of "
+       "the log on the bottom screen. The HOME menu can switch it on and off as well.",
+       {"off", "on"},
+       [] { return static_cast<size_t>(Settings::ShowsDetails()); },
+       [](size_t value) { Settings::SetShowsDetails(value != 0); }},
+      {RESET,
+       "All settings and the controls go back to how they were at first. Your games and saves "
+       "stay.",
+       {}},
+      {ABOUT, {}, {}},
+  };
+  options.insert(options.end(), others.begin(), others.end());
+  return options;
+}
+
+const std::vector<Option>& GetOptions()
+{
+  static const std::vector<Option> s_options = MakeOptions();
+  return s_options;
+}
 
 std::string DescribeBuild()
 {
@@ -107,7 +159,7 @@ std::string DescribeBuild()
 std::vector<UI::Row> GetRows()
 {
   std::vector<UI::Row> rows;
-  for (const Option& option : OPTIONS)
+  for (const Option& option : GetOptions())
   {
     rows.push_back({std::string(option.name),
                     std::string(option.get ? option.values[option.get()] : std::string_view())});
@@ -151,7 +203,7 @@ public:
   MainMenu()
       : m_game_list(UI::LIST_AREA, UI::ROW_HEIGHT), m_option_list(UI::LIST_AREA, UI::ROW_HEIGHT)
   {
-    m_option_list.SetSize(OPTIONS.size());
+    m_option_list.SetSize(GetOptions().size());
   }
 
   std::optional<GameList::Entry> Run()
@@ -230,7 +282,7 @@ private:
     if ((keys & KEY_START) != 0 || button == size_t{3})
       return Result::Exit;
 
-    const UI::ScrollList::Event event = UpdateList(&m_game_list);
+    const UI::ScrollList::Event event = UpdateList(&m_game_list, GetListInput());
     const bool is_chosen = button == size_t{0} || event == UI::ScrollList::Event::Chosen;
     // (The top screen says what's wrong with a file that can't be read.)
     return is_chosen && !m_games.empty() && m_games[m_game_list.GetSelected()].platform != "?" ?
@@ -251,19 +303,19 @@ private:
       return Result::Continue;
     }
 
-    const UI::ScrollList::Event event = UpdateList(&m_option_list);
-    const Option& option = OPTIONS[m_option_list.GetSelected()];
+    const UI::Input input = GetListInput();
+    const UI::ScrollList::Event event = UpdateList(&m_option_list, input);
+    const Option& option = GetOptions()[m_option_list.GetSelected()];
     const bool is_chosen = button == size_t{0} || event == UI::ScrollList::Event::Chosen;
     if (is_chosen && option.name == RESET)
       AskForReset();
     if (!option.set)
       return Result::Continue;
 
-    const u32 repeated_keys = hidKeysDownRepeat();
     size_t step = 0;
-    if (is_chosen || (repeated_keys & KEY_RIGHT) != 0)
+    if (is_chosen || input.right)
       step = 1;
-    else if ((repeated_keys & KEY_LEFT) != 0)
+    else if (input.left)
       step = option.values.size() - 1;
     if (step != 0)
     {
@@ -290,10 +342,10 @@ private:
   }
 
   // Finds out what has to be drawn again, too.
-  UI::ScrollList::Event UpdateList(UI::ScrollList* list)
+  UI::ScrollList::Event UpdateList(UI::ScrollList* list, const UI::Input& input)
   {
     const size_t selected = list->GetSelected();
-    const UI::ScrollList::Event event = list->Update(GetListInput());
+    const UI::ScrollList::Event event = list->Update(input);
     m_top_changed |= list->GetSelected() != selected;
     m_bottom_changed |= event != UI::ScrollList::Event::None;
     return event;
@@ -321,7 +373,7 @@ private:
     if (std::exchange(m_top_changed, false))
     {
       Display::Picture picture(Screen::Top);
-      const Option& option = OPTIONS[m_option_list.GetSelected()];
+      const Option& option = GetOptions()[m_option_list.GetSelected()];
       if (m_page == Page::Settings)
       {
         UI::DrawSettingPage(picture.GetCanvas(), option.name,
@@ -403,6 +455,8 @@ UI::Input GetListInput()
           .page_up = (keys & KEY_L) != 0,
           .page_down = (keys & KEY_R) != 0,
           .choose = (hidKeysDown() & KEY_A) != 0,
+          .left = (keys & KEY_LEFT) != 0,
+          .right = (keys & KEY_RIGHT) != 0,
           .touch = GetTouch()};
 }
 

@@ -49,12 +49,16 @@ A few places in Dolphin do ask, with `Common::CTR::Firm::IsBareMetal()`:
 | `kernel/Files.cpp` | Files on the SD card, through the ARM9, and the RomFS |
 | `kernel/Graphics.cpp`, `Screen.cpp` | The GPU's command queue and interrupts, the two screens, and the text of the start |
 | `kernel/Input.cpp` | Buttons, sticks, touch screen, battery |
+| `kernel/Lights.cpp` | The brightness of both screens |
 | `kernel/Sound.cpp` | Two sound channels that play a buffer again and again |
 | `kernel/Time.cpp`, `Clock.cpp` | The counter that all times come from, and the date |
 | `kernel/CrossCall.cpp` | One core asks the others to do something |
 | `kernel/Crash.cpp` | The screen after a crash, and `crash.txt` |
 | `kernel/Loader.cpp` | Puts Dolphin and its RomFS where they belong, and starts it |
 | `arm9/main.c` | The other CPU. It has the SD card, and does what the kernel asks for in `Mailbox.h` |
+| `arm9/Card.c` | The commands of the SD card. Reads and writes of many sectors go in one command |
+| `arm9/Disk.c` | What FatFs reads and writes goes through here. It reads ahead, and puts small writes together |
+| `arm9/FreeSpace.c` | Looks for free space on the card while there is nothing else to do, as that takes long on large cards |
 | `make-firm.py` | Puts both programs, Dolphin and its RomFS into one file |
 
 The drivers for the hardware come from profi200's [libn3ds](https://github.com/profi200/libn3ds), in

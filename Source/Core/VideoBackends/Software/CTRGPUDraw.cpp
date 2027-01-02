@@ -1338,11 +1338,12 @@ bool AreShapesRight(const C3D_Tex& texture, std::span<const TestShape> shapes)
 
   bool ok = true;
   const ctru_u32* const pixels = static_cast<const ctru_u32*>(GetEfbTexture().data);
-  GSPGPU_InvalidateDataCache(pixels, CELL_SIZE * TARGET_SIZE * sizeof(u32));
+  const u32 width = GetTargetWidth();
+  GSPGPU_InvalidateDataCache(pixels, CELL_SIZE * width * sizeof(u32));
   for (const TestShape& shape : shapes)
   {
-    const u32 x = shape.cell * CELL_SIZE + CELL_SIZE / 2;
-    const u32 pixel = pixels[TiledIndex(x, CELL_SIZE / 2, TARGET_SIZE)] >> 8;
+    const u32 x = (shape.cell * CELL_SIZE + CELL_SIZE / 2) * g_columns_per_position;
+    const u32 pixel = pixels[TiledIndex(x, CELL_SIZE / 2, width)] >> 8;
     bool same = true;
     for (int shift = 0; shift < 24; shift += 8)
       same &= std::abs(int((pixel >> shift) & 0xFF) - int((shape.expected >> shift) & 0xFF)) <= 2;
@@ -1494,10 +1495,10 @@ ReadingResult MeasureVertexReading(VertexReading reading)
       SyncGpu();
       ticks += svcGetSystemTick() - start;
 
-      constexpr u32 SIZE = 2 * CELL_SIZE * TARGET_SIZE * sizeof(u32);
+      const u32 size = 2 * CELL_SIZE * GetTargetWidth() * sizeof(u32);
       const void* const pixels = GetEfbTexture().data;
-      GSPGPU_InvalidateDataCache(pixels, SIZE);
-      const u32 picture = HashMemory(static_cast<const u8*>(pixels), SIZE);
+      GSPGPU_InvalidateDataCache(pixels, size);
+      const u32 picture = HashMemory(static_cast<const u8*>(pixels), size);
       if (turn == 0)
         result.pictures[i] = picture;
       else if (picture != result.pictures[i])
