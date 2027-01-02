@@ -49,3 +49,5 @@ CMakeLists.txt.user
 CMakeUserPresets.json
 # Ignore FetchContent source directory
 .FetchContent/
+# Python writes these when the tests run
+__pycache__/
