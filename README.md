@@ -182,6 +182,7 @@ Press **X** in the list of games. Each setting is explained on the top screen, a
 | Translate PowerPC code | `on` is the usual choice. `careful` leaves out the riskier parts of the translation. Use it if a game freezes or crashes. `cached` and `off` do without the translation, to find out if a problem comes from it |
 | Draw with the graphics chip | `on` is the usual choice. With `careful`, the CPU works out where the corners of all models are. Use it if models look wrong. With `off`, the CPU draws everything, to find out if a problem comes from the graphics chip |
 | Draw on the second core | `on` is the usual choice. With `in step`, the game waits for the drawing at the end of each picture. Use it if the picture flickers or a game hangs. `known games` only does it for games that Dolphin knows to work that way |
+| Smooth sound (new) | fills gaps in the sound more smoothly and keeps its pitch. Off at first, as it's new. Switch it off again if games don't start |
 | Read vertices faster | uses a hidden setting of the graphics chip, if a test before the first game shows that it works. Switch it off if models flicker or have holes |
 | Speed and memory lines | the same as in the HOME menu |
 | Reset the settings | sets all settings and the controls back. Games and saves stay |

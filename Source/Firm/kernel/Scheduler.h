@@ -158,6 +158,10 @@ struct Cpu
 
 extern Cpu g_cpus[NUM_CORES];
 
+constexpr u32 MAX_THREADS = 44;
+// For reports only. It may change or end at any time.
+const Thread& GetThread(u32 index);
+
 inline Thread* GetCurrentThread()
 {
   return g_cpus[GetCore()].current;

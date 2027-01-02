@@ -124,6 +124,14 @@ std::vector<Option> MakeOptions()
        {"off", "on"},
        [] { return static_cast<size_t>(Settings::ReadsVerticesFaster()); },
        [](size_t value) { Settings::SetReadsVerticesFaster(value != 0); }},
+      {"Smooth sound (new)",
+       "Games below full speed make too little sound. Usually, short pieces of it play twice, "
+       "which "
+       "sounds rough. With \"on\" the sound gets as slow as the game instead and keeps its pitch. "
+       "Switch it off if games don't start. It counts from the next game on.",
+       {"off", "on"},
+       [] { return static_cast<size_t>(Settings::KeepsSoundInPace()); },
+       [](size_t value) { Settings::SetKeepsSoundInPace(value != 0); }},
       {"Speed and memory lines",
        "Shows what takes the time while a game runs, how the memory is used, and the newest lines "
        "of "

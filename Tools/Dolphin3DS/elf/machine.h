@@ -231,11 +231,13 @@ public:
   u64 command_lists = 0, fills = 0, transfers = 0, pictures[2]{};
   // How often the GPU got something new before it was done with what came before. Programs rely on
   // the system for that: otherwise, half-drawn pictures are copied to the screen.
-  u64 gpu_overlaps = 0;
+  u64 early_copies = 0;
   // A core that doesn't do anything any more from this time on, as if it waited with its interrupts
   // off.
   u32 stopped_core = ~0u;
   u64 stop_time = 0;
+  // From then on, the screens don't say any more that they have shown a picture.
+  u64 end_of_frames = ~0ull;
 
   bool IsReadable(u32 address) { return (m_rights[0][address >> 12] & 1) != 0 || Use(address); }
   bool IsRunning(u32 core) const { return (m_running >> core & 1) != 0; }
@@ -688,12 +690,14 @@ private:
   // fills may run at the same time.
   void StartGpuUnit(u32 interrupt, u64 ticks)
   {
-    const bool is_fill = interrupt < 42;
+    // A picture that gets copied to the screen has to be finished. (Copies from texture to texture
+    // have this bit, and are parts of what the GPU draws.)
+    constexpr u32 TEXTURE_COPY = 1 << 3;
+    const bool is_for_screen = interrupt == 44 && (Reg(0x400C10) & TEXTURE_COPY) == 0;
     for (const Event& event : m_events)
     {
-      const bool is_gpu = event.interrupt >= 40 && event.interrupt <= 45;
-      if (is_gpu && !(is_fill && event.interrupt < 42 && event.interrupt != interrupt))
-        ++gpu_overlaps;
+      if (is_for_screen && event.interrupt == 45)
+        ++early_copies;
     }
     RaiseLater(interrupt, ticks);
   }
@@ -735,7 +739,7 @@ private:
       m_next_frame += TICKS_PER_FRAME;
       for (u32 screen = 0; screen < 2; ++screen)
       {
-        if ((Reg(0x400474 + screen * 0x100) & 0x201) == 1)
+        if ((Reg(0x400474 + screen * 0x100) & 0x201) == 1 && now < end_of_frames)
           Raise(42 + screen);
       }
     }

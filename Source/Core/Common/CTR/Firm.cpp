@@ -39,6 +39,7 @@ constexpr u32 ALLOCATE_CODE = 0xD4;
 constexpr u32 MAP_TWICE = 0xD5;
 constexpr u32 UNMAP_SECOND = 0xD6;
 constexpr u32 SET_BRIGHTNESS = 0xD7;
+constexpr u32 STILL_RUNS = 0xD8;
 }  // namespace
 
 bool IsBareMetal()
@@ -94,6 +95,12 @@ void SetBrightness(u32 screen, u32 level)
 {
   if (IsBareMetal())
     CallSystem<SET_BRIGHTNESS>(screen, level);
+}
+
+void SetStillRuns(u32 seconds)
+{
+  if (IsBareMetal())
+    CallSystem<STILL_RUNS>(seconds);
 }
 
 bool StartSound(const s16* left, const s16* right, u32 size, u32 sample_rate)

@@ -42,6 +42,10 @@ void UnmapSecond(u8* address, size_t size);
 constexpr u32 BRIGHTEST = 6;
 void SetBrightness(u32 screen, u32 level);
 
+// Tells the small system that the program doesn't hang. If this isn't called again in so many
+// seconds, it stops everything and shows what each thread does. 0 ends that.
+void SetStillRuns(u32 seconds);
+
 // The sound hardware plays two buffers again and again, one for each side, with 16-bit samples.
 // They have to be in linear memory. The size is in bytes, for one of them.
 bool StartSound(const s16* left, const s16* right, u32 size, u32 sample_rate);

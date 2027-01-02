@@ -246,6 +246,17 @@ void InitGpu()
   Register(LCD_FILL_BOTTOM) = 0;
 }
 
+void GetGraphicsState(u32 out[NUM_GRAPHICS_STATES])
+{
+  const GxRegs* const gx = getGxRegs();
+  out[0] = s_frames;
+  out[1] = *reinterpret_cast<const volatile u32*>(&s_shared.events[0]);
+  out[2] = *reinterpret_cast<const volatile u32*>(&s_shared.commands.header);
+  out[3] = Register(REGISTERS_START + FIRST_REGISTER + 0x34);  // Bit 31: it draws.
+  out[4] = gx->ppf.cnt;
+  out[5] = gx->psc_fill0.cnt << 16 | (gx->psc_fill1.cnt & 0xFFFF);
+}
+
 static void PushEvent(u32 event)
 {
   if (!s_event)

@@ -431,6 +431,11 @@ void TestSettings()
     Check(!Settings::ReadsVerticesFaster(), "Reading vertices by button");
     SavePicture("settings-vertices");
     Press(KEY_DOWN);
+    Check(!Settings::KeepsSoundInPace(), "The new sound has to be off at first");
+    Press(KEY_A);
+    Check(Settings::KeepsSoundInPace(), "Smooth sound by button");
+    SavePicture("settings-sound");
+    Press(KEY_DOWN);
     Touch(60, 220);
     Check(Settings::ShowsDetails(), "Details by touch");
     Check(!Read(ROOT + "Config/Dolphin.ini").contains("ShowDetails = True"),

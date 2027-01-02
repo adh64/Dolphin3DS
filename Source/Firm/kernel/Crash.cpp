@@ -5,6 +5,8 @@
 
 #include "CrossCall.h"
 #include "Files.h"
+#include "Graphics.h"
+#include "Layout.h"
 #include "Memory.h"
 #include "Scheduler.h"
 #include "Screen.h"
@@ -157,6 +159,94 @@ void StopApp(const char* what, const Frame* frame, u32 link, u32 stack, u32 addr
   CloseAllFiles();
   DisableInterrupts();
   WaitForStart();
+}
+
+static volatile u32 s_time_of_hang;  // In seconds since the start.
+
+static u32 GetSeconds()
+{
+  return static_cast<u32>(GetTicks() / TICKS_PER_SECOND);
+}
+
+void SetTimeOfHang(u32 seconds)
+{
+  s_time_of_hang = seconds != 0 ? GetSeconds() + seconds : 0;
+}
+
+// For each thread: its core, what it does (Ready, Running, Waiting), its priority, where it is, and
+// the newest return addresses on its stack.
+static void ReportHang()
+{
+  static char s_text[0x1800];
+  u32 length = 0;
+  const auto add = [&]<typename... Args>(const char* format, Args... arguments) {
+    length += Format(s_text + length, sizeof(s_text) - length, format, arguments...);
+  };
+  u32 graphics[NUM_GRAPHICS_STATES];
+  GetGraphicsState(graphics);
+  add("Dolphin hangs\nscreens and GPU:");
+  for (const u32 value : graphics)
+    add(" %x", value);
+  add("\n");
+  for (u32 i = 0; i < MAX_THREADS; ++i)
+  {
+    const Thread& thread = GetThread(i);
+    if (thread.state == ThreadState::Unused || thread.state == ThreadState::Ended || thread.name)
+      continue;
+    const char* const state = thread.state == ThreadState::Ready   ? "r" :
+                              thread.state == ThreadState::Running ? "R" :
+                                                                     "W";
+    // All ways into the kernel begin with the program counter.
+    const u32 pc = Register(reinterpret_cast<u32>(thread.kernel_stack) + KERNEL_STACK_SIZE - 8);
+    add("%u %s %x %x", thread.core, state, thread.priority, pc);
+    u32 found = 0;
+    const auto add_if_code = [&](u32 value) {
+      if (value >= APP_START && value < APP_HEAP_START &&
+          (GetPermissions(value) & PERMISSION_EXECUTE) != 0)
+      {
+        add(" %x", value);
+        ++found;
+      }
+    };
+    add_if_code(thread.context.user_registers[1]);
+    const u32 stack = thread.context.user_registers[0];
+    for (u32 k = 0; k < 0x200 && found < 8 && IsReadable(stack + k * 4); ++k)
+      add_if_code(Register(stack + k * 4));
+    add("\n");
+  }
+
+  InitScreen();
+  // The first ones of each line.
+  constexpr u32 MAX_COLUMNS = 49;
+  u32 column = 0;
+  for (const char* character = s_text; *character != '\0'; ++character)
+  {
+    column = *character == '\n' ? 0 : column + 1;
+    if (column <= MAX_COLUMNS)
+      Print(Color::WHITE, "%c", *character);
+  }
+  const bool written = WriteWholeFile("/3ds/Dolphin/crash.txt", s_text, length);
+  Print(Color::GRAY, "%s\n", written ? "Also in 3ds/Dolphin/crash.txt" : "(Not on the SD card)");
+  CloseAllFiles();
+  DisableInterrupts();
+  WaitForStart();
+}
+
+static void Watch(void*)
+{
+  while (true)
+  {
+    SleepUntil(GetTicks() + TICKS_PER_SECOND);
+    const u32 time = s_time_of_hang;
+    if (time != 0 && GetSeconds() >= time && AtomicExchange(&s_crashed, 1) == 0)
+      ReportHang();
+  }
+}
+
+void StartWatching(u32 core)
+{
+  constexpr int WATCH_PRIORITY = 0x08;
+  CreateKernelThread("watch", Watch, nullptr, WATCH_PRIORITY, core);
 }
 
 static const char* GetName(u32 type)

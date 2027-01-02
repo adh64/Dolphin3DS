@@ -389,6 +389,10 @@ void SW::CTR::SetPresentCallback(PresentCallback)
 
 namespace SW::CTRGPU
 {
+void ShowFinishedPicture()
+{
+}
+
 u32 GetFrameCount()
 {
   return s_drawn_frames;
@@ -518,6 +522,10 @@ int GetSoundCore()
 bool Firm::IsBareMetal()
 {
   return Console::IsBareMetal();
+}
+
+void Firm::SetStillRuns(u32)
+{
 }
 
 void Firm::SetBrightness(u32 screen, u32 level)

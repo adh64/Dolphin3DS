@@ -152,6 +152,7 @@ bool MountCard()
   if (Ask(MAILBOX_MOUNT) != FAT_OK)
     return false;
   CreateKernelThread("files", FlushNowAndThen, nullptr, FLUSH_PRIORITY, 3);
+  StartWatching(3);
   return true;
 }
 

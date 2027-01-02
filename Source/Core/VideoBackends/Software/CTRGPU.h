@@ -48,6 +48,9 @@ void RequestReport();
 // Whether there is still something to wait for after that. Any thread.
 bool IsReportPending();
 
+// Shows the last picture on the top screen if it's finished and the video thread hasn't done that
+// yet. Main thread.
+void ShowFinishedPicture();
 // Frames shown by the GPU renderer, for the status panel. Any thread.
 u32 GetFrameCount();
 // Whether the GPU renderer is running, and whether the GPU gets the game's vertices. Any thread.

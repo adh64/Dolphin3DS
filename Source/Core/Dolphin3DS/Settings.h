@@ -86,6 +86,11 @@ void SetTwoCores(TwoCores two_cores);
 bool ReadsVerticesFaster();
 void SetReadsVerticesFaster(bool reads_faster);
 
+// Whether the sound of a game that's too slow gets as slow as the game, in its usual pitch.
+// Otherwise, short pieces of it play twice.
+bool KeepsSoundInPace();
+void SetKeepsSoundInPace(bool keeps_pace);
+
 // How many pixels the top screen shows in a line while a game runs.
 enum class Resolution
 {

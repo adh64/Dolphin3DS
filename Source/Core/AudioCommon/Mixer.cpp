@@ -582,7 +582,6 @@ const Mixer::MixerFifo::Granule& Mixer::MixerFifo::GetGranuleWindow()
   return GRANULE_WINDOW;
 }
 
-#ifndef __3DS__
 void Mixer::MixerFifo::Enqueue()
 {
   const std::size_t head = m_queue_head.load(std::memory_order_acquire);
@@ -611,6 +610,11 @@ void Mixer::MixerFifo::Enqueue()
 
 bool Mixer::MixerFifo::Dequeue(Granule* granule)
 {
+#ifdef __3DS__
+  if (m_stretcher)
+    return DequeueStretched(granule);
+#endif
+
   const std::size_t granule_queue_size = m_granule_queue_size.load(std::memory_order_relaxed);
   const std::size_t head = m_queue_head.load(std::memory_order_acquire);
   std::size_t tail = m_queue_tail.load(std::memory_order_acquire);
@@ -654,10 +658,11 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
 
   return m_queue_fading.load(std::memory_order_relaxed);
 }
-#else
+
+#ifdef __3DS__
 // Each granule starts in the middle of the last one, and the windows of the two add up to 1. So
 // this gives exactly what the time stretcher makes.
-bool Mixer::MixerFifo::Dequeue(Granule* granule)
+bool Mixer::MixerFifo::DequeueStretched(Granule* granule)
 {
   const u32 sample_rate =
       std::max(static_cast<u32>(m_input_sample_rate_dividend / m_input_sample_rate_divisor), 1u);
@@ -667,7 +672,7 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
                           Core::GetState(Core::System::GetInstance()) == Core::State::Running;
   std::array<float[2], GRANULE_OVERLAP> samples;
   const bool should_fade =
-      m_stretcher.Read(samples.data(), GRANULE_OVERLAP, sample_rate, delay, can_repeat);
+      m_stretcher->Read(samples.data(), GRANULE_OVERLAP, sample_rate, delay, can_repeat);
 
   const Granule& window = GetGranuleWindow();
   for (std::size_t i = 0; i < GRANULE_OVERLAP; ++i)

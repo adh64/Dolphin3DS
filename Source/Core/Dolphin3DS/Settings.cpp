@@ -420,6 +420,16 @@ void SetReadsVerticesFaster(bool reads_faster)
   SW::CTRGPU::AllowGpuVertexTest();
 }
 
+bool KeepsSoundInPace()
+{
+  return Config::Get(Config::MAIN_AUDIO_KEEP_PACE);
+}
+
+void SetKeepsSoundInPace(bool keeps_pace)
+{
+  Config::SetBase(Config::MAIN_AUDIO_KEEP_PACE, keeps_pace);
+}
+
 Resolution GetResolution()
 {
   return Config::Get(RESOLUTION) == 0 ? Resolution::Normal : Resolution::Wide;

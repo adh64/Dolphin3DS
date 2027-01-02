@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -118,6 +119,12 @@ bool s_white_ok = false;
 C3D_Tex s_depth_texture;  // shares the EFB's depth buffer
 
 bool s_in_frame = false;
+// In the .firm, commands start as soon as the GPU gets them, so that a copy to the top screen in
+// the same queue would take a picture that isn't finished. There, the copy has to wait until the
+// GPU has done everything else: either until the next frame starts, or until the main thread
+// notices. The lock is for that, and while it's held, no other thread waits for the GPU.
+std::mutex s_show_lock;
+bool s_has_picture_to_show = false;
 bool s_flush_everything = false;  // at the end of the next frame
 // What the GPU has already got of the current frame.
 struct Submitted
@@ -221,6 +228,27 @@ void EndFrame()
     s_flush_everything = false;
   }
   s_in_frame = false;
+}
+
+// Needs s_show_lock, and a GPU that's done with everything.
+void ShowPicture()
+{
+  if (!std::exchange(s_has_picture_to_show, false))
+    return;
+  gxCmdQueue_s* const queue = &__C3D_Context;
+  // (The last command counts as done a moment before the queue does.)
+  gxCmdQueueWait(queue, -1);
+  gxCmdQueueStop(queue);
+  gxCmdQueueClear(queue);
+  C3D_FrameBufTransfer(&s_screen_target->frameBuf, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+  gxCmdQueueRun(queue);
+  // It takes less than a millisecond. If it doesn't end at all, whoever starts the next frame
+  // notices that.
+  constexpr u64 MAX_TIME = SYSCLOCK_ARM11 / 20;
+  const u64 start = svcGetSystemTick();
+  while (!IsGpuIdle() && svcGetSystemTick() - start < MAX_TIME)
+    svcSleepThread(100'000);
+  gfxScreenSwapBuffers(GFX_TOP, false);
 }
 
 // Whether the GPU can get this frame in parts.
@@ -389,7 +417,9 @@ bool Init()
     LogInit("screen target");
     return false;
   }
-  C3D_RenderTargetSetOutput(s_screen_target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+  // (See s_has_picture_to_show.)
+  if (!Common::CTR::Firm::IsBareMetal())
+    C3D_RenderTargetSetOutput(s_screen_target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
 
   s_depth_texture = s_efb_texture;
   s_depth_texture.data = s_efb_target->frameBuf.depthBuf;
@@ -432,10 +462,14 @@ bool Init()
 void ReleaseAll()
 {
   EndFrame();
+  {
+    std::lock_guard lock(s_show_lock);
+    s_has_picture_to_show = false;
+  }
   if (s_c3d && !s_is_dead)
   {
     // Let the GPU finish before its buffers go away.
-    if (BeginFrame() == FrameStart::Dead)
+    if (BeginFrame([] {}) == FrameStart::Dead)
       s_is_dead = true;
     else
       C3D_FrameEnd(0);
@@ -570,7 +604,8 @@ void EnsureFrame()
   {
     // Waits for the GPU to finish everything submitted so far.
     const FrameSkip::PhaseScope phase(FrameSkip::Phase::GpuWait);
-    const FrameStart start = BeginFrame();
+    std::lock_guard lock(s_show_lock);
+    const FrameStart start = BeginFrame(ShowPicture);
     if (start == FrameStart::Dead || (start == FrameStart::StuckOften && !DirectDraw::s_draw))
     {
       StopUsingGpu();
@@ -847,6 +882,14 @@ bool IsDrawingVertices()
   return s_drawing_vertices.load(std::memory_order_relaxed);
 }
 
+void ShowFinishedPicture()
+{
+  std::unique_lock lock(s_show_lock, std::try_to_lock);
+  // (If it's locked, the video thread does that itself.)
+  if (lock && s_has_picture_to_show && IsGpuIdle())
+    ShowPicture();
+}
+
 u32 GetFrameCount()
 {
   return s_frames.load(std::memory_order_relaxed);
@@ -1060,6 +1103,11 @@ void PresentEfb(const MathUtil::Rectangle<int>& rc)
            1.0f - t / TARGET_SIZE, r / TARGET_SIZE, 1.0f - b / TARGET_SIZE);
 
   EndFrame();
+  if (Common::CTR::Firm::IsBareMetal() && !s_is_dead)
+  {
+    std::lock_guard lock(s_show_lock);
+    s_has_picture_to_show = true;
+  }
   s_last_picture_size = std::exchange(s_picture_size, 0);
   OnTexturesMayHaveChanged();
   OnKeptPictureEnd();

@@ -18,6 +18,11 @@ struct Frame;
                           u32 status);
 bool HasCrashed();
 
+// If the app doesn't call this again in so many seconds, it hangs, and there's a list of what its
+// threads do. 0 stops the watch.
+void SetTimeOfHang(u32 seconds);
+void StartWatching(u32 core);
+
 // The MCU turns the 3DS off and on again, or only off. Files have to be closed already.
 [[noreturn]] void Restart();
 [[noreturn]] void PowerOff();

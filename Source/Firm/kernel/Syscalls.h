@@ -22,4 +22,7 @@ constexpr u32 SYSCALL_ALLOCATE_CODE = 0xD4;
 constexpr u32 SYSCALL_MAP_TWICE = 0xD5;
 constexpr u32 SYSCALL_UNMAP_SECOND = 0xD6;
 constexpr u32 SYSCALL_SET_BRIGHTNESS = 0xD7;
+// The program says that it still runs, and for how many seconds it may be silent from now on.
+// 0: for as long as it wants.
+constexpr u32 SYSCALL_STILL_RUNS = 0xD8;
 }  // namespace Firm

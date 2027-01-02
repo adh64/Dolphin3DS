@@ -12,6 +12,7 @@
 #include "Common/CTR/Firm.h"
 #include "Common/Logging/Log.h"
 #include "Common/Thread.h"
+#include "Core/Config/MainSettings.h"
 
 constexpr u32 FULL_VOLUME = 0x8000;
 
@@ -20,7 +21,8 @@ bool CSNDStream::IsValid()
   return Common::CTR::Firm::IsBareMetal();
 }
 
-CSNDStream::CSNDStream() : SoundStream(SAMPLE_RATE)
+CSNDStream::CSNDStream()
+    : SoundStream(Config::Get(Config::MAIN_AUDIO_KEEP_PACE) ? SPEAKER_RATE : USUAL_RATE)
 {
 }
 

@@ -25,7 +25,8 @@ public:
 
 private:
   // At exactly the rate of the 3DS's speakers, the hardware doesn't have to convert the samples.
-  static constexpr u32 SAMPLE_RATE = 47605;
+  static constexpr u32 SPEAKER_RATE = 47605;
+  static constexpr u32 USUAL_RATE = 48000;
   // About 85 ms, of which up to 75 are ready to be played.
   static constexpr u32 NUM_BLOCKS = 8;
   static constexpr u32 FRAMES_PER_BLOCK = 512;

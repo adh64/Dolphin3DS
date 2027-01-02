@@ -368,6 +368,12 @@ def tests(programs, guests, elf, scale, seed):
             settings={"CRASH": "3.5"},
             check=has_crashed,
         ),
+        # Something that the app waits for forever while a game starts.
+        program(
+            "boot", firm, firm_build, out / "hang", "25", "2.5:A", screen,
+            settings={"END_OF_FRAMES": "2.6"},
+            check=lambda output: "Dolphin hangs" in output,
+        ),
         # A core that stops with its interrupts off.
         program(
             "boot", firm, firm_build, out / "stop", "8", "2.5:A", screen,

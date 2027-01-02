@@ -392,8 +392,9 @@ enum class FrameStart
 };
 // How often it has got stuck.
 inline u32 g_num_gpu_resets = 0;
-// Waits for the GPU and starts a frame, like C3D_FrameBegin(0).
-FrameStart BeginFrame();
+// Waits for the GPU and starts a frame, like C3D_FrameBegin(0). Between the two it calls this,
+// unless the GPU doesn't work any more.
+FrameStart BeginFrame(void (*while_idle)());
 // Whether it's done with everything that it has got so far.
 bool IsGpuIdle();
 

@@ -712,6 +712,9 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     return;
   }
 
+  // If something hangs while the game starts, the .firm shows what.
+  constexpr u32 MAX_SILENCE = 20;
+  Common::CTR::Firm::SetStillRuns(MAX_SILENCE);
   Dolphin3DS::Messages::Clear();
   const bool is_wide =
       Dolphin3DS::Settings::GetResolution() == Dolphin3DS::Settings::Resolution::Wide &&
@@ -720,6 +723,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     Dolphin3DS::UI::DrawLoading(canvas, entry.title);
   });
   std::optional<GameMonitor> monitor(std::in_place, system, entry);
+  const u32 first_frame = Dolphin3DS::Present::GetFrameCount();
 
   Dolphin3DS::LogFile::Open();
   const u32 code_checksum = Dolphin3DS::CodeInfo::GetChecksum();
@@ -743,6 +747,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   Common::CTR::BackgroundLog::Start();
   if (!PrepareForGames(wsi) || !BootManager::BootCore(system, std::move(boot), wsi))
   {
+    Common::CTR::Firm::SetStillRuns(0);
     Common::CTR::BackgroundLog::Stop();
     monitor.reset();
     Dolphin3DS::Present::LeaveEmulationMode();
@@ -835,8 +840,14 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       Common::CTR::InputDebug::s_device_reads.load(std::memory_order_relaxed),
       Common::CTR::InputDebug::s_gc_polls.load(std::memory_order_relaxed),
       Common::CTR::InputDebug::s_wii_updates.load(std::memory_order_relaxed)};
+  bool is_starting = true;
   while (aptMainLoop())
   {
+    if (is_starting)
+    {
+      is_starting = Dolphin3DS::Present::GetFrameCount() == first_frame;
+      Common::CTR::Firm::SetStillRuns(is_starting ? MAX_SILENCE : 0);
+    }
     if (Dolphin3DS::Fatal::InProgress())
     {
       svcSleepThread(50'000'000LL);
@@ -868,6 +879,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       break;
 
     Dolphin3DS::Present::PresentPendingFrame();
+    SW::CTRGPU::ShowFinishedPicture();
 
     if (menu)
     {
@@ -895,6 +907,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     gspWaitForVBlank();
   }
 
+  Common::CTR::Firm::SetStillRuns(0);
   const bool has_stopped_by_itself = !s_stop_requested && !aptShouldClose();
   DrawCode::Skipper::SetFrozen(is_frozen);
   Dolphin3DS::Display::SetGameIsRunning(false);

@@ -519,14 +519,17 @@ void UnlockGpu()
   s_is_locked.store(false);
 }
 
-FrameStart BeginFrame()
+FrameStart BeginFrame(void (*while_idle)())
 {
   const u32 suspensions = s_num_suspensions.load();
   if (std::exchange(s_frame_suspensions, suspensions) != suspensions)
     ForgetState();
   const FrameStart start = WaitForGpu();
   if (start != FrameStart::Dead)
+  {
+    while_idle();
     C3D_FrameBegin(0);
+  }
   return start;
 }
 

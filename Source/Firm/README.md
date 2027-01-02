@@ -80,15 +80,24 @@ each other's picture, or one colour. So `Graphics.cpp` keeps to these rules:
 
 libctru hands over up to three commands at once, such as "draw this list" and "copy the picture to the screen", and
 relies on the 3DS's system to run them one after another. Here, `Graphics.cpp` starts each one right away, and a copy
-would take whatever has been drawn so far. So Dolphin has its own queue instead of libctru's
-(`Source/Core/Dolphin3DS/GpuQueue.cpp`), which waits for the end of each command in the `.firm`. The simulated 3DS
-counts commands that come too early, and the `firm` test fails if there are any.
+would take whatever has been drawn so far. So in the `.firm`, Dolphin doesn't put the copy into that queue. It copies a
+picture when the GPU is done with everything: before the next one starts, or as soon as the main thread notices
+(`ShowPicture()` in `Source/Core/VideoBackends/Software/CTRGPU.cpp`). The simulated 3DS counts copies that come too
+early, and the `firm` test fails if there are any.
 
 ## When a core stops
 
 Cores have to ask each other to clean their caches. If one of them doesn't answer for three seconds, because it's stuck
 with its interrupts off, the others would wait forever. Instead, there's a message, "A core doesn't answer". Its number
 has the core in the upper half, and the last interrupt that this core has handled in the lower half.
+
+## When a game doesn't start
+
+Until a game has shown its first picture, Dolphin's main thread has to tell the kernel again and again that it still
+runs (`SetStillRuns()`). If it doesn't do so for 20 seconds, the top screen shows "Dolphin hangs" and a line for each
+thread: its core, whether it's running (R), ready (r) or waiting (W), its priority, where it is, and the newest return
+addresses on its stack. The whole list is in `3ds/Dolphin/crash.txt`. `arm-none-eabi-addr2line` finds the places in
+`Dolphin3DS.elf`.
 
 ## Files that it writes
 

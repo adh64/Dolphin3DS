@@ -358,6 +358,7 @@ int main(int argc, char** argv)
   const u32 num_games = argc > 2 ? std::strtoul(argv[2], nullptr, 0) : 20;
   const u32 num_buffers = argc > 3 ? std::strtoul(argv[3], nullptr, 0) : 2000;
   Config::Init();
+  Config::SetCurrent(Config::MAIN_AUDIO_KEEP_PACE, true);
 
   g_state = Core::State::Running;
   Config::SetCurrent(Config::MAIN_AUDIO_FILL_GAPS, true);

@@ -25,7 +25,6 @@ void StartKernelThread();
 void BeginThread();
 }
 
-constexpr u32 MAX_THREADS = 44;
 constexpr u32 MAX_SMALL_OBJECTS = 512;
 constexpr u32 STACK_MARK = 0x4B435453;
 constexpr u32 SYSTEM_MODE = 0x1F;
@@ -541,6 +540,11 @@ void SetPriority(Thread* thread, int priority)
   cpu.need_to_reschedule = true;
   if (thread->core != GetCore())
     SendInterrupt(IPI_RESCHEDULE, 1u << thread->core);
+}
+
+const Thread& GetThread(u32 index)
+{
+  return s_threads[index];
 }
 
 static Thread* CreateThread(int priority, u32 core)

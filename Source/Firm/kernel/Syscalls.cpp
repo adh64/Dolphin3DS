@@ -489,6 +489,9 @@ static u32 RunSyscall(u32 number, Frame* frame)
     return GetSoundPosition();
   case SYSCALL_SET_BRIGHTNESS:
     return SetBrightness(r[0], r[1]) ? RESULT_OK : RESULT_INVALID_ARGUMENT;
+  case SYSCALL_STILL_RUNS:
+    SetTimeOfHang(r[0]);
+    return RESULT_OK;
   case SYSCALL_ALLOCATE_CODE:
     if (((r[0] | r[1]) & (PAGE_SIZE - 1)) != 0 || r[1] == 0 || r[0] < APP_START ||
         r[0] >= APP_HEAP_START || r[1] > APP_HEAP_START - r[0])

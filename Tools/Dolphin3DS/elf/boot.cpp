@@ -286,6 +286,8 @@ int main(int argc, char** argv)
     machine.stopped_core = 2;
     machine.stop_time = static_cast<u64>(std::atof(time) * SECOND);
   }
+  if (const char* const time = std::getenv("END_OF_FRAMES"))
+    machine.end_of_frames = static_cast<u64>(std::atof(time) * SECOND);
   double crash_time = std::getenv("CRASH") ? std::atof(std::getenv("CRASH")) : 0;
   while (ok && !machine.restarted && machine.now < u64(seconds * SECOND))
   {
@@ -335,10 +337,10 @@ int main(int argc, char** argv)
               static_cast<unsigned long long>(machine.transfers),
               static_cast<unsigned long long>(machine.pictures[0]),
               static_cast<unsigned long long>(machine.pictures[1]));
-  if (machine.gpu_overlaps != 0)
+  if (machine.early_copies != 0)
   {
-    std::printf("The GPU got something new %llu times before it was done with the last one.\n",
-                static_cast<unsigned long long>(machine.gpu_overlaps));
+    std::printf("%llu pictures were copied to the screen while the GPU still drew.\n",
+                static_cast<unsigned long long>(machine.early_copies));
     ok = false;
   }
   // On a real 3DS, parts of the two pictures get mixed up if both are in main memory.

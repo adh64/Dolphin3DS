@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <memory>
 
 #include "AudioCommon/SurroundDecoder.h"
 #include "AudioCommon/TimeStretcher.h"
@@ -69,7 +70,13 @@ private:
 
   class MixerFifo final
   {
+#ifdef __3DS__
+    // 64 granules hold 170-256 ms of audio, above the 80 ms default buffer. 256 made the 12
+    // mixer FIFOs take 6.6 MB of the 3DS heap.
+    static constexpr std::size_t MAX_GRANULE_QUEUE_SIZE = 64;
+#else
     static constexpr std::size_t MAX_GRANULE_QUEUE_SIZE = 256;
+#endif
     static constexpr std::size_t GRANULE_QUEUE_MASK = MAX_GRANULE_QUEUE_SIZE - 1;
 
     struct StereoPair final
@@ -112,14 +119,22 @@ private:
         : m_mixer(mixer), m_input_sample_rate_dividend(sample_rate_dividend),
           m_input_sample_rate_divisor(sample_rate_divisor)
     {
+#ifdef __3DS__
+      if (Config::Get(Config::MAIN_AUDIO_KEEP_PACE))
+        m_stretcher = std::make_unique<TimeStretcher>();
+#endif
     }
     void DoState(PointerWrap& p);
 
     DOLPHIN_FORCE_INLINE void PushSample(s16 left, s16 right)
     {
 #ifdef __3DS__
-      m_stretcher.Push(left, right);
-#else
+      if (m_stretcher)
+      {
+        m_stretcher->Push(left, right);
+        return;
+      }
+#endif
       m_next_buffer[m_next_buffer_index] = {left, right};
       m_next_buffer_index = (m_next_buffer_index + 1) & GRANULE_MASK;
 
@@ -127,7 +142,6 @@ private:
       // next buffer every time we fill half of the samples.
       if (m_next_buffer_index == 0 || m_next_buffer_index == m_next_buffer.size() / 2)
         Enqueue();
-#endif
     }
 
     void Mix(s16* samples, std::size_t num_samples);
@@ -156,12 +170,12 @@ private:
 
     std::atomic<std::size_t> m_granule_queue_size{20};
 #ifdef __3DS__
-    // Instead of the queue. Few games always run at full speed.
-    TimeStretcher m_stretcher;
+    // Instead of the queue, if MAIN_AUDIO_KEEP_PACE is on.
+    std::unique_ptr<TimeStretcher> m_stretcher;
     std::array<StereoPair, GRANULE_OVERLAP> m_last_samples{};
-#else
-    std::array<Granule, MAX_GRANULE_QUEUE_SIZE> m_queue;
+    bool DequeueStretched(Granule* granule);
 #endif
+    std::array<Granule, MAX_GRANULE_QUEUE_SIZE> m_queue;
     std::atomic<std::size_t> m_queue_head{0};
     std::atomic<std::size_t> m_queue_tail{0};
     std::atomic<bool> m_queue_fading{false};

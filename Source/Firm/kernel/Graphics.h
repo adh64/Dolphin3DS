@@ -20,6 +20,10 @@ void WaitForBorder(u32 screen);
 u64 DescribeDisplay(u32 screen, u32 what);
 // On the core that calls this, the interrupts of the screens and the GPU arrive from now on.
 void StartGraphicsInterrupts();
+// For reports: frames of the top screen, events and commands that are still waiting, and whether
+// the GPU draws, copies and fills.
+constexpr u32 NUM_GRAPHICS_STATES = 6;
+void GetGraphicsState(u32 out[NUM_GRAPHICS_STATES]);
 // How many pictures the top screen has shown.
 u32 GetFrameCount();
 
