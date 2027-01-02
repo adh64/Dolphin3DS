@@ -3,6 +3,10 @@
 
 #include "CrossCall.h"
 
+#include "Crash.h"
+#include "Interrupts.h"
+#include "Time.h"
+
 namespace Firm
 {
 static volatile u32 s_joined;  // One bit per core.
@@ -50,8 +54,17 @@ void CallOnAllCores(void (*function)(u32, u32), u32 first, u32 second)
   if (others != 0)
     SendInterrupt(IPI_CROSS_CALL, others);
   function(first, second);
+  // It's a matter of microseconds. A core that never answers has stopped with its interrupts off.
+  // Without a message, the whole 3DS would just stand still then.
+  const u64 start = GetTicks();
   while (s_pending != 0)
   {
+    if (GetTicks() - start > 3ull * TICKS_PER_SECOND)
+    {
+      const u32 stuck = s_pending;
+      const u32 core = stuck != 0 ? __builtin_ctz(stuck) : 0;
+      Panic("A core doesn't answer", core << 16 | GetLastInterrupt(core));
+    }
   }
   MemoryBarrier();
   s_lock = 0;

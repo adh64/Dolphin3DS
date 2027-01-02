@@ -368,6 +368,12 @@ def tests(programs, guests, elf, scale, seed):
             settings={"CRASH": "3.5"},
             check=has_crashed,
         ),
+        # A core that stops with its interrupts off.
+        program(
+            "boot", firm, firm_build, out / "stop", "8", "2.5:A", screen,
+            settings={"STOP_CORE_2": "3.5"},
+            check=lambda output: "answer" in output,
+        ),
     ] if firm.exists() and disc.exists() else []
 
 

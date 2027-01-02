@@ -232,6 +232,10 @@ public:
   // How often the GPU got something new before it was done with what came before. Programs rely on
   // the system for that: otherwise, half-drawn pictures are copied to the screen.
   u64 gpu_overlaps = 0;
+  // A core that doesn't do anything any more from this time on, as if it waited with its interrupts
+  // off.
+  u32 stopped_core = ~0u;
+  u64 stop_time = 0;
 
   bool IsReadable(u32 address) { return (m_rights[0][address >> 12] & 1) != 0 || Use(address); }
   bool IsRunning(u32 core) const { return (m_running >> core & 1) != 0; }
@@ -244,7 +248,7 @@ public:
       bool busy = false;
       for (u32 i = 0; i <= NUM_CORES; ++i)
       {
-        if (!IsRunning(i))
+        if (!IsRunning(i) || (i == stopped_core && now >= stop_time))
           continue;
         Arm& core = *cores[i];
         m_core = i;

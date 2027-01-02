@@ -162,6 +162,13 @@ void SetInterruptHandler(u32 id, u32 core, void (*handler)(u32))
   IRQ_registerIsr(static_cast<Interrupt>(id), PRIORITY, BIT(core), handler);
 }
 
+static volatile u32 s_last_interrupts[4];
+
+u32 GetLastInterrupt(u32 core)
+{
+  return s_last_interrupts[core & 3];
+}
+
 extern "C" void HandleInterrupt()
 {
   Gicc* const gicc = getGiccRegs();
@@ -171,6 +178,7 @@ extern "C" void HandleInterrupt()
     const u32 id = acknowledged & 0x3FF;
     if (id == NO_INTERRUPT)
       break;
+    s_last_interrupts[GetCore()] = id;
     const IrqIsr handler = g_irqIsrTable[id < 32 ? 32 * GetCore() + id : 96 + id];
     if (handler)
       handler(id);

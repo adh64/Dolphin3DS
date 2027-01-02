@@ -19,4 +19,6 @@ void InitCoherency();
 void InitInterrupts();
 // The handler runs on this core from now on, with interrupts off.
 void SetInterruptHandler(u32 id, u32 core, void (*handler)(u32 id));
+// What a core has handled last, for the message about one that has stopped.
+u32 GetLastInterrupt(u32 core);
 }  // namespace Firm

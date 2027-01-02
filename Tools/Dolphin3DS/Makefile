@@ -134,7 +134,7 @@ $(eval $(call program,vertices,$(VERTEX_LOADER) $(CODE_EMITTER) \
   -I$(HERE)/arm/include $(FLAGS_32) -fno-exceptions,$(LINK_32)))
 
 LIBRARY_FLAGS := -m32 -msse2 -mfpmath=sse -O2 -g1 -w -D__3DS__ -I$(HERE)/libraries
-LIBRARY_OBJECTS := $(patsubst %,$(OUT)/libctru-objects/%.o, gpu gx gxqueue shaderProgram shbin) \
+LIBRARY_OBJECTS := $(patsubst %,$(OUT)/libctru-objects/%.o, gpu gx shaderProgram shbin) \
   $(patsubst %,$(OUT)/citro3d-objects/%.o, attribs base buffers drawArrays drawElements effect \
     framebuffer immediate renderqueue texenv texture uniforms)
 $(LIBCTRU)/libctru/include/3ds.h:
@@ -154,7 +154,7 @@ $(eval $(call program,gpu,$(VERTEX_LOADER) $(CODE_EMITTER) Common/CTR/Assistant 
     Tev TextureSampler TransformUnit) \
   $(addprefix VideoCommon/, BPFunctions BPMemory IndexGenerator PixelShaderManager \
     TextureDecoder_Common TextureDecoder_Generic XFMemory) \
-  ./arm/armcode ./gpu/pica ./gpu/test_gpu, \
+  Dolphin3DS/GpuQueue ./arm/armcode ./gpu/pica ./gpu/test_gpu, \
   -I$(HERE)/gpu/include -I$(HERE)/arm/include -I$(HERE)/libraries $(FLAGS_32) -fno-exceptions \
     -I$(CITRO3D)/include \
     -I$(LIBCTRU)/libctru/include,$(LINK_32),$(LIBRARY_OBJECTS)))

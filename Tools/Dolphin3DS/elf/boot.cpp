@@ -281,6 +281,11 @@ int main(int argc, char** argv)
   constexpr u64 SECOND = 268111856;
   bool ok = true;
   // For the crash screen: a jump to where there's no code.
+  if (const char* const time = std::getenv("STOP_CORE_2"))
+  {
+    machine.stopped_core = 2;
+    machine.stop_time = static_cast<u64>(std::atof(time) * SECOND);
+  }
   double crash_time = std::getenv("CRASH") ? std::atof(std::getenv("CRASH")) : 0;
   while (ok && !machine.restarted && machine.now < u64(seconds * SECOND))
   {

@@ -78,10 +78,17 @@ each other's picture, or one colour. So `Graphics.cpp` keeps to these rules:
 
 ## The GPU's queue
 
-Programs hand over up to three commands at once, such as "draw this list" and "copy the picture to the screen", and
-rely on the system to run them one after another. The hardware doesn't care: started together, the copy takes whatever
-has been drawn so far. So `Graphics.cpp` starts a command only when the GPU has finished everything before it. The
-simulated 3DS counts commands that come too early, and the `firm` test fails if there are any.
+libctru hands over up to three commands at once, such as "draw this list" and "copy the picture to the screen", and
+relies on the 3DS's system to run them one after another. Here, `Graphics.cpp` starts each one right away, and a copy
+would take whatever has been drawn so far. So Dolphin has its own queue instead of libctru's
+(`Source/Core/Dolphin3DS/GpuQueue.cpp`), which waits for the end of each command in the `.firm`. The simulated 3DS
+counts commands that come too early, and the `firm` test fails if there are any.
+
+## When a core stops
+
+Cores have to ask each other to clean their caches. If one of them doesn't answer for three seconds, because it's stuck
+with its interrupts off, the others would wait forever. Instead, there's a message, "A core doesn't answer". Its number
+has the core in the upper half, and the last interrupt that this core has handled in the lower half.
 
 ## Files that it writes
 

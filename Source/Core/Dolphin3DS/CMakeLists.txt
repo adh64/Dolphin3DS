@@ -20,6 +20,7 @@ add_executable(dolphin-3ds
   GameScreen.h
   LogFile.cpp
   LogFile.h
+  GpuQueue.cpp
   HeapCensus.cpp
   HeapCTR.cpp
   Host.cpp
