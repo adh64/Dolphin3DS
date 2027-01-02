@@ -3,6 +3,7 @@
 
 #include "Loader.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "Files.h"
@@ -76,6 +77,7 @@ u32 LoadApp()
       reinterpret_cast<const ElfSegment*>(file + header.segments_offset);
   if (header.magic != ELF_MAGIC || header.segment_size != sizeof(ElfSegment))
     return 0;
+  u32 end = APP_START;
   for (u32 i = 0; i < header.segment_count; ++i)
   {
     const ElfSegment& segment = segments[i];
@@ -99,7 +101,11 @@ u32 LoadApp()
     Map(segment.address, physical, size,
         PERMISSION_READ | ((segment.flags & SEGMENT_WRITE) != 0 ? PERMISSION_WRITE : 0) |
             ((segment.flags & SEGMENT_EXECUTE) != 0 ? PERMISSION_EXECUTE : 0));
+    end = std::max(end, segment.address + size);
   }
+  // Where code and data share a section, it's worth more to need only one entry of the TLB for all
+  // of it than to keep them apart.
+  JoinIntoSections(APP_START, end - APP_START);
 
   // The RomFS image goes right below the app, so that there's one large piece of free memory.
   const RomFsFile& romfs = *reinterpret_cast<const RomFsFile*>(ToLinear(ROMFS_FILE));

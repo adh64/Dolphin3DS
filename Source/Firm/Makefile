@@ -27,9 +27,10 @@ ARM9 := -march=armv5te -mtune=arm946e-s -marm -mthumb-interwork -mfloat-abi=soft
 ARM11_SOURCES := $(wildcard kernel/*.s) $(wildcard kernel/*.cpp) \
 	$(addprefix $(N3DS)/source/arm11/drivers/,codec.c csnd.c gpio.c hw_cal.c i2c.c interrupt.c \
 	mcu.c spi.c) $(N3DS)/source/memory.s
-ARM9_SOURCES := arm9/main.c \
+OWN_ARM9_SOURCES := $(wildcard arm9/*.c)
+ARM9_SOURCES := $(OWN_ARM9_SOURCES) \
 	$(addprefix $(N3DS)/source/arm9/,start.s drivers/cache.s drivers/exception.s \
-	drivers/interrupt.c drivers/ndma.c drivers/timer.c fatfs/diskio.c fatfs/ffsystem.c) \
+	drivers/interrupt.c drivers/ndma.c drivers/timer.c) \
 	$(addprefix $(N3DS)/source/,drivers/mmc/sdmmc.c drivers/tmio.c memory.s util.c) \
 	$(addprefix $(N3DS)/libraries/fatfs/source/,ff.c ffunicode.c)
 
@@ -44,7 +45,7 @@ ARM11_c := $(CC) $(ARM11) -std=gnu23 -w
 ARM11_cpp := $(CXX) $(ARM11_CXX)
 ARM9_s := $(CC) $(ARM9) -x assembler-with-cpp
 ARM9_c := $(CC) $(ARM9) -std=gnu23
-$(filter-out $(BUILD)/arm9/main.c.o,$(ARM9_OBJECTS)): QUIET := -w
+$(filter-out $(addprefix $(BUILD)/arm9/,$(addsuffix .o,$(notdir $(OWN_ARM9_SOURCES)))),$(ARM9_OBJECTS)): QUIET := -w
 
 # $(1): arm9 or arm11, $(2): ARM9 or ARM11, $(3): the source file. Both have files of the same name.
 define COMPILE

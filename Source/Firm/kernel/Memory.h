@@ -28,6 +28,8 @@ u32 GetFreeMemory();
 // Addresses and sizes are multiples of 4 KiB. Unmap makes all cores forget the old mapping.
 void Map(u32 address, u32 physical_address, u32 size, u32 permissions);
 void Unmap(u32 address, u32 size);
+// Maps each full section of the area as a whole, with all of the permissions that its pages had.
+void JoinIntoSections(u32 address, u32 size);
 // 0 if there's nothing.
 u32 GetPhysicalAddress(u32 address);
 u32 GetPermissions(u32 address);

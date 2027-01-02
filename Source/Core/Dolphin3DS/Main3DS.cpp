@@ -713,7 +713,10 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   }
 
   Dolphin3DS::Messages::Clear();
-  Dolphin3DS::Present::EnterEmulationMode([&entry](Dolphin3DS::UI::Canvas& canvas) {
+  const bool is_wide =
+      Dolphin3DS::Settings::GetResolution() == Dolphin3DS::Settings::Resolution::Wide &&
+      Dolphin3DS::Settings::GetGraphics() != Dolphin3DS::Settings::Graphics::Software;
+  Dolphin3DS::Present::EnterEmulationMode(is_wide, [&entry](Dolphin3DS::UI::Canvas& canvas) {
     Dolphin3DS::UI::DrawLoading(canvas, entry.title);
   });
   std::optional<GameMonitor> monitor(std::in_place, system, entry);
@@ -774,12 +777,15 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   u64 last_tick = osGetTime();
   LoadReport load_report(get_progress());
   auto home_button = std::make_optional<HomeButton>();
-  const auto log_profile = [&](size_t num_trace_entries) {
+  const auto log_state = [&](size_t num_trace_entries) {
     const auto trace = Dolphin3DS::TraceReport::Take(num_trace_entries);
-    JitArm11::RequestProfile();
     load_report.Log(get_progress());
     LogMemoryUse();
     Dolphin3DS::TraceReport::Log(trace);
+  };
+  const auto log_profile = [&] {
+    JitArm11::RequestProfile();
+    log_state(NUM_TRACE_ENTRIES);
     next_profile = osGetTime() + PROFILE_INTERVAL_MS;
   };
   bool is_frozen = false;
@@ -787,6 +793,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   constexpr u64 MAYBE_FROZEN_MS = 2000;
   std::optional<Dolphin3DS::GameMenu> menu;
   u64 menu_start = 0;
+  bool has_changed_settings = false;
   const auto has_boost = [&system] {
     using Dolphin3DS::UI::Boost;
     const Boost boost = GetBoost(system);
@@ -794,6 +801,7 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   };
   const auto open_menu = [&] {
     menu_start = osGetTime();
+    Dolphin3DS::Display::SetGameIsRunning(false);
     // (A game that's stuck may not be able to stop for the menu either.)
     if (monitor->GetTimeWithoutFrame() < MAYBE_FROZEN_MS)
       Core::SetState(system, Core::State::Paused);
@@ -803,7 +811,9 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   };
   const auto leave_menu = [&] {
     const Dolphin3DS::GameMenu::Options options = menu->GetOptions();
+    has_changed_settings |= menu->HasChangedSettings();
     menu.reset();
+    Dolphin3DS::Display::SetGameIsRunning(true);
     const u64 now = osGetTime();
     paused_ms += now - menu_start;
     next_profile += now - menu_start;
@@ -813,12 +823,13 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
     if (options.boost != has_boost() && GetBoost(system) != Dolphin3DS::UI::Boost::Watching)
     {
       // First, a report about the time before that, to compare it with the next one.
-      log_profile(NUM_TRACE_ENTRIES);
+      log_profile();
       DrawCode::Skipper::Toggle();
     }
     if (Core::GetState(system) == Core::State::Paused)
       Core::SetState(system, Core::State::Running);
   };
+  Dolphin3DS::Display::SetGameIsRunning(true);
   size_t logged_heap_size = 0;
   std::array<u32, 3> last_input_counts{
       Common::CTR::InputDebug::s_device_reads.load(std::memory_order_relaxed),
@@ -873,32 +884,30 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
       if (is_frozen && !was_frozen)
       {
         JitArm11::RequestGameState(true);
-        log_profile(NUM_TRACE_ENTRIES);
+        log_profile();
       }
       LogHeapGrowth(&logged_heap_size);
       LogInput(entry.platform == "Wii", double(now - last_tick) / 1000.0, &last_input_counts);
       last_tick = now;
     }
     if (now >= next_profile)
-      log_profile(NUM_TRACE_ENTRIES);
+      log_profile();
     gspWaitForVBlank();
   }
 
   const bool has_stopped_by_itself = !s_stop_requested && !aptShouldClose();
   DrawCode::Skipper::SetFrozen(is_frozen);
-  // (Compiled code may take a few seconds.)
-  monitor->ShowActivity("Closing ...",
-                        "What Dolphin3DS has learned about the game is saved for the "
-                        "next time. This can take a few seconds.");
+  Dolphin3DS::Display::SetGameIsRunning(false);
+  monitor->ShowActivity("Closing ...", "The list of games comes back in a moment.");
   if (s_stop_requested && !Core::IsUninitialized(system))
   {
-    // For the log: what has taken the time since the last report, what happened in the last frames,
-    // and what the picture on the screen is made of. The game has to draw one more for that, if it
-    // can.
-    constexpr u64 MAX_REPORT_TIME_MS = 3000;
+    // For the log: what happened in the last frames, and what the picture on the screen is made of.
+    // The game has to draw one more for that, if it can do so quickly. (The JIT reports what has
+    // taken the time when it shuts down.)
+    constexpr u64 MAX_REPORT_TIME_MS = 300;
     constexpr size_t MANY_TRACE_ENTRIES = 700;
     JitArm11::RequestGameState(!is_frozen && monitor->GetTimeWithoutFrame() >= MAYBE_FROZEN_MS);
-    log_profile(MANY_TRACE_ENTRIES);
+    log_state(MANY_TRACE_ENTRIES);
     SW::CTRGPU::RequestReport();
     const u64 start = osGetTime();
     while (SW::CTRGPU::IsReportPending() && osGetTime() - start < MAX_REPORT_TIME_MS)
@@ -914,6 +923,8 @@ void RunGame(const Dolphin3DS::GameList::Entry& entry, const WindowSystemInfo& w
   FrameSkip::s_max_skip = 0;
   monitor.reset();
   home_button.reset();
+  if (has_changed_settings)
+    Dolphin3DS::Settings::Save();
   Dolphin3DS::Present::LeaveEmulationMode();
 
   if (const std::string problem = Dolphin3DS::Messages::GetNewestProblem();
@@ -948,6 +959,8 @@ bool StartDolphin(u64 start)
       Dolphin3DS::LogFile::ListenToLog();
       Dolphin3DS::Messages::ListenToLog();
       Settings::ApplyDefaultsOnce();
+      Settings::SetStretchesPicture(Settings::StretchesPicture());
+      Dolphin3DS::Display::UpdateBrightness();
       Dolphin3DS::Present::Initialize();
       LogCardUse("The start of Dolphin3DS", start);
       return true;
@@ -959,6 +972,7 @@ bool StartDolphin(u64 start)
 
 void StopDolphin()
 {
+  JitArm11::WaitForCodeFile();
   Dolphin3DS::Present::Shutdown();
   if (s_is_ready_for_games)
     UICommon::ShutdownControllers();

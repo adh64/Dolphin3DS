@@ -68,7 +68,18 @@ random() {
   build "random/random-$seed" "$source" crt0 ${compilers[seed % 8]} -I/usr/include/csmith \
     > /dev/null 2>&1 || true
 }
-export -f build random
+# A disc image whose own program loads the game from it, as with real games.
+disc() {
+  local name=$1 game=$2
+  mkdir -p "$out/objects/$(dirname "$name")" "$(dirname "$out/$name")"
+  "$PPC_GCC" -mcpu=750 -msoft-float -no-pie -nostdlib -static -O2 -msdata=none -G0 -ffreestanding \
+    -fno-pic -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables \
+    -Wl,--section-start=.init=0x81200000,-Ttext=0x81200040,-e,_start,-N \
+    -Wl,--build-id=none,-z,noexecstack,--no-warn-rwx-segments \
+    "$guest/apploader.c" -o "$out/objects/$name.elf" &&
+    python3 "$guest/make-disc.py" "$out/$game.elf" "$out/objects/$name.elf" 4 "$out/$name.iso"
+}
+export -f build random disc
 
 cd "$out"
 {
@@ -115,5 +126,7 @@ cd "$out"
     echo "random $seed"
   done
 } | xargs -P "$jobs" -d '\n' -I{} bash -c '{} || echo "failed: {}"'
+
+disc screen/disc screen/screen
 
 find "$out" -name "*.elf" | sed "s#^$out/##;s#/.*##" | sort | uniq -c

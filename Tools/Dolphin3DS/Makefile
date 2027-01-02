@@ -310,6 +310,19 @@ $(OUT)/app/Dolphin3DS/UI/Canvas.o: $(UI_FONTS)
 $(eval $(call program,folders,Dolphin3DS/CardFolders ./folders/test_folders, \
   -I$(HERE)/libraries $(FLAGS_64),))
 
+# ---- The bare metal version's SD card ----
+
+ARM9 := $(SOURCE)/Source/Firm/arm9
+FATFS := $(EXTERNALS)/libn3ds/libraries/fatfs/source
+CARD_FLAGS := -I$(ARM9) -I$(FATFS)
+CARD_OBJECTS := $(addprefix $(OUT)/card/c/,Disk.o FreeSpace.o ff.o ffunicode.o)
+vpath %.c $(ARM9) $(FATFS)
+$(CARD_OBJECTS): $(OUT)/card/c/%.o: %.c
+	@mkdir -p $(@D)
+	$(CC) -O2 -g1 -w $(CARD_FLAGS) -MMD -MP -c $< -o $@
+-include $(CARD_OBJECTS:.o=.d)
+$(eval $(call program,card,./card/test_card,$(CARD_FLAGS) $(FLAGS_64),,$(CARD_OBJECTS)))
+
 # ---- Reading ahead from the disc image ----
 
 # (The linker sends its calls of malloc() to the test.)

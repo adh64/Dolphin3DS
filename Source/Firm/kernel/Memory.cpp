@@ -3,6 +3,7 @@
 
 #include "Memory.h"
 
+#include <algorithm>
 #include <cstring>
 #include <initializer_list>
 
@@ -195,6 +196,28 @@ void InitPageTables()
     SetPage(page, MakePage(page, PERMISSION_READ | PERMISSION_WRITE));
   MarkPages((FAR_RAM_START - FCRAM_START) / PAGE_SIZE, FAR_RAM_SIZE / PAGE_SIZE, true);
   SetPage(VECTORS, MakePage(reinterpret_cast<u32>(g_vectors), EVERYTHING & ~PERMISSION_WRITE));
+}
+
+void JoinIntoSections(u32 address, u32 size)
+{
+  for (u32 section = AlignUp(address, SECTION_SIZE); section + SECTION_SIZE <= address + size;
+       section += SECTION_SIZE)
+  {
+    if (!IsTable(s_first_level[section >> 20]))
+      continue;
+    const u32 physical = GetPhysicalAddress(section);
+    u32 permissions = 0;
+    bool fits = physical % SECTION_SIZE == 0;
+    for (u32 i = 0; i < SECTION_SIZE && fits; i += PAGE_SIZE)
+    {
+      fits = IsMapped(section + i, PAGE_SIZE) && GetPhysicalAddress(section + i) == physical + i;
+      permissions |= GetPermissions(section + i);
+    }
+    if (!fits)
+      continue;
+    Unmap(section, SECTION_SIZE);
+    Map(section, physical, SECTION_SIZE, permissions);
+  }
 }
 
 u32 GetTranslationTableBase()
@@ -458,16 +481,18 @@ bool AllocateHeap(u32 address, u32 size, u32 permissions)
       return false;
     for (u32 done = 0; done < size;)
     {
-      // Whole sections where they fit, otherwise whatever there is. From the top, because linear
-      // memory grows from the bottom.
+      // Whole sections where they fit, otherwise the largest pieces that there are: the SD card
+      // needs a request for each piece of a file's buffer. From the top, because linear memory
+      // grows from the bottom.
       const u32 to = address + done;
       const bool whole = (to & (SECTION_SIZE - 1)) == 0 && size - done >= SECTION_SIZE;
-      u32 piece = whole ? SECTION_SIZE : PAGE_SIZE;
-      u32 physical = whole ? AllocatePages(PAGES_PER_SECTION, PAGES_PER_SECTION, true) : 0;
-      if (physical == 0)
+      u32 piece = whole ? SECTION_SIZE : std::min(size - done, SECTION_SIZE - to % SECTION_SIZE);
+      u32 physical =
+          AllocatePages(piece / PAGE_SIZE, whole ? u32{PAGES_PER_SECTION} : u32{1}, true);
+      while (physical == 0)
       {
-        piece = PAGE_SIZE;
-        physical = AllocatePages(1, 1, true);
+        piece = AlignUp(piece / 2, PAGE_SIZE);
+        physical = AllocatePages(piece / PAGE_SIZE, 1, true);
       }
       MapLocked(to, physical, piece, permissions);
       done += piece;

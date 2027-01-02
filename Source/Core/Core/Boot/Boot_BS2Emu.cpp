@@ -12,6 +12,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/NandPaths.h"
+#include "Common/ScopeGuard.h"
 #include "Common/SettingsHandler.h"
 
 #include "Core/Boot/Boot.h"
@@ -32,6 +33,7 @@
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/IOSC.h"
 #include "Core/IOS/Uids.h"
+#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -158,6 +160,21 @@ bool CBoot::RunApploader(Core::System& system, const Core::CPUThreadGuard& guard
   DVDRead(system, volume, offset + 0x20, 0x01200000, *size + *trailer, partition);
 
   // TODO - Make Apploader(or just RunFunction()) debuggable!!!
+
+#ifdef __3DS__
+  // An apploader goes through the CPU's caches line by line for everything that it loads. That's
+  // millions of instructions, and the interpreter takes seconds for them on a 3DS. None of the code
+  // that the JIT makes here is for the game.
+  const bool uses_jit = Config::Get(Config::MAIN_CPU_CORE) == PowerPC::CPUCore::JITARM11;
+  if (uses_jit)
+    system.GetPowerPC().SetMode(PowerPC::CoreMode::JIT);
+  Common::ScopeGuard mode_guard{[&system, &guard, uses_jit] {
+    if (!uses_jit)
+      return;
+    system.GetPowerPC().SetMode(PowerPC::CoreMode::Interpreter);
+    system.GetJitInterface().ClearCache(guard);
+  }};
+#endif
 
   auto& ppc_state = system.GetPPCState();
   auto& mmu = system.GetMMU();

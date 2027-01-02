@@ -17,6 +17,8 @@
 
 #include "../Mailbox.h"
 
+#include "Card.h"
+
 #define MAX_FILES 64
 #define MAX_FOLDERS 32
 
@@ -291,7 +293,12 @@ static FRESULT Run(u32 command)
   switch (command)
   {
   case MAILBOX_MOUNT:
-    return f_mount(&s_file_system, u"", 1);
+  {
+    const FRESULT result = f_mount(&s_file_system, u"", 1);
+    if (result == FR_OK)
+      StartLookingForSpace(&s_file_system);
+    return result;
+  }
   case MAILBOX_OPEN:
     return Open();
   case MAILBOX_OPEN_FOLDER:
@@ -370,6 +377,8 @@ int main(void)
   u32 last = s_mailbox->request;
   while (true)
   {
+    if (s_mailbox->request == last && LookForSpace())
+      continue;
     // An interrupt that comes between the check and the waiting still ends the waiting.
     const u32 state = enterCriticalSection();
     if (s_mailbox->request == last)

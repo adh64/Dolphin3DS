@@ -7,15 +7,18 @@
 // boot FIRM BUILD_FOLDER [OUT_FOLDER] [SECONDS] [BUTTONS] [GAME]
 //
 // Buttons are presses of 0.2 seconds, such as 3:A,4.5:START, or longer ones, such as 6:HOME:1. The
-// game is a .dol or .elf file.
+// game is a .dol, .elf or .iso file.
 //
 // The build folder has the system's arm9.elf and arm11.elf, whose symbols tell where things are.
 // The out folder gets pictures of both screens and the files that are on the card at the end.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <sstream>
 
 #include "../../Source/Firm/Mailbox.h"
@@ -122,6 +125,74 @@ static void ShowThreads(Machine& machine)
   }
 }
 
+// Counts in which functions one core is, and prints the most frequent ones. PROFILE has the app's
+// .elf file, the core's number, and from when to when: "Dolphin3DS.elf,0,3.5,8".
+class Profile
+{
+public:
+  Profile(Machine& machine, const std::string& settings) : m_machine(machine)
+  {
+    std::stringstream stream(settings);
+    std::string elf, core, start, end;
+    std::getline(stream, elf, ',');
+    std::getline(stream, core, ',');
+    std::getline(stream, start, ',');
+    std::getline(stream, end, ',');
+    machine.LoadSymbols(elf, "D:");
+    machine.LoadSymbols(elf, "");
+    m_start = std::atof(start.c_str());
+    m_end = std::atof(end.c_str());
+    machine.cores[std::atoi(core.c_str())]->trace = [this](Arm& arm, u32 pc) {
+      // (A prime number, so that it doesn't go along with a loop.)
+      constexpr u32 STEP = 997;
+      if (++m_count % STEP != 0)
+        return;
+      const double time = double(m_machine.now) / 268111856;
+      if (time >= m_start && time < m_end)
+        ++m_samples[{pc, arm.r[14]}];
+    };
+  }
+
+  void Print() const
+  {
+    std::map<u32, std::string> functions;
+    for (const auto& [name, address] : m_machine.symbols)
+    {
+      if (name.compare(0, 2, "9:") != 0)
+        functions.emplace(address & ~1u, name);
+    }
+    const auto get_name = [&functions](u32 address) {
+      const auto it = functions.upper_bound(address);
+      return it == functions.begin() ? std::string("?") : std::prev(it)->second;
+    };
+    std::map<std::string, u32> own, pairs;
+    u32 total = 0;
+    for (const auto& [place, count] : m_samples)
+    {
+      own[get_name(place.first)] += count;
+      pairs[get_name(place.first) + "  <-  " + get_name(place.second)] += count;
+      total += count;
+    }
+    for (const auto& [title, counts] : {std::pair{"functions", &own}, std::pair{"calls", &pairs}})
+    {
+      std::vector<std::pair<u32, std::string>> sorted;
+      for (const auto& [name, count] : *counts)
+        sorted.emplace_back(count, name);
+      std::sort(sorted.rbegin(), sorted.rend());
+      std::printf("%s, %u samples\n", title, total);
+      for (size_t i = 0; i < sorted.size() && i < 40; ++i)
+        std::printf("  %5.1f%% %s\n", 100.0 * sorted[i].first / total, sorted[i].second.c_str());
+    }
+  }
+
+private:
+  Machine& m_machine;
+  double m_start = 0;
+  double m_end = 0;
+  u64 m_count = 0;
+  std::map<std::pair<u32, u32>, u32> m_samples;
+};
+
 struct Press
 {
   double time;
@@ -192,6 +263,10 @@ int main(int argc, char** argv)
   if (std::getenv("FILES"))
     TraceFiles(machine);
 
+  std::optional<Profile> profile;
+  if (const char* const settings = std::getenv("PROFILE"))
+    profile.emplace(machine, settings);
+
   // Everything the system prints, as it comes.
   const u32 printed = machine.symbols.at("_ZN4FirmL9s_printedE");
   size_t shown = 0;
@@ -238,12 +313,15 @@ int main(int argc, char** argv)
     std::puts("\nThe 3DS restarts.");
   std::printf("\nafter %.2f seconds:\n", double(machine.now) / SECOND);
   ShowCores(machine);
+  if (profile)
+    profile->Print();
   if (const char* const dolphin = std::getenv("THREADS"))
   {
     machine.LoadSymbols(dolphin, "D:");
     ShowThreads(machine);
   }
-  std::printf("card: %llu sectors read, %llu written\n",
+  std::printf("card: %llu requests, %llu sectors read, %llu written\n",
+              static_cast<unsigned long long>(machine.card_requests),
               static_cast<unsigned long long>(machine.sectors_read),
               static_cast<unsigned long long>(machine.sectors_written));
   std::printf("GPU: %llu command lists, %llu fills, %llu transfers; new pictures: %llu and %llu\n",

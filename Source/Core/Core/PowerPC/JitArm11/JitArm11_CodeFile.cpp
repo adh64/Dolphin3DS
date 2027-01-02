@@ -14,6 +14,9 @@
 // While the game runs, the file has another name. It only gets the right one back if the game ends
 // and hasn't gone wrong before. So if there ever is something wrong with the code, it's gone in the
 // next session.
+//
+// Writing the file takes a few seconds, so another thread does that while the user goes on. Nobody
+// else needs the memory of the code until the next game.
 
 #include <algorithm>
 #include <array>
@@ -21,6 +24,7 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -32,6 +36,7 @@
 #include "Common/Hash.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
+#include "Common/Thread.h"
 #include "Common/Timer.h"
 #include "Core/PowerPC/JitArm11/JitArm11.h"
 #include "Core/PowerPC/JitArm11/JitArm11Memory.h"
@@ -39,7 +44,7 @@
 
 namespace
 {
-// Writing the file takes a few seconds.
+// Otherwise, the file from the last session is still good enough.
 constexpr u32 MIN_NEW_BLOCKS = 200;
 constexpr u32 MIN_NEW_PERCENT = 5;
 // Has to be free after the blocks are loaded. Each of them takes about this much, besides its code.
@@ -93,6 +98,19 @@ bool ReadCodeBytes(File::IOFile* file, std::span<u8> code)
   return true;
 }
 
+// Writes a file, and waits for that at the end of the program.
+struct Writer
+{
+  ~Writer() { Wait(); }
+  void Wait()
+  {
+    if (thread.joinable())
+      thread.join();
+  }
+  std::thread thread;
+};
+Writer s_writer;
+
 bool WriteCodeBytes(File::IOFile* file, std::span<const u8> code)
 {
   std::vector<u8> buffer(std::min(BUFFER_SIZE, code.size()));
@@ -140,6 +158,13 @@ struct JitArm11::SavedReturn
 {
   u32 address;
   LiveSet live;
+};
+
+struct JitArm11::CodeToSave
+{
+  CodeFileHeader header;
+  std::vector<u8> records;
+  std::span<const u8> code;
 };
 
 // Is followed by the arrays.
@@ -334,21 +359,46 @@ void JitArm11::SaveCode()
   if (!m_has_code_file && !is_worth_it)
     return;
 
-  const std::string temporary_file = GetNameInUse(s_code_file);
+  std::string temporary_file = GetNameInUse(s_code_file);
   if (m_mmu.HasBadAccesses())
   {
     NOTICE_LOG_FMT(DYNA_REC, "JitArm11: the compiled code isn't kept, as the game has gone wrong");
     File::Delete(temporary_file, File::IfAbsentBehavior::NoConsoleWarning);
     return;
   }
-  if (is_worth_it && !WriteCode(temporary_file))
+  if (!is_worth_it)
   {
-    WARN_LOG_FMT(DYNA_REC, "JitArm11: can't write {}", temporary_file);
+    if (!File::Rename(temporary_file, s_code_file))
+      WARN_LOG_FMT(DYNA_REC, "JitArm11: can't rename {}", temporary_file);
+    return;
+  }
+
+  CodeToSave code;
+  if (!CollectCode(&code))
+  {
+    WARN_LOG_FMT(DYNA_REC, "JitArm11: no memory for saving the compiled code");
     File::Delete(temporary_file, File::IfAbsentBehavior::NoConsoleWarning);
     return;
   }
-  if (!File::Rename(temporary_file, s_code_file))
-    WARN_LOG_FMT(DYNA_REC, "JitArm11: can't rename {}", temporary_file);
+  WaitForCodeFile();
+  s_writer.thread = std::thread([code = std::move(code), temporary_file = std::move(temporary_file),
+                                 path = s_code_file]() mutable {
+    Common::SetCurrentThreadName("Compiled code");
+    if (!WriteCode(&code, temporary_file))
+    {
+      WARN_LOG_FMT(DYNA_REC, "JitArm11: can't write {}", temporary_file);
+      File::Delete(temporary_file, File::IfAbsentBehavior::NoConsoleWarning);
+    }
+    else if (!File::Rename(temporary_file, path))
+    {
+      WARN_LOG_FMT(DYNA_REC, "JitArm11: can't rename {}", temporary_file);
+    }
+  });
+}
+
+void JitArm11::WaitForCodeFile()
+{
+  s_writer.Wait();
 }
 
 std::vector<JitBlock*> JitArm11::FindBlocksToSave() const
@@ -362,12 +412,12 @@ std::vector<JitBlock*> JitArm11::FindBlocksToSave() const
 }
 
 // None of the code can be used after this.
-bool JitArm11::WriteCode(const std::string& path)
+bool JitArm11::CollectCode(CodeToSave* result)
 {
-  const u64 start_time = Common::Timer::NowMs();
   const std::vector<JitBlock*> blocks = FindBlocksToSave();
 
-  CodeFileHeader header = MakeCodeFileHeader();
+  CodeFileHeader& header = result->header;
+  header = MakeCodeFileHeader();
   header.live_after_return = m_live_after_return;
   header.usual_code = m_usual_code;
   header.hot_code = m_hot_code;
@@ -385,7 +435,7 @@ bool JitArm11::WriteCode(const std::string& path)
   if (Common::CTR::GetFreeAppMemory() < records_size + MIN_FREE_MEMORY / 4)
     return false;
 
-  std::vector<u8> records;
+  std::vector<u8>& records = result->records;
   records.reserve(records_size);
   Append(&records, m_known_assumptions.data(), m_known_assumptions.size());
   for (const auto& [address, live] : m_more_after_return)
@@ -416,16 +466,26 @@ bool JitArm11::WriteCode(const std::string& path)
   }
   header.records_size = static_cast<u32>(records.size());
   header.code_size = static_cast<u32>(code_end - code);
-  header.checksum = GetFileChecksum(header, records, {code, header.code_size});
+  result->code = {code, header.code_size};
+  return true;
+}
+
+// This runs on another thread.
+bool JitArm11::WriteCode(CodeToSave* data, const std::string& path)
+{
+  const u64 start_time = Common::Timer::NowMs();
+  CodeFileHeader& header = data->header;
+  header.checksum = GetFileChecksum(header, data->records, data->code);
 
   File::CreateFullPath(path);
   File::IOFile file(path, "wb");
-  if (!file.WriteArray(&header, 1) || !file.WriteBytes(records.data(), records.size()) ||
-      !WriteCodeBytes(&file, {code, header.code_size}) || !file.Close())
+  if (!file.WriteArray(&header, 1) ||
+      !file.WriteBytes(data->records.data(), data->records.size()) ||
+      !WriteCodeBytes(&file, data->code) || !file.Close())
   {
     return false;
   }
-  NOTICE_LOG_FMT(DYNA_REC, "JitArm11: {} blocks saved, {} KiB of code, in {} ms", blocks.size(),
+  NOTICE_LOG_FMT(DYNA_REC, "JitArm11: {} blocks saved, {} KiB of code, in {} ms", header.num_blocks,
                  header.code_size / 1024, Common::Timer::NowMs() - start_time);
   return true;
 }

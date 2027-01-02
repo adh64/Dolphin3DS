@@ -49,9 +49,13 @@ constexpr u32 MIN_MEMORY_FOR_LARGE_HEAP = 200 << 20;
 constexpr u32 INITIAL_HEAP_SIZE = 4 << 20;
 constexpr u32 HEAP_GROW_STEP = 1 << 20;
 constexpr u32 HEAP_TRIM_SLACK = 1 << 20;
+// On bare metal, the heap ends at a multiple of this. Then the CPU only needs one entry of its TLB
+// for each such piece, and files go to and from the SD card in large pieces.
+constexpr u32 SECTION_SIZE = 1 << 20;
 
 u32 s_heap_end = 0;  // End of the committed part of newlib's heap.
 char* s_brk = nullptr;
+u32 s_heap_alignment = PAGE_SIZE;
 
 constexpr u32 AlignUp(u32 value, u32 alignment)
 {
@@ -104,6 +108,8 @@ extern "C" void __system_allocateHeaps(void)
   const u32 remaining = static_cast<u32>(max_commit - current_commit) & ~(PAGE_SIZE - 1);
   u32 linear_size =
       remaining >= MIN_MEMORY_FOR_LARGE_HEAP ? LARGE_LINEAR_HEAP_SIZE : LINEAR_HEAP_SIZE;
+  if (linear_size == LARGE_LINEAR_HEAP_SIZE)
+    s_heap_alignment = SECTION_SIZE;
   if (linear_size > remaining / 4)
     linear_size = (remaining / 4) & ~(PAGE_SIZE - 1);
   u32 heap_size = remaining - linear_size;
@@ -180,7 +186,7 @@ extern "C" void* _sbrk_r(struct _reent* r, ptrdiff_t incr)
   s_brk = reinterpret_cast<char*>(new_brk);
 
   // Give memory back once malloc trims the top of its heap, so emulated RAM can use it.
-  const u32 keep_end = AlignUp(new_brk, PAGE_SIZE) + HEAP_TRIM_SLACK;
+  const u32 keep_end = AlignUp(new_brk, s_heap_alignment) + HEAP_TRIM_SLACK;
   if (incr < 0 && s_heap_end > keep_end + HEAP_TRIM_SLACK)
     DecommitHeap(keep_end);
 

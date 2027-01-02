@@ -194,19 +194,19 @@ public:
   void HookDisk()
   {
     Arm& arm9 = *cores[NUM_CORES];
-    arm9.Hook(symbols.at("9:disk_initialize"), [](Arm& arm) { arm.r[0] = 0; });
-    arm9.Hook(symbols.at("9:disk_status"), [](Arm& arm) { arm.r[0] = 0; });
-    arm9.Hook(symbols.at("9:disk_ioctl"), [](Arm& arm) { arm.r[0] = 0; });
+    arm9.Hook(symbols.at("9:InitializeCard"), [](Arm& arm) { arm.r[0] = 1; });
+    arm9.Hook(symbols.at("9:IsCardWriteProtected"), [](Arm& arm) { arm.r[0] = 0; });
+    arm9.Hook(symbols.at("9:GetCardSectors"), [this](Arm& arm) { arm.r[0] = disk.size() / 512; });
     const auto transfer = [this](Arm& arm, bool write) {
-      const u64 position = u64(arm.r[2]) * 512;
-      const u64 size = u64(arm.r[3]) * 512;
+      const u64 position = u64(arm.r[1]) * 512;
+      const u64 size = u64(arm.r[2]) * 512;
       if (position + size > disk.size())
       {
-        arm.r[0] = 1;
+        arm.r[0] = 0;
         return;
       }
-      u8* const memory = arm.mem + arm.r[1];
-      for (u32 a = arm.r[1]; a < arm.r[1] + size; a += 512)
+      u8* const memory = arm.mem + arm.r[0];
+      for (u32 a = arm.r[0]; a < arm.r[0] + size; a += 512)
       {
         if (!(m_rights[1][a >> 12] & 1))
           return arm.Fail("the card's driver gets a bad address");
@@ -215,17 +215,18 @@ public:
         std::memcpy(disk.data() + position, memory, size);
       else
         std::memcpy(memory, disk.data() + position, size);
-      (write ? sectors_written : sectors_read) += arm.r[3];
-      arm.r[0] = 0;
+      (write ? sectors_written : sectors_read) += arm.r[2];
+      ++card_requests;
+      arm.r[0] = 1;
     };
-    arm9.Hook(symbols.at("9:disk_read"), [transfer](Arm& arm) { transfer(arm, false); });
-    arm9.Hook(symbols.at("9:disk_write"), [transfer](Arm& arm) { transfer(arm, true); });
+    arm9.Hook(symbols.at("9:ReadCard"), [transfer](Arm& arm) { transfer(arm, false); });
+    arm9.Hook(symbols.at("9:WriteCard"), [transfer](Arm& arm) { transfer(arm, true); });
     // Thumb code that does nothing.
     arm9.Hook(symbols.at("9:_init") & ~1u, [](Arm&) {});
     // This one touches registers of the card's controller only.
     arm9.Hook(symbols.at("9:TMIO_init"), [](Arm&) {});
   }
-  u64 sectors_read = 0, sectors_written = 0;
+  u64 sectors_read = 0, sectors_written = 0, card_requests = 0;
   // What the GPU was asked to do, and how often a screen got another picture.
   u64 command_lists = 0, fills = 0, transfers = 0, pictures[2]{};
 
