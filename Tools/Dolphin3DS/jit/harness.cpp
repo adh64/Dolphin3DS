@@ -1137,6 +1137,19 @@ static void SetupBats(bool wii)
     s.spr[SPR_DBAT4L] = 0x10000002;
     s.spr[SPR_DBAT5U] = 0xD0001FFF;
     s.spr[SPR_DBAT5L] = 0x10000002;
+    // Once a game has started, it maps what it may use, in pieces: 24 MiB of MEM1 and the first 56
+    // MiB of MEM2. The rest belongs to IOS.
+    if (!getenv("WHOLEMAP"))
+    {
+      s.spr[SPR_DBAT0U] = 0x800001FF;
+      s.spr[SPR_DBAT2U] = 0x810000FF;
+      s.spr[SPR_DBAT2L] = 0x01000002;
+      s.spr[SPR_DBAT4U] = 0x900003FF;
+      s.spr[SPR_DBAT6U] = 0x920001FF;
+      s.spr[SPR_DBAT6L] = 0x12000002;
+      s.spr[SPR_DBAT7U] = 0x930000FF;
+      s.spr[SPR_DBAT7L] = 0x13000002;
+    }
   }
   s.spr[SPR_HID0] = 0x0011C464;
   s.spr[SPR_HID2] = 0xE0000000;  // LSQE | WPE | PSE
@@ -1242,6 +1255,11 @@ static void StartJit(Function start)
 // The blocks that were compiled and used again before the last StartSession().
 static std::pair<u32, u32> g_old_blocks;
 
+// (The app gives threads their priorities here.)
+extern "C" void Dolphin3DS_OnThreadNamed(const char*)
+{
+}
+
 // As if a game ended: the JIT saves its code to the game's file. Then as if one started: the JIT
 // gets the code from its file if there is one.
 static void EndSession()
@@ -1251,6 +1269,7 @@ static void EndSession()
   g_old_blocks.first += compiled;
   g_old_blocks.second += revived;
   g_jit->Shutdown();
+  JitArm11::WaitForCodeFile();
 }
 static void StartSession(std::string file)
 {

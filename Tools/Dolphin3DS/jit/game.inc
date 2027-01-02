@@ -137,7 +137,9 @@ static Program ReadProgram(int argc, char** argv)
     program.code_pages.insert(address / PAGE);
   std::set<u32> entries = program.functions;
   for (const u32 address : blocks)
-    if (address >= 0x80003000 && program.known.contains(address))
+    // (A little of what a game has copied to the start of the memory, without what that goes on to,
+    // is no function.)
+    if (address >= 0x80004000 && program.known.contains(address))
       entries.insert(address);
   program.entries.assign(entries.begin(), entries.end());
   return program;

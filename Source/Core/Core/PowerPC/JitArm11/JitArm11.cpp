@@ -211,6 +211,8 @@ bool JitArm11::Init()
   if (!CheckValidity())
     return false;
 
+  // (It's still in the memory that this game gets.)
+  WaitForCodeFile();
   RefreshConfig();
 
   size_t size = 0;
@@ -819,9 +821,15 @@ void JitArm11::RebuildHostPageTable()
       return;
     RamArea& area = m_ram_areas[static_cast<u32>(target)];
     area = {address, size, reinterpret_cast<u32>(host) - address, true};
+    bool has_ended = false;
     for (u32 offset = 0; offset < real_size; offset += PowerPC::BAT_PAGE_SIZE)
     {
-      if (m_host_page_table[(address + offset) >> PowerPC::BAT_INDEX_SHIFT] != area.host_offset)
+      const u32 page = m_host_page_table[(address + offset) >> PowerPC::BAT_INDEX_SHIFT];
+      // Wii games don't map the end of MEM2, which belongs to IOS. They don't access it either, so
+      // it doesn't matter that they could.
+      if (target == Target::MEM2 && offset != 0 && page == NO_HOST_PAGE)
+        has_ended = true;
+      else if (has_ended || page != area.host_offset)
         area.usable = false;
     }
   };

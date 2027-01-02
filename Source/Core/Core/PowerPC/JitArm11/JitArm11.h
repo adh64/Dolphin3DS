@@ -231,6 +231,8 @@ public:
     s_code_file = std::move(path);
     s_build = build;
   }
+  // The last game's code may still be on its way to the SD card.
+  static void WaitForCodeFile();
 
   void EraseSingleBlock(const JitBlock& block) override;
   std::vector<MemoryStats> GetMemoryStats() const override;
@@ -520,7 +522,7 @@ private:
     u32 address = 0;  // the cached one, which programs use
     u32 size = 0;
     u32 host_offset = 0;  // (host address) - (guest address)
-    bool usable = false;  // whether the data BATs map all of it there
+    bool usable = false;  // whether the data BATs map it there, except for the end of MEM2
     bool traps = false;   // whether accesses that go elsewhere raise data aborts, which get caught
     bool operator==(const RamArea&) const = default;
   };
@@ -580,6 +582,7 @@ private:
 
   struct CodeFileHeader;
   struct SavedReturn;
+  struct CodeToSave;
   struct SavedBlock;
   CodeFileHeader MakeCodeFileHeader() const;
   static u32 GetFileChecksum(const CodeFileHeader& header, std::span<const u8> records,
@@ -588,7 +591,8 @@ private:
   bool ReadCode(CodeFileHeader* header, std::vector<u8>* records);
   void PlaceCode(std::span<JitBlock* const> blocks, const u8* packed_end);
   void SaveCode();
-  bool WriteCode(const std::string& path);
+  bool CollectCode(CodeToSave* result);
+  static bool WriteCode(CodeToSave* data, const std::string& path);
   std::vector<JitBlock*> FindBlocksToSave() const;
   static u32 GetNumRanges(const JitBlock& block)
   {

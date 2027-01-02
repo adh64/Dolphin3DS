@@ -51,7 +51,7 @@ constexpr u32 MEM1_SIZE = 0x200000;
 constexpr u32 MEM2_SIZE = 0x100000;
 constexpr u32 FIRST_DATA_MEM1 = 0x80080000;
 constexpr u32 FIRST_DATA_MEM2 = 0x90000000;
-constexpr u32 END_OF_MEM2 = FIRST_DATA_MEM2 + EXRAM_SIZE;
+constexpr u32 END_OF_MEM2 = FIRST_DATA_MEM2 + 56 * 0x100000;  // what a game may use
 constexpr u32 STACK = 0x801FF000;
 // Where crt0.S counts them.
 constexpr u32 INTERRUPTS = 0x80001898;
